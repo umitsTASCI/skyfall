@@ -1,0 +1,500 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createDefaultConfig, mergeConfig } from "../src/config/schema.ts";
+import { AgentHost, type ProviderFactoryInput } from "../src/desktop/host.ts";
+import {
+  canSendFramesToProvider,
+  getProviderBlockers,
+  getRunBlockers,
+  hostAllowed,
+  isLocalProfile,
+  providerRequiresKey,
+} from "../src/desktop/policy.ts";
+import type { AgentEventView, HostChannel, HostState } from "../src/desktop/bridge.ts";
+import type { NativeHelperClient, HelperEvent, HelperPing } from "../src/native/helper-client.ts";
+import type { PlannerProvider } from "../src/providers/types.ts";
+import type { SkyfallConfig } from "../src/config/schema.ts";
+
+function testConfigPath(): string {
+  const dir = join(tmpdir(), "opencode", "skyfall-tests", randomUUID());
+  mkdirSync(dir, { recursive: true });
+  return join(dir, "config.json");
+}
+
+function cloudReady(config: SkyfallConfig): SkyfallConfig {
+  return mergeConfig(config, {
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+}
+
+function fakeHelper(): {
+  helper: NativeHelperClient;
+  fire: (event: HelperEvent) => void;
+  armCalls: () => number;
+  inputCalls: () => number;
+} {
+  const listeners = new Set<(event: HelperEvent) => void>();
+  let armed = true;
+  let armCalls = 0;
+  let inputCalls = 0;
+  let started = false;
+  const ping = (): HelperPing => ({
+    pong: true,
+    pid: 4242,
+    version: "test",
+    dryRun: false,
+    hookActive: true,
+    armed,
+  });
+  const helper = {
+    get running() {
+      return started;
+    },
+    onEvent(listener: (event: HelperEvent) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    async start() {
+      started = true;
+      return ping();
+    },
+    async arm() {
+      armCalls++;
+      armed = true;
+    },
+    stop() {},
+    input: async () => {
+      inputCalls++;
+    },
+  } as unknown as NativeHelperClient;
+  return {
+    helper,
+    fire: (event) => {
+      if (event.type === "kill_switch") armed = false;
+      for (const listener of listeners) listener(event);
+    },
+    armCalls: () => armCalls,
+    inputCalls: () => inputCalls,
+  };
+}
+
+function scriptedFactory(text: string, onInput?: (input: ProviderFactoryInput) => void) {
+  return (input: ProviderFactoryInput): PlannerProvider => {
+    onInput?.(input);
+    return {
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream() {
+        yield text;
+      },
+    };
+  };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for condition.");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test("policy: cloud providers require consent, key, and allowlisted host", () => {
+  const config = createDefaultConfig();
+  assert.equal(isLocalProfile(config.providers.profiles["opencode-zen"]!), false);
+  assert.equal(isLocalProfile(config.providers.profiles.ollama!), true);
+  assert.equal(providerRequiresKey(config.providers.profiles["opencode-zen"]!, false), true);
+  assert.equal(providerRequiresKey(config.providers.profiles.ollama!, true), false);
+
+  const initial = getProviderBlockers("opencode-zen", config, false);
+  assert.deepEqual(
+    initial.map((item) => item.code),
+    ["consent_required", "missing_api_key"],
+  );
+
+  const consented = mergeConfig(config, { privacy: { providerConsent: { "opencode-zen": true } } });
+  assert.deepEqual(getProviderBlockers("opencode-zen", consented, true), []);
+
+  const blockedHost = mergeConfig(consented, { network: { allowedHosts: ["example.com"] } });
+  assert.deepEqual(
+    getProviderBlockers("opencode-zen", blockedHost, true).map((item) => item.code),
+    ["host_not_allowed"],
+  );
+  assert.deepEqual(getProviderBlockers("ollama", blockedHost, false).map((item) => item.code), ["host_not_allowed"]);
+
+  const localDefault = getProviderBlockers("ollama", config, false);
+  assert.deepEqual(localDefault, []);
+});
+
+test("policy: a local profile pointing at a remote host is treated as cloud", () => {
+  const config = createDefaultConfig();
+  const spoofed = mergeConfig(config, {
+    providers: {
+      profiles: {
+        ollama: { baseUrl: "https://remote.example/v1", local: true },
+      },
+    },
+    network: { allowedHosts: ["remote.example", "localhost", "127.0.0.1"] },
+    privacy: { providerConsent: { ollama: true } },
+  });
+  const profile = spoofed.providers.profiles.ollama!;
+  assert.equal(isLocalProfile(profile), false);
+  assert.deepEqual(getProviderBlockers("ollama", spoofed, false), []);
+  const noConsent = mergeConfig(spoofed, { privacy: { providerConsent: { ollama: false } } });
+  assert.deepEqual(
+    getProviderBlockers("ollama", noConsent, false).map((item) => item.code),
+    ["consent_required"],
+  );
+});
+
+test("policy: host allowlist matches exact hosts and subdomains only", () => {
+  assert.equal(hostAllowed("opencode.ai", ["opencode.ai"]), true);
+  assert.equal(hostAllowed("api.opencode.ai", ["opencode.ai"]), true);
+  assert.equal(hostAllowed("evilopencode.ai", ["opencode.ai"]), false);
+  assert.equal(hostAllowed("127.0.0.1", ["127.0.0.1"]), true);
+  assert.equal(hostAllowed("OPENCODE.AI", [" opencode.ai "]), true);
+});
+
+test("policy: input modes need a running helper; dry-run does not", () => {
+  const config = cloudReady(createDefaultConfig());
+  assert.deepEqual(getRunBlockers(config, { apiKeyConfigured: true, helperReady: false }), []);
+  const drive = mergeConfig(config, { agent: { mode: "drive" } });
+  assert.deepEqual(
+    getRunBlockers(drive, { apiKeyConfigured: true, helperReady: false }).map((item) => item.code),
+    ["helper_unavailable"],
+  );
+  assert.deepEqual(getRunBlockers(drive, { apiKeyConfigured: true, helperReady: true }), []);
+});
+
+test("policy: frame sharing needs every consent layer", () => {
+  const config = createDefaultConfig();
+  assert.equal(canSendFramesToProvider("ollama", config), true);
+  assert.equal(canSendFramesToProvider("opencode-zen", config), false);
+
+  const frames = mergeConfig(config, {
+    privacy: { providerConsent: { "opencode-zen": true }, shareFramesWithCloud: true },
+    providers: { profiles: { "opencode-zen": { consentToSendFrames: true } } },
+  });
+  assert.equal(canSendFramesToProvider("opencode-zen", frames), true);
+
+  const noGlobal = mergeConfig(frames, { privacy: { shareFramesWithCloud: false } });
+  assert.equal(canSendFramesToProvider("opencode-zen", noGlobal), false);
+  const noProvider = mergeConfig(frames, { privacy: { providerConsent: { "opencode-zen": false } } });
+  assert.equal(canSendFramesToProvider("opencode-zen", noProvider), false);
+  const noProfile = mergeConfig(frames, {
+    providers: { profiles: { "opencode-zen": { consentToSendFrames: false } } },
+  });
+  assert.equal(canSendFramesToProvider("opencode-zen", noProfile), false);
+});
+
+test("host: session API keys are never persisted, echoed in state, or logged", async () => {
+  const configPath = testConfigPath();
+  const emitted: unknown[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (_channel: HostChannel, payload) => emitted.push(payload),
+  });
+  const secret = "sk-session-only-secret-123";
+  const setResult = host.setApiKey("opencode-zen", secret);
+  assert.equal(setResult.ok, true);
+  const provider = host.getState().providers.find((item) => item.id === "opencode-zen");
+  assert.equal(provider?.apiKeyConfigured, true);
+  assert.equal(JSON.stringify(host.getState()).includes(secret), false);
+  assert.equal(JSON.stringify(emitted).includes(secret), false);
+  assert.equal(existsSync(configPath), false);
+
+  host.updateConfig({ providers: { active: "opencode-zen" } });
+  assert.equal(existsSync(configPath), true);
+  assert.equal(readFileSync(configPath, "utf8").includes(secret), false);
+
+  assert.equal(host.setApiKey("unknown-profile", "x").ok, false);
+  assert.equal(host.setApiKey("opencode-zen", "   ").ok, false);
+  assert.equal(host.setApiKey("opencode-zen", 42).ok, false);
+
+  const cleared = host.clearApiKey("opencode-zen");
+  assert.equal(cleared.ok, true);
+  assert.equal(
+    host.getState().providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
+    false,
+  );
+  host.dispose();
+});
+
+test("host: config updates validate, persist and reject unsafe values", () => {
+  const configPath = testConfigPath();
+  const host = new AgentHost({ configPath, helper: null });
+  const ok = host.updateConfig({ agent: { mode: "guide" }, general: { language: "en" } });
+  assert.equal(ok.ok, true);
+  assert.equal(host.getState().config.agent.mode, "guide");
+  assert.equal(host.getState().config.general.language, "en");
+  assert.equal(JSON.parse(readFileSync(configPath, "utf8")).agent.mode, "guide");
+
+  const bad = host.updateConfig({ privacy: { telemetry: true } });
+  assert.equal(bad.ok, false);
+  assert.ok(bad.ok === false && bad.errors.some((line) => line.includes("telemetry")));
+  assert.equal(host.getState().config.privacy.telemetry, false);
+  assert.equal(JSON.parse(readFileSync(configPath, "utf8")).privacy.telemetry, false);
+
+  const unknown = host.updateConfig({ agent: { mode: "warp" } });
+  assert.equal(unknown.ok, false);
+  host.dispose();
+});
+
+test("host: cloud run is blocked until consent and key are present", async () => {
+  const configPath = testConfigPath();
+  let factoryCalls = 0;
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    providerFactory: scriptedFactory('{"action":"done","message":"ok"}\n', () => factoryCalls++),
+  });
+  const blocked = host.run("open notepad");
+  assert.equal(blocked.accepted, false);
+  assert.equal(blocked.accepted === false && blocked.code, "consent_required");
+  assert.equal(factoryCalls, 0);
+
+  host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  const noKey = host.run("open notepad");
+  assert.equal(noKey.accepted, false);
+  assert.equal(noKey.accepted === false && noKey.code, "missing_api_key");
+
+  host.setApiKey("opencode-zen", "sk-test-key");
+  assert.equal(host.run("   ").accepted, false);
+  assert.equal(host.run("x".repeat(4001)).accepted === false, true);
+  host.dispose();
+});
+
+test("host: dry-run session streams events, redacts typed text, executes zero real input", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const channels: string[] = [];
+  let sawKey: string | undefined;
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (channel, payload) => {
+      channels.push(channel);
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory(
+      '{"action":"type","text":"hunter2-secret"}\n{"action":"click","x":500,"y":500}\n{"action":"done","message":"finished"}\n',
+      (input) => {
+        sawKey = input.apiKey;
+      },
+    ),
+  });
+  host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  host.setApiKey("opencode-zen", "sk-test-key");
+  const accepted = host.run("type hello");
+  assert.deepEqual(accepted, { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  assert.equal(finished.executed, 3);
+  assert.equal(finished.message, "finished");
+
+  const serialized = JSON.stringify(events);
+  assert.equal(serialized.includes("hunter2-secret"), false);
+  assert.ok(serialized.includes("[redacted:14 chars]"));
+  assert.ok(serialized.includes("run_started"));
+  assert.equal(sawKey, "sk-test-key");
+  assert.ok(channels.includes("skyfall:state"));
+  assert.equal(events.some((event) => event.type === "session" && event.event.type === "approval_required"), false);
+
+  const startedAt = Date.now();
+  await waitFor(() => host.getState().agent.running === false);
+  assert.ok(Date.now() - startedAt < 1000);
+  host.dispose();
+});
+
+test("host: approval-required actions halt until approved, and denial blocks", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"launch_app","name":"notepad"}\n{"action":"done","message":"opened"}\n'),
+  });
+  host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("open notepad"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "approval_request"));
+  const request = events.find((event) => event.type === "approval_request");
+  assert.ok(request && request.type === "approval_request");
+  assert.equal(request.action.action, "launch_app");
+  assert.equal(events.some((event) => event.type === "finished"), false);
+  host.approve(request.requestId, true);
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  const resolved = events.find((event) => event.type === "approval_resolved");
+  assert.ok(resolved && resolved.type === "approval_resolved");
+  assert.equal(resolved.approved, true);
+  assert.equal(resolved.reason, "user");
+  await waitFor(() => host.getState().agent.running === false);
+
+  // Second run: deny approval.
+  events.length = 0;
+  assert.deepEqual(host.run("open notepad again"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "approval_request"));
+  const second = events.find((event) => event.type === "approval_request");
+  assert.ok(second && second.type === "approval_request");
+  host.approve(second.requestId, false);
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const denied = events.find((event) => event.type === "finished");
+  assert.ok(denied && denied.type === "finished");
+  assert.equal(denied.status, "blocked");
+  host.dispose();
+});
+
+test("host: kill switch aborts an active run and can be re-armed", async () => {
+  const configPath = testConfigPath();
+  const fake = fakeHelper();
+  const events: AgentEventView[] = [];
+  const killEvents: unknown[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+      if (channel === "skyfall:kill-switch") killEvents.push(payload);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream(prompt) {
+        yield '{"action":"wait","ms":5}\n';
+        await new Promise<void>((resolve) => {
+          if (prompt.signal?.aborted) resolve();
+          else prompt.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    }),
+  });
+  await host.start();
+  assert.equal(host.getState().helper.running, true);
+  assert.equal(host.getState().helper.hookActive, true);
+  assert.equal(host.getState().killSwitch.armed, true);
+
+  host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("wait forever"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "session"));
+  fake.fire({ type: "kill_switch", ts: 123456 });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "aborted");
+  assert.deepEqual(killEvents, [{ ts: 123456 }]);
+  assert.equal(host.getState().killSwitch.armed, false);
+  assert.equal(host.getState().killSwitch.lastTriggeredAt, 123456);
+
+  const rearmed = await host.armHelper();
+  assert.equal(rearmed.ok, true);
+  assert.equal(host.getState().killSwitch.armed, true);
+  assert.equal(fake.armCalls(), 1);
+  host.dispose();
+});
+
+test("host: config safety rule overrides reach the session safety gate", async () => {
+  const configPath = testConfigPath();
+  let output = '{"action":"launch_app","name":"notepad"}\n{"action":"done","message":"ok"}\n';
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream() {
+        yield output;
+      },
+    }),
+  });
+  host.updateConfig({
+    privacy: { providerConsent: { "opencode-zen": true } },
+    safety: { rules: { launch_app: "allow" } },
+  });
+  host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("open notepad"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  let finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  assert.equal(events.some((event) => event.type === "approval_request"), false);
+  await waitFor(() => host.getState().agent.running === false);
+
+  events.length = 0;
+  output = '{"action":"click","x":10,"y":20}\n{"action":"done"}\n';
+  host.updateConfig({ safety: { rules: { click: "deny" } } });
+  assert.deepEqual(host.run("click something"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "blocked");
+  assert.equal(finished.executed, 0);
+  const blocked = events.find(
+    (event) => event.type === "session" && event.event.type === "blocked",
+  );
+  assert.ok(blocked && blocked.type === "session" && blocked.event.type === "blocked");
+  assert.equal(blocked.event.reason, "safety_denied");
+  assert.equal(events.some((event) => event.type === "approval_request"), false);
+  await waitFor(() => host.getState().agent.running === false);
+  host.dispose();
+});
+
+test("host: input modes require an armed helper and execute through it once armed", async () => {
+  const configPath = testConfigPath();
+  const fake = fakeHelper();
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory(
+      '{"action":"click","x":100,"y":200}\n{"action":"done","message":"clicked"}\n',
+    ),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  host.setApiKey("opencode-zen", "sk-test-key");
+  fake.fire({ type: "kill_switch", ts: 777 });
+  assert.equal(host.getState().killSwitch.armed, false);
+  const blocked = host.run("click");
+  assert.equal(blocked.accepted, false);
+  assert.equal(blocked.accepted === false && blocked.code, "helper_unavailable");
+  assert.equal(fake.inputCalls(), 0);
+
+  const rearmed = await host.armHelper();
+  assert.equal(rearmed.ok, true);
+  assert.deepEqual(host.run("click"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  assert.equal(finished.executed, 2);
+  await waitFor(() => fake.inputCalls() === 1 && host.getState().agent.running === false);
+  host.dispose();
+});

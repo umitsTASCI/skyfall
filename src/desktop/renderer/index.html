@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Skyfall</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./renderer.js"></script>
+  </head>
+  <body>
+    <div id="app" class="app">
+      <header class="titlebar">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+            <defs>
+              <linearGradient id="sfg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#ffb454" />
+                <stop offset="1" stop-color="#5eead4" />
+              </linearGradient>
+            </defs>
+            <rect x="1" y="1" width="30" height="30" rx="9" fill="#11151d" stroke="#2a3142" />
+            <path d="M9 9.5 L16 17 L23 9.5" fill="none" stroke="url(#sfg)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M9 15.5 L16 23 L23 15.5" fill="none" stroke="url(#sfg)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.55" />
+            <circle cx="16" cy="26.2" r="1.4" fill="#ffb454" />
+          </svg>
+          <span class="brand-name">SKYFALL</span>
+          <span class="brand-sub">LOCAL DESKTOP AGENT</span>
+        </div>
+        <div class="titlebar-meta">
+          <span id="mode-pill" class="pill pill-mint">DRY RUN</span>
+          <span id="helper-pill" class="pill">HELPER…</span>
+        </div>
+        <div class="window-controls">
+          <button id="pin-button" class="icon-btn" type="button" title="Her zaman üstte" aria-label="Her zaman üstte" aria-pressed="false">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5 13.5 6.5 11.8 6.9 9.4 9.3 9.8 11.6 8.7 12.7 6.1 10.1 3 13.2 2.8 13 5.9 9.9 3.3 7.3 4.4 6.2 6.7 6.6 9.1 4.2Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="settings-button" class="icon-btn" type="button" title="Ayarlar" aria-label="Ayarlar">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.7v1.5M8 12.8v1.5M1.7 8h1.5M12.8 8h1.5M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          </button>
+          <button id="minimize-button" class="icon-btn" type="button" title="Küçült" aria-label="Küçült">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+          <button id="close-button" class="icon-btn icon-btn-danger" type="button" title="Kapat" aria-label="Kapat">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="console" aria-label="Görev konsolu">
+          <div id="mode-rail" class="mode-rail" role="group" aria-label="Ajan modu"></div>
+
+          <div id="kill-banner" class="kill-banner" hidden role="alert">
+            <div class="kill-text">
+              <strong>Acil durdurma tetiklendi.</strong>
+              <span id="kill-banner-detail">Esc ×2 algılandı; tüm eylemler durduruldu ve yardımcı devre dışı bırakıldı.</span>
+            </div>
+            <button id="rearm-button" class="btn btn-sm" type="button">Yeniden kur</button>
+          </div>
+
+          <div id="approval-panel" class="approval-panel" hidden role="alertdialog" aria-label="Eylem onayı">
+            <div class="approval-head">
+              <span>ONAY GEREKLİ</span>
+              <span id="approval-countdown" class="mono"></span>
+            </div>
+            <div id="approval-action" class="approval-action"></div>
+            <div class="approval-actions">
+              <button id="approve-button" class="btn btn-primary btn-sm" type="button">Onayla ve çalıştır</button>
+              <button id="deny-button" class="btn btn-danger btn-sm" type="button">Reddet</button>
+            </div>
+          </div>
+
+          <div class="composer">
+            <div class="composer-label">
+              <span>GÖREV</span>
+              <span id="composer-mode-note"></span>
+            </div>
+            <textarea id="task-input" rows="3" placeholder="Örn. Notepad'i aç, 'Merhaba' yaz ve kaydet…" spellcheck="false"></textarea>
+            <div id="run-blockers" class="blockers" hidden></div>
+            <div id="composer-error" class="composer-error" hidden role="alert"></div>
+            <div class="composer-foot">
+              <span class="composer-hint">Ctrl+Enter çalıştır · Esc×2 her yerde acil durdurur</span>
+              <button id="run-button" class="btn btn-primary" type="button">Çalıştır</button>
+            </div>
+          </div>
+
+          <div class="activity-panel">
+            <div class="panel-head">
+              <h2>AKIŞ</h2>
+              <span id="session-status" class="mono muted">HAZIR</span>
+              <span class="spacer"></span>
+              <button id="clear-log-button" class="btn btn-ghost btn-sm" type="button">Temizle</button>
+            </div>
+            <div id="activity-empty" class="activity-empty">
+              <strong>Henüz bir çalıştırma yok.</strong>
+              <span>Yazdığınız görev planlayıcıya gider; her eylem yerel güvenlik kapısından geçer ve burada satır satır görünür.</span>
+            </div>
+            <div id="activity" class="activity" aria-live="polite"></div>
+          </div>
+        </section>
+
+        <aside class="rail" aria-label="Durum ve veri akışı">
+          <section class="rail-card">
+            <div class="rail-title"><span>SAĞLAYICI</span><span id="rail-provider-badge"></span></div>
+            <div id="rail-provider" class="rail-body"></div>
+          </section>
+          <section class="rail-card">
+            <div class="rail-title"><span>GİZLİLİK</span><span class="badge badge-mint">YEREL ÖNCE</span></div>
+            <div id="rail-privacy" class="rail-body"></div>
+          </section>
+          <section class="rail-card">
+            <div class="rail-title"><span>YAKALAMA</span><span id="rail-capture-badge"></span></div>
+            <div id="rail-capture" class="rail-body"></div>
+          </section>
+          <section class="rail-card">
+            <div class="rail-title"><span>ACİL DURDURMA</span></div>
+            <div id="rail-safety" class="rail-body"></div>
+          </section>
+        </aside>
+      </main>
+
+      <div id="settings-backdrop" class="drawer-backdrop" hidden></div>
+      <aside id="settings-drawer" class="drawer" hidden aria-label="Ayarlar">
+        <header class="drawer-head">
+          <div>
+            <h2>Ayarlar</h2>
+            <p id="config-path" class="mono muted"></p>
+          </div>
+          <button id="settings-close" class="icon-btn" type="button" aria-label="Ayarları kapat">✕</button>
+        </header>
+        <div class="drawer-body">
+          <nav id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Ayar bölümleri"></nav>
+          <div id="settings-panel" class="settings-panel" role="tabpanel"></div>
+        </div>
+        <footer class="drawer-foot">
+          <span id="save-status" class="muted">Değişiklikler anında kaydedilir.</span>
+          <span class="muted">API anahtarları yalnızca oturum belleğinde tutulur.</span>
+        </footer>
+      </aside>
+
+      <div id="confirm-modal" class="modal-backdrop" hidden>
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+          <h3 id="confirm-title">Modu değiştir</h3>
+          <p id="confirm-text"></p>
+          <div class="modal-actions">
+            <button id="confirm-cancel" class="btn btn-ghost btn-sm" type="button">Vazgeç</button>
+            <button id="confirm-ok" class="btn btn-primary btn-sm" type="button">Etkinleştir</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

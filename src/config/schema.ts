@@ -1,0 +1,558 @@
+import { ACTION_KINDS, type ActionKind } from "../protocol/actions.ts";
+import type { SafetyDecision } from "../core/safety.ts";
+
+export const AGENT_MODES = ["dry_run", "guide", "background", "drive", "live"] as const;
+export type AgentMode = (typeof AGENT_MODES)[number];
+export type ProviderPreset = "opencode-zen" | "deepseek" | "ollama" | "custom";
+export type CaptureBackend = "auto" | "gdi" | "dxgi" | "desktop_capturer";
+
+export interface ProviderProfile {
+  preset: ProviderPreset;
+  baseUrl: string;
+  model: string;
+  local: boolean;
+  vision: boolean;
+  consentToSendFrames: boolean;
+  maxTokens: number;
+  temperature: number;
+}
+
+export interface SkyfallConfig {
+  version: 1;
+  general: {
+    language: "tr" | "en";
+    theme: "dark" | "light" | "system";
+    startOnLogin: boolean;
+    startMinimized: boolean;
+    showTray: boolean;
+    onboardingComplete: boolean;
+  };
+  providers: {
+    active: string;
+    profiles: Record<string, ProviderProfile>;
+  };
+  capture: {
+    backend: CaptureBackend;
+    targetFps: number;
+    frameBudgetMs: number;
+    maxWidth: number;
+    maxHeight: number;
+    jpegQuality: number;
+    diffThreshold: number;
+    ringBufferFrames: number;
+    saveFrames: boolean;
+  };
+  vision: {
+    somEnabled: boolean;
+    somMaxTargets: number;
+    ocrEnabled: boolean;
+    ocrBackend: "windows" | "tesseract" | "off";
+    analyzeHz: number;
+  };
+  voice: {
+    enabled: boolean;
+    pushToTalk: boolean;
+    hotkey: string;
+    wakeWord: string;
+    stt: "local_whisper" | "provider" | "off";
+    tts: "system" | "local" | "off";
+    localWhisperModel: string;
+  };
+  agent: {
+    mode: AgentMode;
+    plannerHz: number;
+    maxTurns: number;
+    maxStepsPerTask: number;
+    stepTimeoutMs: number;
+    verifyAfterAction: boolean;
+    confirmIrreversible: boolean;
+  };
+  safety: {
+    killSwitch: {
+      key: "Escape";
+      presses: number;
+      windowMs: number;
+    };
+    blockSecureFields: true;
+    rules: Partial<Record<ActionKind, SafetyDecision>>;
+    approvalTimeoutMs: number;
+  };
+  privacy: {
+    telemetry: boolean;
+    crashReports: boolean;
+    providerConsent: Record<string, boolean>;
+    shareFramesWithCloud: boolean;
+    shareAudioWithCloud: boolean;
+    storeTypedText: boolean;
+    storeScreenshots: boolean;
+    logLevel: "debug" | "info" | "warn" | "error";
+    logRetentionDays: number;
+    frameRetentionSeconds: number;
+  };
+  network: {
+    proxyMode: "system" | "none" | "manual";
+    proxyUrl: string;
+    allowlistOnly: boolean;
+    allowedHosts: string[];
+  };
+  integrations: {
+    mcp: { enabled: boolean; port: number; bind: "127.0.0.1" };
+    cli: { enabled: boolean };
+    webhooks: { enabled: boolean; endpoints: string[] };
+  };
+  performance: {
+    capturePriority: "normal" | "high";
+    useGpu: boolean;
+    budgetWarningMs: number;
+  };
+  developer: {
+    devMode: boolean;
+    showOverlay: boolean;
+    replay: { enabled: boolean; maxSeconds: number };
+    benchOnStart: boolean;
+  };
+}
+
+export const PROVIDER_PRESETS: Record<
+  Exclude<ProviderPreset, "custom">,
+  Omit<ProviderProfile, "preset" | "consentToSendFrames">
+> = {
+  "opencode-zen": {
+    baseUrl: "https://opencode.ai/zen/v1",
+    model: "deepseek-v4.1-flash-free",
+    local: false,
+    vision: false,
+    maxTokens: 1024,
+    temperature: 0.2,
+  },
+  deepseek: {
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat",
+    local: false,
+    vision: false,
+    maxTokens: 1024,
+    temperature: 0.2,
+  },
+  ollama: {
+    baseUrl: "http://127.0.0.1:11434/v1",
+    model: "qwen2.5vl:7b",
+    local: true,
+    vision: true,
+    maxTokens: 1024,
+    temperature: 0.2,
+  },
+};
+
+export function createDefaultConfig(): SkyfallConfig {
+  return {
+    version: 1,
+    general: {
+      language: "tr",
+      theme: "dark",
+      startOnLogin: false,
+      startMinimized: false,
+      showTray: true,
+      onboardingComplete: false,
+    },
+    providers: {
+      active: "opencode-zen",
+      profiles: {
+        "opencode-zen": { preset: "opencode-zen", ...PROVIDER_PRESETS["opencode-zen"], consentToSendFrames: false },
+        deepseek: { preset: "deepseek", ...PROVIDER_PRESETS.deepseek, consentToSendFrames: false },
+        ollama: { preset: "ollama", ...PROVIDER_PRESETS.ollama, consentToSendFrames: true },
+      },
+    },
+    capture: {
+      backend: "auto",
+      targetFps: 60,
+      frameBudgetMs: 16,
+      maxWidth: 1280,
+      maxHeight: 720,
+      jpegQuality: 70,
+      diffThreshold: 0.02,
+      ringBufferFrames: 8,
+      saveFrames: false,
+    },
+    vision: {
+      somEnabled: true,
+      somMaxTargets: 64,
+      ocrEnabled: false,
+      ocrBackend: "off",
+      analyzeHz: 2,
+    },
+    voice: {
+      enabled: true,
+      pushToTalk: true,
+      hotkey: "Ctrl+Shift+Space",
+      wakeWord: "skyfall",
+      stt: "local_whisper",
+      tts: "system",
+      localWhisperModel: "base",
+    },
+    agent: {
+      mode: "dry_run",
+      plannerHz: 1,
+      maxTurns: 5,
+      maxStepsPerTask: 40,
+      stepTimeoutMs: 30000,
+      verifyAfterAction: true,
+      confirmIrreversible: true,
+    },
+    safety: {
+      killSwitch: { key: "Escape", presses: 2, windowMs: 600 },
+      blockSecureFields: true,
+      rules: {},
+      approvalTimeoutMs: 60000,
+    },
+    privacy: {
+      telemetry: false,
+      crashReports: false,
+      providerConsent: {
+        "opencode-zen": false,
+        deepseek: false,
+        ollama: true,
+      },
+      shareFramesWithCloud: false,
+      shareAudioWithCloud: false,
+      storeTypedText: false,
+      storeScreenshots: false,
+      logLevel: "info",
+      logRetentionDays: 7,
+      frameRetentionSeconds: 0,
+    },
+    network: {
+      proxyMode: "system",
+      proxyUrl: "",
+      allowlistOnly: true,
+      allowedHosts: ["opencode.ai", "api.deepseek.com", "127.0.0.1", "localhost"],
+    },
+    integrations: {
+      mcp: { enabled: false, port: 43110, bind: "127.0.0.1" },
+      cli: { enabled: false },
+      webhooks: { enabled: false, endpoints: [] },
+    },
+    performance: {
+      capturePriority: "normal",
+      useGpu: true,
+      budgetWarningMs: 50,
+    },
+    developer: {
+      devMode: false,
+      showOverlay: true,
+      replay: { enabled: false, maxSeconds: 10 },
+      benchOnStart: false,
+    },
+  };
+}
+
+type StringSpec = { kind: "string"; enum?: readonly string[] };
+type NumberSpec = { kind: "number"; min?: number; max?: number; integer?: boolean };
+type BooleanSpec = { kind: "boolean" };
+type ObjectSpec = { kind: "object"; fields: Record<string, FieldSpec> };
+type RecordSpec = { kind: "record"; values: FieldSpec; keys?: readonly string[] };
+type ArraySpec = { kind: "array"; items: FieldSpec };
+export type FieldSpec =
+  | StringSpec
+  | NumberSpec
+  | BooleanSpec
+  | ObjectSpec
+  | RecordSpec
+  | ArraySpec;
+
+const str = (values?: readonly string[]): StringSpec => ({ kind: "string", ...(values ? { enum: values } : {}) });
+const bool = (): BooleanSpec => ({ kind: "boolean" });
+const num = (min: number, max: number, integer = false): NumberSpec => ({
+  kind: "number",
+  min,
+  max,
+  ...(integer ? { integer: true } : {}),
+});
+const obj = (fields: Record<string, FieldSpec>): ObjectSpec => ({ kind: "object", fields });
+const arr = (items: FieldSpec): ArraySpec => ({ kind: "array", items });
+
+const providerProfileSpec = obj({
+  preset: str(["opencode-zen", "deepseek", "ollama", "custom"]),
+  baseUrl: str(),
+  model: str(),
+  local: bool(),
+  vision: bool(),
+  consentToSendFrames: bool(),
+  maxTokens: num(64, 32768, true),
+  temperature: num(0, 2),
+});
+
+const CONFIG_SPEC = obj({
+  version: num(1, 1, true),
+  general: obj({
+    language: str(["tr", "en"]),
+    theme: str(["dark", "light", "system"]),
+    startOnLogin: bool(),
+    startMinimized: bool(),
+    showTray: bool(),
+    onboardingComplete: bool(),
+  }),
+  providers: obj({
+    active: str(),
+    profiles: { kind: "record", values: providerProfileSpec },
+  }),
+  capture: obj({
+    backend: str(["auto", "gdi", "dxgi", "desktop_capturer"]),
+    targetFps: num(1, 120, true),
+    frameBudgetMs: num(1, 100),
+    maxWidth: num(160, 7680, true),
+    maxHeight: num(120, 4320, true),
+    jpegQuality: num(10, 100, true),
+    diffThreshold: num(0, 1),
+    ringBufferFrames: num(1, 240, true),
+    saveFrames: bool(),
+  }),
+  vision: obj({
+    somEnabled: bool(),
+    somMaxTargets: num(1, 500, true),
+    ocrEnabled: bool(),
+    ocrBackend: str(["windows", "tesseract", "off"]),
+    analyzeHz: num(0.1, 30),
+  }),
+  voice: obj({
+    enabled: bool(),
+    pushToTalk: bool(),
+    hotkey: str(),
+    wakeWord: str(),
+    stt: str(["local_whisper", "provider", "off"]),
+    tts: str(["system", "local", "off"]),
+    localWhisperModel: str(),
+  }),
+  agent: obj({
+    mode: str(["dry_run", "guide", "background", "drive", "live"]),
+    plannerHz: num(0.1, 10),
+    maxTurns: num(1, 20, true),
+    maxStepsPerTask: num(1, 200, true),
+    stepTimeoutMs: num(100, 300000, true),
+    verifyAfterAction: bool(),
+    confirmIrreversible: bool(),
+  }),
+  safety: obj({
+    killSwitch: obj({
+      key: str(["Escape"]),
+      presses: num(1, 5, true),
+      windowMs: num(100, 3000, true),
+    }),
+    blockSecureFields: bool(),
+    rules: { kind: "record", values: str(["allow", "ask", "deny"]), keys: ACTION_KINDS },
+    approvalTimeoutMs: num(1000, 600000, true),
+  }),
+  privacy: obj({
+    telemetry: bool(),
+    crashReports: bool(),
+    providerConsent: { kind: "record", values: bool() },
+    shareFramesWithCloud: bool(),
+    shareAudioWithCloud: bool(),
+    storeTypedText: bool(),
+    storeScreenshots: bool(),
+    logLevel: str(["debug", "info", "warn", "error"]),
+    logRetentionDays: num(1, 365, true),
+    frameRetentionSeconds: num(0, 3600, true),
+  }),
+  network: obj({
+    proxyMode: str(["system", "none", "manual"]),
+    proxyUrl: str(),
+    allowlistOnly: bool(),
+    allowedHosts: arr(str()),
+  }),
+  integrations: obj({
+    mcp: obj({ enabled: bool(), port: num(1024, 65535, true), bind: str(["127.0.0.1"]) }),
+    cli: obj({ enabled: bool() }),
+    webhooks: obj({ enabled: bool(), endpoints: arr(str()) }),
+  }),
+  performance: obj({
+    capturePriority: str(["normal", "high"]),
+    useGpu: bool(),
+    budgetWarningMs: num(1, 1000),
+  }),
+  developer: obj({
+    devMode: bool(),
+    showOverlay: bool(),
+    replay: obj({ enabled: bool(), maxSeconds: num(1, 300, true) }),
+    benchOnStart: bool(),
+  }),
+});
+
+export class ConfigError extends Error {
+  readonly errors: string[];
+  constructor(errors: string[]) {
+    super(`Invalid Skyfall config:\n${errors.join("\n")}`);
+    this.name = "ConfigError";
+    this.errors = errors;
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateValue(
+  value: unknown,
+  spec: FieldSpec,
+  path: string,
+  errors: string[],
+): void {
+  switch (spec.kind) {
+    case "string":
+      if (typeof value !== "string") {
+        errors.push(`${path}: expected string`);
+      } else if (spec.enum && !spec.enum.includes(value)) {
+        errors.push(`${path}: expected one of ${spec.enum.join(", ")}`);
+      }
+      return;
+    case "number":
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        errors.push(`${path}: expected number`);
+      } else {
+        if (spec.integer && !Number.isInteger(value)) errors.push(`${path}: expected integer`);
+        if (spec.min !== undefined && value < spec.min) errors.push(`${path}: must be >= ${spec.min}`);
+        if (spec.max !== undefined && value > spec.max) errors.push(`${path}: must be <= ${spec.max}`);
+      }
+      return;
+    case "boolean":
+      if (typeof value !== "boolean") errors.push(`${path}: expected boolean`);
+      return;
+    case "object": {
+      if (!isPlainObject(value)) {
+        errors.push(`${path}: expected object`);
+        return;
+      }
+      for (const key of Object.keys(spec.fields)) {
+        if (!(key in value)) {
+          errors.push(`${path}.${key}: missing`);
+        }
+      }
+      for (const key of Object.keys(value)) {
+        const fieldSpec = spec.fields[key];
+        if (!fieldSpec) {
+          errors.push(`${path}.${key}: unknown setting`);
+          continue;
+        }
+        validateValue(value[key], fieldSpec, `${path}.${key}`, errors);
+      }
+      return;
+    }
+    case "record": {
+      if (!isPlainObject(value)) {
+        errors.push(`${path}: expected object`);
+        return;
+      }
+      for (const [key, item] of Object.entries(value)) {
+        if (spec.keys && !spec.keys.includes(key)) {
+          errors.push(`${path}.${key}: unknown entry`);
+          continue;
+        }
+        validateValue(item, spec.values, `${path}.${key}`, errors);
+      }
+      return;
+    }
+    case "array":
+      if (!Array.isArray(value)) {
+        errors.push(`${path}: expected array`);
+        return;
+      }
+      value.forEach((item, index) =>
+        validateValue(item, spec.items, `${path}[${index}]`, errors),
+      );
+      return;
+  }
+}
+
+export interface ValidationResult {
+  ok: boolean;
+  errors: string[];
+}
+
+export function validateConfig(value: unknown): ValidationResult {
+  const errors: string[] = [];
+  validateValue(value, CONFIG_SPEC, "config", errors);
+  if (isPlainObject(value) && isPlainObject(value.providers)) {
+    const active = value.providers.active;
+    const profiles = value.providers.profiles;
+    if (typeof active === "string" && isPlainObject(profiles) && !(active in profiles)) {
+      errors.push(`config.providers.active: unknown provider profile "${active}"`);
+    }
+  }
+  if (isPlainObject(value) && isPlainObject(value.privacy)) {
+    if (value.privacy.telemetry !== false) {
+      errors.push("config.privacy.telemetry: must be false (zero telemetry is enforced)");
+    }
+    if (value.privacy.crashReports !== false) {
+      errors.push("config.privacy.crashReports: must be false (zero telemetry is enforced)");
+    }
+  }
+  if (isPlainObject(value) && isPlainObject(value.safety)) {
+    if (value.safety.blockSecureFields !== true) {
+      errors.push("config.safety.blockSecureFields: must be true (password fields are never writable)");
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export function parseConfig(value: unknown): SkyfallConfig {
+  const result = validateConfig(value);
+  if (!result.ok) throw new ConfigError(result.errors);
+  return value as SkyfallConfig;
+}
+
+function isPlainObjectEntry(value: unknown): value is Record<string, unknown> {
+  return isPlainObject(value);
+}
+
+export function mergeConfig(base: SkyfallConfig, patch: unknown): SkyfallConfig {
+  if (!isPlainObjectEntry(patch)) throw new ConfigError(["config: expected object"]);
+  const merged = mergeValue(base, patch) as Record<string, unknown>;
+  return parseConfig(merged);
+}
+
+function mergeValue(base: unknown, patch: unknown): unknown {
+  if (!isPlainObject(base) || !isPlainObject(patch)) {
+    return Array.isArray(patch) ? patch.map((item) => mergeClone(item)) : patch;
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(base)) result[key] = mergeClone(value);
+  for (const [key, value] of Object.entries(patch)) {
+    const existing = result[key];
+    result[key] =
+      isPlainObject(existing) && isPlainObject(value)
+        ? mergeValue(existing, value)
+        : Array.isArray(value)
+          ? value.map((item) => mergeClone(item))
+          : value;
+  }
+  return result;
+}
+
+function mergeClone(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => mergeClone(item));
+  if (isPlainObject(value)) {
+    const clone: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) clone[key] = mergeClone(item);
+    return clone;
+  }
+  return value;
+}
+
+export function stripUrlCredentials(raw: string): string {
+  try {
+    const url = new URL(raw);
+    if (!url.username && !url.password) return raw;
+    url.username = url.username ? "[redacted]" : "";
+    url.password = url.password ? "[redacted]" : "";
+    return url.toString();
+  } catch {
+    return raw;
+  }
+}
+
+// API keys are never part of config (they live in Windows Credential Manager).
+// Exported config still strips credentials embedded in proxy URLs.
+export function exportConfig(config: SkyfallConfig): SkyfallConfig {
+  const copy = mergeClone(config) as SkyfallConfig;
+  copy.network.proxyUrl = stripUrlCredentials(copy.network.proxyUrl);
+  return copy;
+}

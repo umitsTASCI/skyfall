@@ -1,0 +1,40 @@
+import { contextBridge, ipcRenderer } from "electron";
+import type {
+  AgentEventView,
+  ConfigUpdateResult,
+  HostState,
+  RunAccepted,
+  SkyfallBridge,
+} from "./bridge.ts";
+
+const invoke = ipcRenderer.invoke.bind(ipcRenderer);
+
+const api: SkyfallBridge = {
+  getState: () => invoke("skyfall:state") as Promise<HostState>,
+  updateConfig: (patch: unknown) =>
+    invoke("skyfall:config-update", patch) as Promise<ConfigUpdateResult>,
+  setApiKey: (providerId: string, key: string) =>
+    invoke("skyfall:set-api-key", providerId, key) as Promise<ConfigUpdateResult>,
+  clearApiKey: (providerId: string) =>
+    invoke("skyfall:clear-api-key", providerId) as Promise<ConfigUpdateResult>,
+  run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
+  cancel: () => invoke("skyfall:cancel") as Promise<void>,
+  approve: (requestId: string, approved: boolean) =>
+    invoke("skyfall:approve", requestId, approved) as Promise<void>,
+  armHelper: () => invoke("skyfall:arm-helper") as Promise<ConfigUpdateResult>,
+  minimize: () => invoke("skyfall:window-minimize") as Promise<void>,
+  close: () => invoke("skyfall:window-close") as Promise<void>,
+  setAlwaysOnTop: (on: boolean) => invoke("skyfall:window-always-on-top", on) as Promise<void>,
+  onState: (cb: (state: HostState) => void) => {
+    ipcRenderer.on("skyfall:state", (_event, state: HostState) => cb(state));
+  },
+  onAgentEvent: (cb: (event: AgentEventView) => void) => {
+    ipcRenderer.on("skyfall:agent-event", (_event, event: AgentEventView) => cb(event));
+  },
+  onKillSwitch: (cb: (event: { ts: number }) => void) => {
+    ipcRenderer.on("skyfall:kill-switch", (_event, payload: { ts: number }) => cb(payload));
+  },
+  uiReady: () => invoke("skyfall:ui-ready") as Promise<void>,
+};
+
+contextBridge.exposeInMainWorld("skyfall", api);

@@ -1,0 +1,383 @@
+import { app, BrowserWindow, ipcMain, protocol, type IpcMainInvokeEvent } from "electron";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, extname, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { defaultConfigPath } from "../config/store.ts";
+import type { AgentEventView, HostChannel, HostState } from "./bridge.ts";
+import { AgentHost } from "./host.ts";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const RENDERER_DIR = resolve(HERE, "renderer");
+const PRELOAD_PATH = join(HERE, "preload.cjs");
+const APP_ORIGIN = "skyfall://app";
+const APP_URL = `${APP_ORIGIN}/index.html`;
+const SMOKE = process.env.SKYFALL_SMOKE_TEST === "1";
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: "skyfall",
+    privileges: { standard: true, secure: true, supportFetchAPI: false, stream: false },
+  },
+]);
+
+let mainWindow: BrowserWindow | null = null;
+let host: AgentHost | null = null;
+let smokeTimer: NodeJS.Timeout | undefined;
+let smokeFinishing = false;
+const rendererErrors: string[] = [];
+const smokeShotErrors: string[] = [];
+
+function resolveAppVersion(): string {
+  if (app.isPackaged) return app.getVersion();
+  try {
+    const raw = readFileSync(resolve(HERE, "..", "..", "package.json"), "utf8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version) return parsed.version;
+  } catch {
+    // Fall back to Electron's reported version if package.json is unavailable.
+  }
+  return app.getVersion();
+}
+
+function emitToRenderer(channel: HostChannel, payload: unknown): void {
+  const win = mainWindow;
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  try {
+    win.webContents.send(channel, payload);
+  } catch {
+    // Renderer teardown must never break host state transitions.
+  }
+}
+
+function registerProtocol(): void {
+  protocol.handle("skyfall", async (request) => {
+    try {
+      const url = new URL(request.url);
+      if (url.host !== "app") return new Response("Not found", { status: 404 });
+      const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(pathname);
+      } catch {
+        return new Response("Bad request", { status: 400 });
+      }
+      if (decoded.includes("\0")) return new Response("Bad request", { status: 400 });
+      const filePath = resolve(RENDERER_DIR, `.${decoded}`);
+      if (filePath !== RENDERER_DIR && !filePath.startsWith(RENDERER_DIR + sep)) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const mime = MIME[extname(filePath).toLowerCase()];
+      if (!mime) return new Response("Not found", { status: 404 });
+      const data = await readFile(filePath);
+      return new Response(new Uint8Array(data), {
+        status: 200,
+        headers: {
+          "content-type": mime,
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "content-security-policy":
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        },
+      });
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+  });
+}
+
+function assertSender(event: IpcMainInvokeEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error("Unauthorized IPC sender.");
+  }
+}
+
+function registerIpc(): void {
+  ipcMain.handle("skyfall:state", (event) => {
+    assertSender(event);
+    return host?.getState() ?? null;
+  });
+  ipcMain.handle("skyfall:config-update", (event, patch: unknown) => {
+    assertSender(event);
+    return host?.updateConfig(patch) ?? { ok: false, errors: ["Host not ready."] };
+  });
+  ipcMain.handle("skyfall:set-api-key", (event, providerId: unknown, key: unknown) => {
+    assertSender(event);
+    return (
+      host?.setApiKey(providerId, key) ?? { ok: false, errors: ["Host not ready."] }
+    );
+  });
+  ipcMain.handle("skyfall:clear-api-key", (event, providerId: unknown) => {
+    assertSender(event);
+    return host?.clearApiKey(providerId) ?? { ok: false, errors: ["Host not ready."] };
+  });
+  ipcMain.handle("skyfall:run", (event, task: unknown) => {
+    assertSender(event);
+    return host?.run(task) ?? { accepted: false, code: "host_not_ready", message: "Host not ready." };
+  });
+  ipcMain.handle("skyfall:cancel", (event) => {
+    assertSender(event);
+    host?.cancel();
+  });
+  ipcMain.handle("skyfall:approve", (event, requestId: unknown, approved: unknown) => {
+    assertSender(event);
+    host?.approve(requestId, approved);
+  });
+  ipcMain.handle("skyfall:arm-helper", async (event) => {
+    assertSender(event);
+    return (await host?.armHelper()) ?? { ok: false, errors: ["Host not ready."] };
+  });
+  ipcMain.handle("skyfall:window-minimize", (event) => {
+    assertSender(event);
+    mainWindow?.minimize();
+  });
+  ipcMain.handle("skyfall:window-close", (event) => {
+    assertSender(event);
+    mainWindow?.close();
+  });
+  ipcMain.handle("skyfall:window-always-on-top", (event, on: unknown) => {
+    assertSender(event);
+    mainWindow?.setAlwaysOnTop(on === true);
+  });
+  ipcMain.handle("skyfall:ui-ready", (event) => {
+    assertSender(event);
+    if (SMOKE) void finishSmoke();
+    return true;
+  });
+}
+
+function createWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 980,
+    height: 700,
+    minWidth: 820,
+    minHeight: 580,
+    show: false,
+    frame: false,
+    backgroundColor: "#0a0c10",
+    title: "Skyfall",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      spellcheck: false,
+      devTools: !app.isPackaged,
+      safeDialogs: true,
+    },
+  });
+  win.removeMenu();
+  win.setMenuBarVisibility(false);
+
+  const ses = win.webContents.session;
+  ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
+
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (details) => {
+    if (details.url !== APP_URL) details.preventDefault();
+  });
+  win.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  win.webContents.on("console-message", (details) => {
+    // Electron 45 delivers a single Event<WebContentsConsoleMessageEventParams>;
+    // keep the listener arity at one so the deprecated argument form is not used.
+    const info = details as unknown as { level?: unknown; message?: unknown };
+    if (
+      (info.level === "warning" || info.level === "error") &&
+      typeof info.message === "string"
+    ) {
+      // Only capture renderer warnings/errors for smoke diagnostics; never log secrets.
+      rendererErrors.push(info.message.slice(0, 400));
+    }
+  });
+
+  win.once("ready-to-show", () => {
+    if (!SMOKE) win.show();
+  });
+  win.on("closed", () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+  void win.loadURL(APP_URL);
+  return win;
+}
+
+function smokeSummary(): Record<string, unknown> {
+  const state: HostState | null = host?.getState() ?? null;
+  return {
+    title: "Skyfall",
+    configLoadError: state?.configLoadError ?? null,
+    provider: state?.config.providers.active ?? null,
+    mode: state?.config.agent.mode ?? null,
+    telemetry: state?.config.privacy.telemetry ?? null,
+    helperRunning: state?.helper.running ?? false,
+    helperDryRun: state?.helper.dryRun ?? null,
+    helperHookActive: state?.helper.hookActive ?? null,
+    rendererErrors,
+    ...(smokeShotErrors.length > 0 ? { screenshotErrors: smokeShotErrors } : {}),
+  };
+}
+
+async function captureSmokeScreenshot(name: string): Promise<void> {
+  const dir = process.env.SKYFALL_SMOKE_SCREENSHOT;
+  const win = mainWindow;
+  if (!dir || !win) return;
+  try {
+    await mkdir(dir, { recursive: true });
+    let image = await win.webContents.capturePage().catch(() => null);
+    if (!image || image.isEmpty()) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      image = await win.webContents.capturePage();
+    }
+    await writeFile(join(dir, name), image.toPNG());
+  } catch (error) {
+    // Screenshot capture is a QA aid; it never changes the smoke verdict.
+    smokeShotErrors.push(
+      `${name}: ${error instanceof Error ? error.message : "capture failed"}`,
+    );
+  }
+}
+
+async function captureSettingsShots(): Promise<void> {
+  if (!process.env.SKYFALL_SMOKE_SCREENSHOT || !mainWindow) return;
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  await captureSmokeScreenshot("settings-general.png");
+  const tabs = (await mainWindow.webContents.executeJavaScript(
+    "[...document.querySelectorAll('[data-settings-tab]')].map((el) => el.dataset.settingsTab)",
+  )) as string[];
+  for (const tab of tabs) {
+    if (!tab || tab === "general") continue;
+    await mainWindow.webContents.executeJavaScript(
+      `document.querySelector('[data-settings-tab="${tab}"]')?.click()`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    await captureSmokeScreenshot(`settings-${tab}.png`);
+  }
+}
+
+async function finishSmoke(): Promise<void> {
+  if (smokeFinishing) return;
+  smokeFinishing = true;
+  if (smokeTimer) {
+    clearTimeout(smokeTimer);
+    smokeTimer = undefined;
+  }
+  if (process.env.SKYFALL_SMOKE_SCREENSHOT) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await captureSmokeScreenshot("main.png");
+  }
+  // Give the native helper a bounded window to answer its ping before we
+  // summarize, so a slow start is not reported as a missing helper.
+  const helperDeadline = Date.now() + 8000;
+  while (host && host.getState().helper.running === false && Date.now() < helperDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  let bridgeOk = false;
+  let tabCount = 0;
+  let title = "";
+  try {
+    const win = mainWindow;
+    if (win) {
+      const info = (await win.webContents.executeJavaScript(
+        "(() => { const button = document.getElementById('settings-button'); if (button) button.click(); return { title: document.title, bridge: typeof window.skyfall === 'object' && window.skyfall !== null, tabs: document.querySelectorAll('[data-settings-tab]').length, runButton: !!document.getElementById('run-button'), drawerOpen: !document.getElementById('settings-drawer')?.hidden, settingsFields: document.getElementById('settings-panel')?.childElementCount ?? 0 }; })()",
+      )) as {
+        title: string;
+        bridge: boolean;
+        tabs: number;
+        runButton: boolean;
+        drawerOpen: boolean;
+        settingsFields: number;
+      };
+      bridgeOk = info.bridge && info.runButton && info.drawerOpen && info.settingsFields > 0;
+      tabCount = info.tabs;
+      title = info.title;
+      await captureSettingsShots();
+    }
+  } catch (error) {
+    rendererErrors.push(error instanceof Error ? error.message : "Smoke script failed.");
+  }
+  const base = smokeSummary();
+  const summary = {
+    ...base,
+    bridgeOk,
+    tabCount,
+    title,
+  };
+  const helperOk =
+    base.helperRunning === true && base.helperDryRun === true && base.helperHookActive === false;
+  const ok =
+    bridgeOk &&
+    tabCount >= 10 &&
+    rendererErrors.length === 0 &&
+    base.configLoadError === null &&
+    base.mode === "dry_run" &&
+    base.telemetry === false &&
+    helperOk;
+  const line = `${ok ? "SKYFALL_SMOKE_OK" : "SKYFALL_SMOKE_FAIL"} ${JSON.stringify(summary)}\n`;
+  process.stdout.write(line, () => app.exit(ok ? 0 : 1));
+  setTimeout(() => app.exit(ok ? 0 : 1), 1500).unref();
+}
+
+function startHost(): AgentHost {
+  const configPath = SMOKE
+    ? join(tmpdir(), "skyfall-smoke", randomUUID(), "config.json")
+    : defaultConfigPath();
+  const instance = new AgentHost({
+    configPath,
+    appVersion: resolveAppVersion(),
+    helperOptions: SMOKE ? { dryRun: true, noHook: true } : undefined,
+    emit: emitToRenderer,
+  });
+  void instance.start();
+  return instance;
+}
+
+const gotLock = SMOKE ? true : app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    const win = mainWindow;
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+
+  void app.whenReady().then(() => {
+    app.setAppUserModelId("com.skyfall.desktop");
+    registerProtocol();
+    registerIpc();
+    host = startHost();
+    mainWindow = createWindow();
+
+    if (SMOKE) {
+      smokeTimer = setTimeout(() => {
+        rendererErrors.push("Smoke timer expired before renderer ready.");
+        void finishSmoke();
+      }, 30000);
+    }
+  });
+
+  app.on("window-all-closed", () => {
+    app.quit();
+  });
+
+  app.on("before-quit", () => {
+    if (smokeTimer) clearTimeout(smokeTimer);
+    host?.dispose();
+    host = null;
+  });
+}

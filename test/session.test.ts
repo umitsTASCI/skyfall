@@ -1,0 +1,306 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { AgentSession, type SessionEvent, type SessionResult } from "../src/core/session.ts";
+import { DryRunExecutor, type ActionExecutor, type ExecutionContext } from "../src/core/executor.ts";
+import { SafetyGate } from "../src/core/safety.ts";
+import { TargetError, type WorldState } from "../src/core/world.ts";
+import { ScriptedProvider } from "./support.ts";
+
+function world(overrides: Partial<WorldState> = {}): WorldState {
+  return {
+    frameHash: "frame-1",
+    timestamp: 1000,
+    displayVersion: 1,
+    targets: [
+      { id: "e1", label: "Tile 2", x: 100, y: 100, width: 200, height: 100 },
+      { id: "e2", label: "Tile 4", x: 500, y: 500, width: 100, height: 100 },
+    ],
+    ...overrides,
+  };
+}
+
+test("dry-run session resolves targets, gates actions and ends on done", async () => {
+  const provider = new ScriptedProvider(
+    '{"action":"click","id":"e1"}\n{"action":"click","x":900,"y":100}\n{"action":"say","text":"moving"}\n{"action":"done","message":"clicked"}\n',
+  );
+  const executor = new DryRunExecutor();
+  const events: SessionEvent[] = [];
+  const session = new AgentSession({
+    provider,
+    executor,
+    getWorld: () => world(),
+    mode: "dry_run",
+    onEvent: (event) => events.push(event),
+  });
+  const result = await session.run("click the tile");
+  assert.equal(result.status, "done");
+  assert.equal(result.message, "clicked");
+  assert.equal(result.turns, 1);
+  assert.equal(result.records.length, 4);
+  assert.deepEqual(
+    executor.executed.map((item) => [item.action.action, item.target]),
+    [
+      ["click", { x: 200, y: 150 }],
+      ["click", { x: 900, y: 100 }],
+    ],
+  );
+  assert.ok(executor.executed.every((item) => item.dryRun));
+  assert.ok(events.some((event) => event.type === "done" && event.message === "clicked"));
+  assert.ok(events.some((event) => event.type === "say" && event.text === "moving"));
+  assert.equal(provider.prompts.length, 1);
+  assert.ok(provider.prompts[0]?.system.includes("one complete action per line"));
+  assert.ok(provider.prompts[0]?.user.includes("Tile 2"));
+});
+
+test("non-dry-run modes pass dryRun=false to the executor", async () => {
+  const provider = new ScriptedProvider('{"action":"move","x":10,"y":20}\n{"action":"done"}\n');
+  const seen: boolean[] = [];
+  const executor: ActionExecutor = {
+    async execute(action, target, context: ExecutionContext) {
+      assert.equal(action.action, "move");
+      assert.deepEqual(target, { x: 10, y: 20 });
+      seen.push(context.dryRun);
+    },
+  };
+  const result = await new AgentSession({ provider, executor, mode: "live" }).run("move");
+  assert.equal(result.status, "done");
+  assert.deepEqual(seen, [false]);
+});
+
+test("approval-required actions halt when not approved", async () => {
+  const provider = new ScriptedProvider('{"action":"launch_app","name":"notepad"}\n');
+  const executor = new DryRunExecutor();
+  const events: SessionEvent[] = [];
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "dry_run",
+    onEvent: (event) => events.push(event),
+  }).run("open notepad");
+  assert.equal(result.status, "blocked");
+  assert.equal(result.records[0]?.decision, "ask");
+  assert.equal(result.records[0]?.note, "approval_declined");
+  assert.equal(executor.executed.length, 0);
+  assert.ok(events.some((event) => event.type === "approval_required"));
+  assert.ok(events.some((event) => event.type === "blocked" && event.reason === "approval_declined"));
+});
+
+test("approval handler can approve an ask action", async () => {
+  const provider = new ScriptedProvider('{"action":"launch_app","name":"notepad"}\n{"action":"done"}\n');
+  const executor = new DryRunExecutor();
+  let approvals = 0;
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "background",
+    approve: async () => {
+      approvals++;
+      return true;
+    },
+  }).run("open notepad");
+  assert.equal(result.status, "done");
+  assert.equal(approvals, 1);
+  assert.equal(executor.executed.length, 1);
+  assert.equal(executor.executed[0]?.action.action, "launch_app");
+});
+
+test("secure fields deny typing and never leak typed text in blocked events", async () => {
+  const provider = new ScriptedProvider('{"action":"type","text":"super-secret-password"}\n{"action":"done"}\n');
+  const executor = new DryRunExecutor();
+  const events: SessionEvent[] = [];
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "live",
+    getWorld: () => world({ secureField: true }),
+    onEvent: (event) => events.push(event),
+  }).run("enter password");
+  assert.equal(result.status, "blocked");
+  assert.equal(result.records[0]?.decision, "deny");
+  assert.equal(result.records[0]?.note, "safety_denied");
+  assert.equal(executor.executed.length, 0);
+  assert.equal(JSON.stringify(events).includes("super-secret-password"), false);
+});
+
+test("destructive hotkeys are blocked without approval", async () => {
+  const provider = new ScriptedProvider('{"action":"hotkey","keys":["alt","f4"]}\n');
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({ provider, executor, mode: "live" }).run("close");
+  assert.equal(result.status, "blocked");
+  assert.equal(executor.executed.length, 0);
+});
+
+test("custom safety gate rules deny clicks", async () => {
+  const provider = new ScriptedProvider('{"action":"click","id":"e1"}\n');
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({
+    provider,
+    executor,
+    getWorld: () => world(),
+    safetyGate: new SafetyGate({ click: "deny" }),
+  }).run("click");
+  assert.equal(result.status, "blocked");
+  assert.equal(executor.executed.length, 0);
+});
+
+test("unknown target ids fail safely without executing a click", async () => {
+  const provider = new ScriptedProvider('{"action":"click","id":"e9"}\n');
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({
+    provider,
+    executor,
+    getWorld: () => world(),
+    mode: "live",
+  }).run("click");
+  assert.equal(result.status, "failed");
+  assert.ok(result.error?.includes("Unknown screen target: e9"));
+  assert.equal(executor.executed.length, 0);
+});
+
+test("targets are revalidated on a fresh frame before clicking by id", async () => {
+  const provider = new ScriptedProvider('{"action":"click","id":"e1"}\n');
+  const executor = new DryRunExecutor();
+  let calls = 0;
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "live",
+    getWorld: () => {
+      calls++;
+      return calls === 1
+        ? world()
+        : world({ frameHash: "frame-2", targets: [world().targets[1]!] });
+    },
+  }).run("click e1");
+  assert.equal(result.status, "failed");
+  assert.ok(result.error?.includes("Unknown screen target: e1"));
+  assert.equal(calls, 2);
+  assert.equal(executor.executed.length, 0);
+});
+
+test("fresh frame failure fails the action instead of using a stale target", async () => {
+  const provider = new ScriptedProvider('{"action":"click","id":"e1"}\n');
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "live",
+    getWorld: ({ fresh }) => {
+      if (fresh) throw new TargetError("capture down");
+      return world();
+    },
+  }).run("click e1");
+  assert.equal(result.status, "failed");
+  assert.ok(result.error?.includes("Fresh frame failed"));
+  assert.equal(executor.executed.length, 0);
+});
+
+test("look aborts the current turn and re-prompts with a fresh world", async () => {
+  const provider = new ScriptedProvider(['{"action":"look"}\n{"action":"click","x":5,"y":5}\n', '{"action":"done","message":"looked"}\n']);
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({
+    provider,
+    executor,
+    getWorld: () => world({ frameHash: "fresh" }),
+    mode: "dry_run",
+  }).run("look first");
+  assert.equal(result.status, "done");
+  assert.equal(result.turns, 2);
+  assert.equal(provider.prompts.length, 2);
+  assert.equal(executor.executed.length, 0);
+});
+
+test("maxSteps halts the session", async () => {
+  const provider = new ScriptedProvider('{"action":"move","x":1,"y":1}\n{"action":"move","x":2,"y":2}\n{"action":"done"}\n');
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "dry_run",
+    maxSteps: 1,
+  }).run("move");
+  assert.equal(result.status, "max_steps");
+  assert.equal(executor.executed.length, 1);
+});
+
+test("stream ending without done reports incomplete", async () => {
+  const provider = new ScriptedProvider('{"action":"move","x":1,"y":1}\n');
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({ provider, executor, mode: "dry_run" }).run("move");
+  assert.equal(result.status, "incomplete");
+  assert.equal(executor.executed.length, 1);
+});
+
+test("abort signal stops before calling the provider", async () => {
+  const provider = new ScriptedProvider('{"action":"done"}\n');
+  const executor = new DryRunExecutor();
+  const controller = new AbortController();
+  controller.abort();
+  const result = await new AgentSession({
+    provider,
+    executor,
+    signal: controller.signal,
+  }).run("noop");
+  assert.equal(result.status, "aborted");
+  assert.equal(provider.prompts.length, 0);
+});
+
+test("provider errors become failed results with events", async () => {
+  const provider = {
+    id: "failing",
+    model: "failing",
+    supportsVision: false,
+    async *stream(): AsyncIterable<string> {
+      yield '{"action":"move","x":1,"y":1}\n';
+      throw new Error("provider exploded");
+    },
+  };
+  const executor = new DryRunExecutor();
+  const events: SessionEvent[] = [];
+  const result: SessionResult = await new AgentSession({
+    provider,
+    executor,
+    mode: "dry_run",
+    onEvent: (event) => events.push(event),
+  }).run("move");
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, "provider exploded");
+  assert.ok(events.some((event) => event.type === "error" && event.message === "provider exploded"));
+});
+
+test("wait uses the injected sleep function", async () => {
+  const provider = new ScriptedProvider('{"action":"wait","ms":123}\n{"action":"done"}\n');
+  const sleepCalls: number[] = [];
+  const result = await new AgentSession({
+    provider,
+    executor: new DryRunExecutor(),
+    mode: "dry_run",
+    sleep: async (ms) => {
+      sleepCalls.push(ms);
+    },
+  }).run("wait");
+  assert.equal(result.status, "done");
+  assert.deepEqual(sleepCalls, [123]);
+});
+
+test("streaming executes each action as soon as its line completes", async () => {
+  const order: string[] = [];
+  const provider = {
+    id: "gated",
+    model: "gated",
+    supportsVision: false,
+    async *stream(): AsyncIterable<string> {
+      yield '{"action":"move","x":1,"y":1}\n{"action":"mo';
+      order.push("after-first-line");
+      yield 've","x":2,"y":2}\n{"action":"done"}\n';
+    },
+  };
+  const executor: ActionExecutor = {
+    async execute(action) {
+      if (action.action === "move") order.push(`exec:${action.x}`);
+    },
+  };
+  const result = await new AgentSession({ provider, executor, mode: "dry_run" }).run("moves");
+  assert.equal(result.status, "done");
+  assert.deepEqual(order, ["exec:1", "after-first-line", "exec:2"]);
+});

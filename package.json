@@ -1,0 +1,24 @@
+{
+  "name": "skyfall",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Skyfall — local-first, model-agnostic voice and screen desktop agent.",
+  "type": "module",
+  "main": "dist/desktop/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "build:helper": "dotnet build native/Skyfall.Helper/Skyfall.Helper.csproj -c Release --nologo -v:minimal",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test \"test/*.test.ts\"",
+    "smoke": "node scripts/smoke-electron.mjs",
+    "start": "npm run build && electron dist/desktop/main.js"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "electron": "^45.8.2",
+    "typescript": "^7.1.2"
+  }
+}

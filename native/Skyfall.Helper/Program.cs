@@ -1,0 +1,1219 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+
+namespace Skyfall.Helper;
+
+internal sealed class HelperException : Exception
+{
+    public string Code { get; }
+
+    public HelperException(string code, string message) : base(message)
+    {
+        Code = code;
+    }
+}
+
+internal static class Program
+{
+    private const string Version = "0.1.0";
+    private const int WH_KEYBOARD_LL = 13;
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const int VK_ESCAPE = 0x1B;
+
+    private static readonly object OutLock = new();
+    private static readonly object KillLock = new();
+    private static readonly object HookLock = new();
+    private static bool _armed = true;
+    private static int _escapeCount;
+    private static long _lastEscapeMs;
+    private static long _killWindowMs = 600;
+    private static bool _hookActive;
+    private static IntPtr _hookHandle = IntPtr.Zero;
+    private static LowLevelKeyboardProc? _hookDelegate;
+    private static bool _dryRun;
+    private static bool _noDxgi;
+    private static DxgiCapture? _dxgi;
+    private static long _dxgiNextRetryMs;
+    private static readonly object CaptureGate = new();
+
+    private static async Task<int> Main(string[] args)
+    {
+        Console.InputEncoding = new UTF8Encoding(false);
+        Console.OutputEncoding = new UTF8Encoding(false);
+
+        string? token = Environment.GetEnvironmentVariable("SKYFALL_HELPER_TOKEN");
+        if (string.IsNullOrEmpty(token))
+        {
+            Console.Error.WriteLine("SKYFALL_HELPER_TOKEN is required.");
+            return 2;
+        }
+
+        bool noHook = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--dry-run":
+                    _dryRun = true;
+                    break;
+                case "--no-hook":
+                    noHook = true;
+                    break;
+                case "--no-dxgi":
+                    _noDxgi = true;
+                    break;
+                case "--kill-window-ms":
+                    if (i + 1 < args.Length && long.TryParse(args[++i], out long window))
+                        _killWindowMs = Math.Clamp(window, 100, 5000);
+                    break;
+            }
+        }
+
+        TryEnableDpiAwareness();
+        if (!noHook) StartKeyboardHook();
+
+        WriteJson(new
+        {
+            @event = "hello",
+            version = Version,
+            pid = Environment.ProcessId,
+            dryRun = _dryRun,
+            hook = _hookActive,
+        });
+        // Warm the capture backend off the request path so the first capture
+        // command does not pay D3D device creation cost.
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                lock (CaptureGate)
+                {
+                    EnsureDxgi();
+                    _dxgi?.CaptureFrame(0.5, 100, out _);
+                }
+            }
+            catch
+            {
+                // Capture commands retry and fall back to GDI on their own.
+            }
+        });
+
+        string? line;
+        while ((line = await Console.In.ReadLineAsync()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            JsonElement id = default;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(line);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    WriteError(null, "invalid_request", "Request must be a JSON object.");
+                    continue;
+                }
+                if (root.TryGetProperty("id", out JsonElement idElement)) id = idElement.Clone();
+
+                if (!root.TryGetProperty("token", out JsonElement tokenElement) ||
+                    tokenElement.ValueKind != JsonValueKind.String ||
+                    !FixedTimeEquals(tokenElement.GetString() ?? string.Empty, token))
+                {
+                    WriteError(ToIdObject(id), "unauthorized", "Invalid helper token.");
+                    continue;
+                }
+                if (!root.TryGetProperty("cmd", out JsonElement cmdElement) ||
+                    cmdElement.ValueKind != JsonValueKind.String)
+                {
+                    WriteError(ToIdObject(id), "invalid_request", "Missing cmd.");
+                    continue;
+                }
+
+                try
+                {
+                    object result = await HandleAsync(cmdElement.GetString()!, root);
+                    WriteOk(ToIdObject(id), result);
+                }
+                catch (HelperException ex)
+                {
+                    WriteError(ToIdObject(id), ex.Code, ex.Message);
+                }
+                catch (Exception ex)
+                {
+                    WriteError(ToIdObject(id), "internal_error", ex.Message);
+                }
+            }
+            catch (JsonException)
+            {
+                WriteError(null, "invalid_json", "Request is not valid JSON.");
+            }
+        }
+        return 0;
+    }
+
+    private static async Task<object> HandleAsync(string command, JsonElement root)
+    {
+        JsonElement payload = root.TryGetProperty("payload", out JsonElement p) && p.ValueKind == JsonValueKind.Object
+            ? p
+            : root;
+
+        switch (command)
+        {
+            case "ping":
+                return new
+                {
+                    pong = true,
+                    pid = Environment.ProcessId,
+                    version = Version,
+                    dryRun = _dryRun,
+                    hookActive = Volatile.Read(ref _hookActive),
+                    armed = IsArmed(),
+                };
+            case "arm":
+                SetArmed(true);
+                return new { armed = true };
+            case "status":
+                return new { armed = IsArmed(), hookActive = Volatile.Read(ref _hookActive), dryRun = _dryRun };
+            case "input":
+                return await Task.Run(() => PerformInput(payload));
+            case "capture":
+                return CapturePayload(payload);
+            case "bench_capture":
+                return BenchCapture(payload);
+            case "focus_window":
+                return FocusWindow(payload);
+            case "launch_app":
+                return LaunchApp(payload);
+            default:
+                throw new HelperException("unknown_command", $"Unknown command: {command}");
+        }
+    }
+
+    private static object? ToIdObject(JsonElement id)
+    {
+        if (id.ValueKind == JsonValueKind.Undefined) return null;
+        return id;
+    }
+
+    private static void WriteOk(object? id, object result)
+    {
+        WriteJson(new Dictionary<string, object?> { ["id"] = id, ["ok"] = true, ["result"] = result });
+    }
+
+    private static void WriteError(object? id, string code, string message)
+    {
+        WriteJson(new Dictionary<string, object?>
+        {
+            ["id"] = id,
+            ["ok"] = false,
+            ["error"] = new Dictionary<string, object?> { ["code"] = code, ["message"] = message },
+        });
+    }
+
+    private static void WriteEvent(string name)
+    {
+        WriteJson(new Dictionary<string, object?>
+        {
+            ["event"] = name,
+            ["ts"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        });
+    }
+
+    private static void WriteJson(object value)
+    {
+        lock (OutLock)
+        {
+            Console.Out.WriteLine(JsonSerializer.Serialize(value));
+            Console.Out.Flush();
+        }
+    }
+
+    private static bool FixedTimeEquals(string a, string b)
+    {
+        byte[] left = Encoding.UTF8.GetBytes(a);
+        byte[] right = Encoding.UTF8.GetBytes(b);
+        if (left.Length != right.Length) return false;
+        int diff = 0;
+        for (int i = 0; i < left.Length; i++) diff |= left[i] ^ right[i];
+        return diff == 0;
+    }
+
+    // ---------- Kill switch ----------
+
+    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    private static bool IsArmed()
+    {
+        lock (KillLock) return _armed;
+    }
+
+    private static void SetArmed(bool armed)
+    {
+        lock (KillLock)
+        {
+            _armed = armed;
+            _escapeCount = 0;
+        }
+    }
+
+    private static void StartKeyboardHook()
+    {
+        Thread thread = new(() =>
+        {
+            try
+            {
+                _hookDelegate = HookCallback;
+                _hookHandle = SetWindowsHookExW(WH_KEYBOARD_LL, _hookDelegate, GetModuleHandleW(null), 0);
+                if (_hookHandle == IntPtr.Zero)
+                {
+                    Volatile.Write(ref _hookActive, false);
+                    return;
+                }
+                Volatile.Write(ref _hookActive, true);
+                while (GetMessageW(out MSG msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessageW(ref msg);
+                }
+            }
+            catch
+            {
+                Volatile.Write(ref _hookActive, false);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "SkyfallKeyboardHook",
+        };
+        thread.Start();
+        Thread.Sleep(60);
+    }
+
+    private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
+        {
+            int vk = Marshal.ReadInt32(lParam);
+            if (vk == VK_ESCAPE)
+            {
+                long now = Environment.TickCount64;
+                lock (KillLock)
+                {
+                    if (_escapeCount > 0 && now - _lastEscapeMs <= _killWindowMs)
+                    {
+                        _escapeCount = 0;
+                        if (_armed)
+                        {
+                            _armed = false;
+                            _ = Task.Run(() => WriteEvent("kill_switch"));
+                        }
+                    }
+                    else
+                    {
+                        _escapeCount = 1;
+                        _lastEscapeMs = now;
+                    }
+                }
+            }
+        }
+        return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+    }
+
+    // ---------- Input injection ----------
+
+    private static object PerformInput(JsonElement action)
+    {
+        if (action.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", "input payload must be an object.");
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before injecting input.");
+
+        string kind = RequiredString(action, "action");
+        switch (kind)
+        {
+            case "move":
+            {
+                int x = Normalized(action, "x");
+                int y = Normalized(action, "y");
+                Emit(MouseAbsMove(x, y));
+                return new { performed = true, dryRun = _dryRun };
+            }
+            case "click":
+            case "double_click":
+            case "right_click":
+            {
+                int x = Normalized(action, "x");
+                int y = Normalized(action, "y");
+                bool right = kind == "right_click";
+                uint down = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+                uint up = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+                Emit(MouseAbsMove(x, y), MouseButton(down), MouseButton(up));
+                if (kind == "double_click")
+                {
+                    Thread.Sleep(40);
+                    Emit(MouseButton(down), MouseButton(up));
+                }
+                return new { performed = true, dryRun = _dryRun };
+            }
+            case "drag":
+            {
+                Point from = RequiredPoint(action, "from");
+                Point to = RequiredPoint(action, "to");
+                int durationMs = (int)Math.Clamp(OptionalNumber(action, "durationMs", 300), 0, 60000);
+                int steps = Math.Max(1, Math.Min(60, durationMs / 12));
+                bool downSent = false;
+                try
+                {
+                    Emit(MouseAbsMove(from.X, from.Y));
+                    Emit(MouseButton(MOUSEEVENTF_LEFTDOWN));
+                    downSent = true;
+                    for (int step = 1; step <= steps; step++)
+                    {
+                        if (!IsArmed()) throw new HelperException("kill_switch_active", "Kill switch interrupted drag.");
+                        double t = (double)step / steps;
+                        int nx = (int)Math.Round(from.X + (to.X - from.X) * t);
+                        int ny = (int)Math.Round(from.Y + (to.Y - from.Y) * t);
+                        Emit(MouseAbsMove(nx, ny));
+                        if (durationMs > 0 && step < steps && !_dryRun)
+                            Thread.Sleep(Math.Max(1, durationMs / steps));
+                    }
+                }
+                finally
+                {
+                    if (downSent)
+                    {
+                        try { RawSend(new[] { MouseButton(MOUSEEVENTF_LEFTUP) }); } catch { /* best effort release */ }
+                    }
+                }
+                return new { performed = true, dryRun = _dryRun };
+            }
+            case "scroll":
+            {
+                string direction = RequiredString(action, "direction").ToLowerInvariant();
+                int amount = (int)Math.Clamp(OptionalNumber(action, "amount", 3), 1, 10000);
+                if (action.TryGetProperty("at", out JsonElement at) && at.ValueKind == JsonValueKind.Object)
+                {
+                    Emit(MouseAbsMove(RequiredInt(at, "x", 0, 1000), RequiredInt(at, "y", 0, 1000)));
+                }
+                INPUT wheel = direction switch
+                {
+                    "up" => MouseWheel(Math.Abs(120 * amount)),
+                    "down" => MouseWheel(-Math.Abs(120 * amount)),
+                    "right" => MouseWheel(Math.Abs(120 * amount), horizontal: true),
+                    "left" => MouseWheel(-Math.Abs(120 * amount), horizontal: true),
+                    _ => throw new HelperException("invalid_action", "direction must be up, down, left or right."),
+                };
+                Emit(wheel);
+                return new { performed = true, dryRun = _dryRun };
+            }
+            case "type":
+            {
+                string text = RequiredString(action, "text", allowEmpty: false);
+                if (text.Length > 100000)
+                    throw new HelperException("text_too_long", "Text exceeds 100000 characters.");
+                INPUT[] inputs = BuildTextInputs(text);
+                if (!_dryRun)
+                {
+                    const int chunk = 64;
+                    for (int i = 0; i < inputs.Length; i += chunk)
+                    {
+                        if (!IsArmed())
+                            throw new HelperException("kill_switch_active", "Kill switch interrupted typing.");
+                        int count = Math.Min(chunk, inputs.Length - i);
+                        INPUT[] slice = new INPUT[count];
+                        Array.Copy(inputs, i, slice, 0, count);
+                        RawSend(slice);
+                    }
+                }
+                return new { performed = true, dryRun = _dryRun };
+            }
+            case "press":
+            {
+                string key = RequiredString(action, "key");
+                ushort vk = ResolveKey(key);
+                Emit(KeyInput(vk, down: true), KeyInput(vk, down: false));
+                return new { performed = true, dryRun = _dryRun };
+            }
+            case "hotkey":
+            {
+                if (!action.TryGetProperty("keys", out JsonElement keysEl) || keysEl.ValueKind != JsonValueKind.Array)
+                    throw new HelperException("invalid_action", "hotkey needs keys array.");
+                List<string> keys = new();
+                foreach (JsonElement item in keysEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(item.GetString()))
+                        throw new HelperException("invalid_action", "hotkey keys must be non-empty strings.");
+                    keys.Add(item.GetString()!);
+                }
+                if (keys.Count == 0 || keys.Count > 6)
+                    throw new HelperException("invalid_action", "hotkey needs 1-6 keys.");
+                Emit(BuildHotkeyInputs(keys));
+                return new { performed = true, dryRun = _dryRun };
+            }
+            default:
+                throw new HelperException("invalid_action", $"Unsupported input action: {kind}");
+        }
+    }
+
+    private static INPUT[] BuildHotkeyInputs(List<string> keys)
+    {
+        List<ushort> vks = keys.Select(ResolveKey).ToList();
+        int mainIndex = -1;
+        for (int i = vks.Count - 1; i >= 0; i--)
+        {
+            if (!ModifierKeys.Contains(vks[i]))
+            {
+                mainIndex = i;
+                break;
+            }
+        }
+        if (mainIndex < 0)
+        {
+            // All keys are modifiers: hold them all briefly, release in reverse.
+            INPUT[] modOnly = new INPUT[vks.Count * 2];
+            for (int i = 0; i < vks.Count; i++) modOnly[i] = KeyInput(vks[i], true);
+            for (int i = 0; i < vks.Count; i++) modOnly[vks.Count + i] = KeyInput(vks[vks.Count - 1 - i], false);
+            return modOnly;
+        }
+        for (int i = 0; i < vks.Count; i++)
+        {
+            if (i != mainIndex && !ModifierKeys.Contains(vks[i]))
+                throw new HelperException("invalid_action", "hotkey allows only one non-modifier key.");
+        }
+        List<INPUT> inputs = new();
+        for (int i = 0; i < vks.Count; i++)
+            if (i != mainIndex) inputs.Add(KeyInput(vks[i], true));
+        inputs.Add(KeyInput(vks[mainIndex], true));
+        inputs.Add(KeyInput(vks[mainIndex], false));
+        for (int i = vks.Count - 1; i >= 0; i--)
+            if (i != mainIndex) inputs.Add(KeyInput(vks[i], false));
+        return inputs.ToArray();
+    }
+
+    private static INPUT[] BuildTextInputs(string text)
+    {
+        List<INPUT> inputs = new();
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (ch == '\r')
+            {
+                if (i + 1 < text.Length && text[i + 1] == '\n') continue;
+                inputs.Add(KeyInput(0x0D, true));
+                inputs.Add(KeyInput(0x0D, false));
+                continue;
+            }
+            if (ch == '\n')
+            {
+                inputs.Add(KeyInput(0x0D, true));
+                inputs.Add(KeyInput(0x0D, false));
+                continue;
+            }
+            if (ch == '\t')
+            {
+                inputs.Add(KeyInput(0x09, true));
+                inputs.Add(KeyInput(0x09, false));
+                continue;
+            }
+            inputs.Add(UnicodeInput(ch, true));
+            inputs.Add(UnicodeInput(ch, false));
+        }
+        return inputs.ToArray();
+    }
+
+    private static readonly HashSet<ushort> ModifierKeys = new() { 0x10, 0x11, 0x12, 0x5B };
+
+    private static readonly Dictionary<string, ushort> KeyMap = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["ctrl"] = 0x11,
+        ["control"] = 0x11,
+        ["alt"] = 0x12,
+        ["shift"] = 0x10,
+        ["win"] = 0x5B,
+        ["windows"] = 0x5B,
+        ["meta"] = 0x5B,
+        ["cmd"] = 0x5B,
+        ["enter"] = 0x0D,
+        ["return"] = 0x0D,
+        ["tab"] = 0x09,
+        ["esc"] = 0x1B,
+        ["escape"] = 0x1B,
+        ["space"] = 0x20,
+        ["backspace"] = 0x08,
+        ["back"] = 0x08,
+        ["delete"] = 0x2E,
+        ["del"] = 0x2E,
+        ["insert"] = 0x2D,
+        ["ins"] = 0x2D,
+        ["home"] = 0x24,
+        ["end"] = 0x23,
+        ["pageup"] = 0x21,
+        ["prior"] = 0x21,
+        ["pagedown"] = 0x22,
+        ["next"] = 0x22,
+        ["up"] = 0x26,
+        ["down"] = 0x28,
+        ["left"] = 0x25,
+        ["right"] = 0x27,
+        ["capslock"] = 0x14,
+        ["printscreen"] = 0x2C,
+        ["pause"] = 0x13,
+        ["numlock"] = 0x90,
+        ["scrolllock"] = 0x91,
+        ["semicolon"] = 0xBA,
+        ["plus"] = 0xBB,
+        ["comma"] = 0xBC,
+        ["minus"] = 0xBD,
+        ["period"] = 0xBE,
+        ["slash"] = 0xBF,
+        ["backtick"] = 0xC0,
+        ["lbracket"] = 0xDB,
+        ["backslash"] = 0xDC,
+        ["rbracket"] = 0xDD,
+        ["quote"] = 0xDE,
+        ["f1"] = 0x70,
+        ["f2"] = 0x71,
+        ["f3"] = 0x72,
+        ["f4"] = 0x73,
+        ["f5"] = 0x74,
+        ["f6"] = 0x75,
+        ["f7"] = 0x76,
+        ["f8"] = 0x77,
+        ["f9"] = 0x78,
+        ["f10"] = 0x79,
+        ["f11"] = 0x7A,
+        ["f12"] = 0x7B,
+    };
+
+    private static ushort ResolveKey(string raw)
+    {
+        string key = raw.Trim();
+        if (key.Length == 0) throw new HelperException("invalid_key", "Empty key name.");
+        if (KeyMap.TryGetValue(key, out ushort mapped)) return mapped;
+        if (key.Length == 1)
+        {
+            char ch = key[0];
+            if (ch >= 'a' && ch <= 'z') return (ushort)char.ToUpperInvariant(ch);
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) return (ushort)ch;
+            short scan = VkKeyScanW(ch);
+            if (scan != -1) return (ushort)(scan & 0xFF);
+        }
+        throw new HelperException("invalid_key", $"Unknown key: {key}");
+    }
+
+    private static void Emit(params INPUT[] inputs)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before injecting input.");
+        if (_dryRun) return;
+        RawSend(inputs);
+    }
+
+    private static void RawSend(INPUT[] inputs)
+    {
+        if (inputs.Length == 0) return;
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        if (sent != inputs.Length)
+            throw new HelperException("input_failed", $"SendInput injected {sent}/{inputs.Length} events (error {Marshal.GetLastWin32Error()}).");
+    }
+
+    private static INPUT MouseAbsMove(int normX, int normY)
+    {
+        int ax = (int)Math.Round(Math.Clamp(normX, 0, 1000) * 65535.0 / 1000.0);
+        int ay = (int)Math.Round(Math.Clamp(normY, 0, 1000) * 65535.0 / 1000.0);
+        return new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new INPUTUNION { mi = new MOUSEINPUT { dx = ax, dy = ay, dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE } },
+        };
+    }
+
+    private static INPUT MouseButton(uint flag)
+    {
+        return new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = new MOUSEINPUT { dwFlags = flag } } };
+    }
+
+    private static INPUT MouseWheel(int delta, bool horizontal = false)
+    {
+        return new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new INPUTUNION
+            {
+                mi = new MOUSEINPUT
+                {
+                    mouseData = unchecked((uint)delta),
+                    dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL,
+                },
+            },
+        };
+    }
+
+    private static INPUT KeyInput(ushort vk, bool down)
+    {
+        return new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new INPUTUNION
+            {
+                ki = new KEYBDINPUT { wVk = vk, dwFlags = down ? 0u : KEYEVENTF_KEYUP },
+            },
+        };
+    }
+
+    private static INPUT UnicodeInput(char ch, bool down)
+    {
+        return new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new INPUTUNION
+            {
+                ki = new KEYBDINPUT
+                {
+                    wScan = ch,
+                    dwFlags = KEYEVENTF_UNICODE | (down ? 0u : KEYEVENTF_KEYUP),
+                },
+            },
+        };
+    }
+
+    // ---------- Capture ----------
+
+    private static object CapturePayload(JsonElement payload)
+    {
+        double scale = Math.Clamp(OptionalNumber(payload, "scale", 0.5), 0.05, 1.0);
+        byte[] data;
+        int width;
+        int height;
+        bool fresh;
+        string backend;
+        lock (CaptureGate)
+        {
+            data = CaptureFrame(scale, out width, out height, out fresh, out backend);
+        }
+        return new
+        {
+            width,
+            height,
+            stride = width * 4,
+            format = "bgra",
+            backend,
+            fresh,
+            timestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            dataBase64 = Convert.ToBase64String(data),
+        };
+    }
+
+    private static object BenchCapture(JsonElement payload)
+    {
+        int frames = (int)Math.Clamp(OptionalNumber(payload, "frames", 60), 1, 600);
+        double intervalMs = Math.Clamp(OptionalNumber(payload, "intervalMs", 16.67), 0, 1000);
+        double scale = Math.Clamp(OptionalNumber(payload, "scale", 0.5), 0.05, 1.0);
+
+        List<double> times = new(frames);
+        List<double> freshTimes = new(frames);
+        uint hash = 2166136261;
+        int freshFrames = 0;
+        int reusedFrames = 0;
+        int lastWidth = 0;
+        int lastHeight = 0;
+        string backend = "none";
+        // Exclude one-time D3D device creation and first-frame staging costs.
+        lock (CaptureGate)
+        {
+            try
+            {
+                CaptureFrame(scale, out _, out _, out _, out _);
+                CaptureFrame(scale, out _, out _, out _, out _);
+            }
+            catch
+            {
+                // Measurement loop reports the real failure below.
+            }
+        }
+        Thread.Sleep(40);
+        Stopwatch loop = Stopwatch.StartNew();
+        for (int i = 0; i < frames; i++)
+        {
+            double frameStart = loop.Elapsed.TotalMilliseconds;
+            byte[] data;
+            int width;
+            int height;
+            bool fresh;
+            string frameBackend;
+            lock (CaptureGate)
+            {
+                data = CaptureFrame(scale, out width, out height, out fresh, out frameBackend);
+            }
+            lastWidth = width;
+            lastHeight = height;
+            backend = frameBackend;
+            if (fresh) freshFrames++;
+            else reusedFrames++;
+            int bytes = Math.Min(data.Length, width * height * 4);
+            for (int index = 0; index < bytes; index++)
+            {
+                hash ^= data[index];
+                hash *= 16777619;
+            }
+            double frameMs = loop.Elapsed.TotalMilliseconds - frameStart;
+            times.Add(frameMs);
+            if (fresh) freshTimes.Add(frameMs);
+            if (intervalMs > 0 && i < frames - 1)
+            {
+                double next = (i + 1) * intervalMs;
+                double remaining = next - loop.Elapsed.TotalMilliseconds;
+                if (remaining > 1.5) Thread.Sleep((int)(remaining - 1.0));
+                while (loop.Elapsed.TotalMilliseconds < next) Thread.SpinWait(50);
+            }
+        }
+        double total = loop.Elapsed.TotalMilliseconds;
+        times.Sort();
+        freshTimes.Sort();
+        double p95 = Percentile(times, 0.95);
+        double freshP95 = freshTimes.Count == 0 ? 0 : Percentile(freshTimes, 0.95);
+        return new
+        {
+            frames,
+            width = lastWidth,
+            height = lastHeight,
+            sourceWidth = GetSystemMetrics(SM_CXSCREEN),
+            sourceHeight = GetSystemMetrics(SM_CYSCREEN),
+            targetFps = intervalMs > 0 ? 1000.0 / intervalMs : 0,
+            achievedFps = frames > 1 && total > 0 ? (frames - 1) * 1000.0 / total : 0,
+            elapsedMs = total,
+            avgMs = times.Average(),
+            p95Ms = p95,
+            maxMs = times[^1],
+            freshMsAvg = freshTimes.Count == 0 ? 0 : freshTimes.Average(),
+            freshMsP95 = freshP95,
+            freshFrames,
+            reusedFrames,
+            backend,
+            hash = hash.ToString("x8"),
+        };
+    }
+
+    private static double Percentile(List<double> sorted, double quantile)
+    {
+        if (sorted.Count == 0) return 0;
+        int index = Math.Clamp((int)Math.Ceiling(sorted.Count * quantile) - 1, 0, sorted.Count - 1);
+        return sorted[index];
+    }
+
+    private static byte[] CaptureFrame(double scale, out int width, out int height, out bool fresh, out string backend)
+    {
+        EnsureDxgi();
+        if (_dxgi is not null)
+        {
+            try
+            {
+                byte[]? frame = _dxgi.CaptureFrame(scale, _dxgi.HasFrame ? 0 : 100, out fresh);
+                if (frame is not null && _dxgi.HasFrame)
+                {
+                    width = _dxgi.OutputWidth;
+                    height = _dxgi.OutputHeight;
+                    backend = "dxgi";
+                    return frame;
+                }
+            }
+            catch (DxgiLostException)
+            {
+                _dxgi.Dispose();
+                _dxgi = null;
+            }
+        }
+
+        int sw = GetSystemMetrics(SM_CXSCREEN);
+        int sh = GetSystemMetrics(SM_CYSCREEN);
+        if (sw <= 0 || sh <= 0) throw new HelperException("capture_failed", "No interactive display available.");
+        int gdiW = Math.Max(1, Math.Min(sw, (int)Math.Round(sw * scale)));
+        int gdiH = Math.Max(1, Math.Min(sh, (int)Math.Round(sh * scale)));
+        byte[] data = CaptureGdiOnce(gdiW, gdiH, out width, out height, out _);
+        fresh = true;
+        backend = "gdi";
+        return data;
+    }
+
+    private static void EnsureDxgi()
+    {
+        if (_noDxgi || _dxgi is not null) return;
+        long now = Environment.TickCount64;
+        if (now < _dxgiNextRetryMs) return;
+        _dxgi = DxgiCapture.TryCreate();
+        if (_dxgi is null) _dxgiNextRetryMs = now + 3000;
+    }
+
+    private static byte[] CaptureGdiOnce(int targetW, int targetH, out int width, out int height, out int stride)
+    {
+        int sw = GetSystemMetrics(SM_CXSCREEN);
+        int sh = GetSystemMetrics(SM_CYSCREEN);
+        width = Math.Clamp(targetW, 1, sw);
+        height = Math.Clamp(targetH, 1, sh);
+        stride = width * 4;
+
+        IntPtr screenDc = GetDC(IntPtr.Zero);
+        if (screenDc == IntPtr.Zero) throw new HelperException("capture_failed", "GetDC failed.");
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr bmp = IntPtr.Zero;
+        IntPtr old = IntPtr.Zero;
+        try
+        {
+            memDc = CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero) throw new HelperException("capture_failed", "CreateCompatibleDC failed.");
+            bmp = CreateCompatibleBitmap(screenDc, width, height);
+            if (bmp == IntPtr.Zero) throw new HelperException("capture_failed", "CreateCompatibleBitmap failed.");
+            old = SelectObject(memDc, bmp);
+            bool ok;
+            if (width == sw && height == sh)
+            {
+                ok = BitBlt(memDc, 0, 0, width, height, screenDc, 0, 0, SRCCOPY | CAPTUREBLT);
+            }
+            else
+            {
+                SetStretchBltMode(memDc, HALFTONE);
+                SetBrushOrgEx(memDc, 0, 0, IntPtr.Zero);
+                ok = StretchBlt(memDc, 0, 0, width, height, screenDc, 0, 0, sw, sh, SRCCOPY | CAPTUREBLT);
+            }
+            if (!ok)
+                throw new HelperException("capture_failed", $"GDI capture failed (error {Marshal.GetLastWin32Error()}).");
+            SelectObject(memDc, old);
+            old = IntPtr.Zero;
+
+            BITMAPINFO info = new()
+            {
+                bmiHeader = new BITMAPINFOHEADER
+                {
+                    biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                    biWidth = width,
+                    biHeight = -height,
+                    biPlanes = 1,
+                    biBitCount = 32,
+                    biCompression = 0,
+                    biSizeImage = (uint)(stride * height),
+                },
+                bmiColors = new uint[3],
+            };
+            byte[] buffer = new byte[stride * height];
+            int lines = GetDIBits(memDc, bmp, 0, (uint)height, buffer, ref info, 0);
+            if (lines != height)
+                throw new HelperException("capture_failed", $"GetDIBits returned {lines}/{height} lines.");
+            return buffer;
+        }
+        finally
+        {
+            if (old != IntPtr.Zero && memDc != IntPtr.Zero) SelectObject(memDc, old);
+            if (bmp != IntPtr.Zero) DeleteObject(bmp);
+            if (memDc != IntPtr.Zero) DeleteDC(memDc);
+            ReleaseDC(IntPtr.Zero, screenDc);
+        }
+    }
+
+    // ---------- Window / app commands ----------
+
+    private static object FocusWindow(JsonElement payload)
+    {
+        IntPtr target = IntPtr.Zero;
+        string? wantedTitle = payload.TryGetProperty("title", out JsonElement titleEl) && titleEl.ValueKind == JsonValueKind.String
+            ? titleEl.GetString()
+            : null;
+        if (payload.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String)
+        {
+            string raw = idEl.GetString()!.Trim();
+            if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                raw = raw[2..];
+            if (!long.TryParse(raw, System.Globalization.NumberStyles.HexNumber, null, out long handle))
+                throw new HelperException("invalid_action", "focus_window id must be a hex handle.");
+            target = new IntPtr(handle);
+        }
+        else if (!string.IsNullOrWhiteSpace(wantedTitle))
+        {
+            string needle = wantedTitle.Trim();
+            string? matchTitle = null;
+            EnumWindows((hWnd, _) =>
+            {
+                if (!IsWindowVisible(hWnd)) return true;
+                StringBuilder sb = new(512);
+                GetWindowTextW(hWnd, sb, sb.Capacity);
+                string title = sb.ToString();
+                if (title.Length > 0 && title.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                {
+                    target = hWnd;
+                    matchTitle = title;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (target == IntPtr.Zero)
+                throw new HelperException("window_not_found", $"No visible window matches: {needle}");
+            ShowWindow(target, SW_RESTORE);
+            bool focused = SetForegroundWindow(target);
+            if (!focused) BringWindowToTop(target);
+            return new { focused, handle = "0x" + target.ToInt64().ToString("X"), title = matchTitle };
+        }
+        else
+        {
+            throw new HelperException("invalid_action", "focus_window needs id or title.");
+        }
+
+        if (!IsWindow(target)) throw new HelperException("window_not_found", "Window handle no longer exists.");
+        ShowWindow(target, SW_RESTORE);
+        bool ok = SetForegroundWindow(target);
+        if (!ok) BringWindowToTop(target);
+        StringBuilder sb2 = new(512);
+        GetWindowTextW(target, sb2, sb2.Capacity);
+        return new { focused = ok, handle = "0x" + target.ToInt64().ToString("X"), title = sb2.ToString() };
+    }
+
+    private static object LaunchApp(JsonElement payload)
+    {
+        string name = RequiredString(payload, "name").Trim();
+        if (name.Length == 0 || name.Any(char.IsControl))
+            throw new HelperException("invalid_action", "launch_app name is invalid.");
+        if (_dryRun) return new { launched = false, dryRun = true };
+        Process? process = Process.Start(new ProcessStartInfo
+        {
+            FileName = name,
+            UseShellExecute = true,
+        });
+        return new { launched = process != null, pid = process?.Id };
+    }
+
+    // ---------- JSON helpers ----------
+
+    private static string RequiredString(JsonElement obj, string name, bool allowEmpty = false)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el) || el.ValueKind != JsonValueKind.String)
+            throw new HelperException("invalid_action", $"{name} must be a string.");
+        string value = el.GetString() ?? string.Empty;
+        if (!allowEmpty && value.Length == 0)
+            throw new HelperException("invalid_action", $"{name} must not be empty.");
+        return value;
+    }
+
+    private static double OptionalNumber(JsonElement obj, string name, double fallback)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el)) return fallback;
+        if (el.ValueKind != JsonValueKind.Number || !el.TryGetDouble(out double value) || double.IsNaN(value) || double.IsInfinity(value))
+            throw new HelperException("invalid_action", $"{name} must be a finite number.");
+        return value;
+    }
+
+    private static int RequiredInt(JsonElement obj, string name, int min, int max)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el) || el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out int value))
+            throw new HelperException("invalid_action", $"{name} must be an integer.");
+        if (value < min || value > max)
+            throw new HelperException("invalid_action", $"{name} must be between {min} and {max}.");
+        return value;
+    }
+
+    private static int Normalized(JsonElement obj, string name) => RequiredInt(obj, name, 0, 1000);
+
+    private readonly record struct Point(int X, int Y);
+
+    private static Point RequiredPoint(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el) || el.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", $"{name} must be an object with x and y.");
+        return new Point(RequiredInt(el, "x", 0, 1000), RequiredInt(el, "y", 0, 1000));
+    }
+
+    // ---------- DPI / P/Invoke ----------
+
+    private static void TryEnableDpiAwareness()
+    {
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { /* older Windows */ }
+    }
+
+    private const int SM_CXSCREEN = 0;
+    private const int SM_CYSCREEN = 1;
+    private const int SW_RESTORE = 9;
+    private const uint INPUT_MOUSE = 0;
+    private const uint INPUT_KEYBOARD = 1;
+    private const uint MOUSEEVENTF_MOVE = 0x0001;
+    private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    private const uint MOUSEEVENTF_WHEEL = 0x0800;
+    private const uint MOUSEEVENTF_HWHEEL = 0x1000;
+    private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private const uint KEYEVENTF_UNICODE = 0x0004;
+    private const uint SRCCOPY = 0x00CC0020;
+    private const uint CAPTUREBLT = 0x40000000;
+    private const int HALFTONE = 4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct INPUTUNION
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public INPUTUNION u;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public UIntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+        public uint lPrivate;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFO
+    {
+        public BITMAPINFOHEADER bmiHeader;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 3)]
+        public uint[] bmiColors;
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetWindowsHookExW(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    private static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern short VkKeyScanW(char ch);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int width, int height);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr obj);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool BitBlt(IntPtr hdcDest, int x, int y, int w, int h, IntPtr hdcSrc, int xSrc, int ySrc, uint rop);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
+
+    [DllImport("gdi32.dll")]
+    private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
+
+    [DllImport("gdi32.dll")]
+    private static extern int GetDIBits(IntPtr hdc, IntPtr hbm, uint start, uint cLines, byte[] lpvBits, ref BITMAPINFO lpbmi, uint usage);
+}

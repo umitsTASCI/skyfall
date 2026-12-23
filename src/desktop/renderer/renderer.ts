@@ -1,0 +1,1637 @@
+type HostState = import("../bridge.ts").HostState;
+type AgentEventView = import("../bridge.ts").AgentEventView;
+type HelperSummary = import("../bridge.ts").HelperSummary;
+type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
+type AgentMode = import("../../config/schema.ts").AgentMode;
+type SkyfallConfig = import("../../config/schema.ts").SkyfallConfig;
+type ActionKind = import("../../protocol/actions.ts").ActionKind;
+
+const skyfall = (window as unknown as { skyfall: SkyfallBridge }).skyfall;
+
+function byId<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing element #${id}`);
+  return node as T;
+}
+
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className = "",
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+const modePill = byId<HTMLSpanElement>("mode-pill");
+const helperPill = byId<HTMLSpanElement>("helper-pill");
+const pinButton = byId<HTMLButtonElement>("pin-button");
+const settingsButton = byId<HTMLButtonElement>("settings-button");
+const minimizeButton = byId<HTMLButtonElement>("minimize-button");
+const closeButton = byId<HTMLButtonElement>("close-button");
+const modeRail = byId<HTMLDivElement>("mode-rail");
+const killBanner = byId<HTMLDivElement>("kill-banner");
+const killBannerDetail = byId<HTMLSpanElement>("kill-banner-detail");
+const rearmButton = byId<HTMLButtonElement>("rearm-button");
+const approvalPanel = byId<HTMLDivElement>("approval-panel");
+const approvalCountdown = byId<HTMLSpanElement>("approval-countdown");
+const approvalAction = byId<HTMLDivElement>("approval-action");
+const approveButton = byId<HTMLButtonElement>("approve-button");
+const denyButton = byId<HTMLButtonElement>("deny-button");
+const composerModeNote = byId<HTMLSpanElement>("composer-mode-note");
+const taskInput = byId<HTMLTextAreaElement>("task-input");
+const runBlockers = byId<HTMLDivElement>("run-blockers");
+const composerError = byId<HTMLDivElement>("composer-error");
+const runButton = byId<HTMLButtonElement>("run-button");
+const sessionStatus = byId<HTMLSpanElement>("session-status");
+const clearLogButton = byId<HTMLButtonElement>("clear-log-button");
+const activity = byId<HTMLDivElement>("activity");
+const activityEmpty = byId<HTMLDivElement>("activity-empty");
+const railProviderBadge = byId<HTMLSpanElement>("rail-provider-badge");
+const railProvider = byId<HTMLDivElement>("rail-provider");
+const railPrivacy = byId<HTMLDivElement>("rail-privacy");
+const railCaptureBadge = byId<HTMLSpanElement>("rail-capture-badge");
+const railCapture = byId<HTMLDivElement>("rail-capture");
+const railSafety = byId<HTMLDivElement>("rail-safety");
+const settingsBackdrop = byId<HTMLDivElement>("settings-backdrop");
+const settingsDrawer = byId<HTMLElement>("settings-drawer");
+const settingsClose = byId<HTMLButtonElement>("settings-close");
+const settingsTabs = byId<HTMLElement>("settings-tabs");
+const settingsPanel = byId<HTMLDivElement>("settings-panel");
+const configPath = byId<HTMLParagraphElement>("config-path");
+const saveStatus = byId<HTMLSpanElement>("save-status");
+const confirmModal = byId<HTMLDivElement>("confirm-modal");
+const confirmTitle = byId<HTMLHeadingElement>("confirm-title");
+const confirmText = byId<HTMLParagraphElement>("confirm-text");
+const confirmCancel = byId<HTMLButtonElement>("confirm-cancel");
+const confirmOk = byId<HTMLButtonElement>("confirm-ok");
+
+const MODES: AgentMode[] = ["dry_run", "guide", "background", "drive", "live"];
+
+const MODE_INFO: Record<AgentMode, { label: string; desc: string; confirm?: string }> = {
+  dry_run: { label: "Dry run", desc: "Plan only · sıfır girdi" },
+  guide: { label: "Guide", desc: "Adımları gösterir" },
+  background: {
+    label: "Background",
+    desc: "Arka planda uygular",
+    confirm:
+      "Eylemler arka planda fare ve klavye enjekte edilerek çalıştırılır. Onay gerektiren adımlar yine sorulur; her eylem yerel güvenlik kapısından geçer.",
+  },
+  drive: {
+    label: "Drive",
+    desc: "Doğrudan fare/klavye",
+    confirm:
+      "Skyfall fare ve klavyeyi doğrudan kullanır. Yıkıcı kısayollar ve izin isteyen eylemler onay bekler; Esc ×2 her an durdurur.",
+  },
+  live: {
+    label: "Live",
+    desc: "Tam canlı kontrol",
+    confirm:
+      "Tam canlı kontrol: politika izin verdiği eylemler gecikmeden uygulanır. Yalnızca güvendiğiniz görevlerde kullanın; Esc ×2 acil durdurma her zaman aktiftir.",
+  },
+};
+
+const ACTION_KINDS: ActionKind[] = [
+  "look",
+  "move",
+  "click",
+  "double_click",
+  "right_click",
+  "drag",
+  "scroll",
+  "type",
+  "press",
+  "hotkey",
+  "wait",
+  "focus_window",
+  "launch_app",
+  "say",
+  "done",
+];
+
+const DEFAULT_RULES: Record<ActionKind, "allow" | "ask" | "deny"> = {
+  look: "allow",
+  move: "allow",
+  click: "allow",
+  double_click: "allow",
+  right_click: "allow",
+  drag: "allow",
+  scroll: "allow",
+  type: "allow",
+  press: "allow",
+  hotkey: "allow",
+  wait: "allow",
+  focus_window: "allow",
+  launch_app: "ask",
+  say: "allow",
+  done: "allow",
+};
+
+interface SettingsTab {
+  id: string;
+  label: string;
+}
+
+const SETTINGS_TABS: SettingsTab[] = [
+  { id: "general", label: "Genel" },
+  { id: "provider", label: "Sağlayıcı & Model" },
+  { id: "capture", label: "Yakalama" },
+  { id: "vision", label: "Görü & Hedefler" },
+  { id: "voice", label: "Ses" },
+  { id: "agent", label: "Ajan Davranışı" },
+  { id: "safety", label: "Güvenlik & Onay" },
+  { id: "privacy", label: "Gizlilik & Veri" },
+  { id: "network", label: "Ağ & Proxy" },
+  { id: "integrations", label: "Entegrasyonlar" },
+  { id: "performance", label: "Performans" },
+  { id: "developer", label: "Geliştirici" },
+];
+
+let state: HostState | null = null;
+let activeTab = "general";
+let busy = false;
+let currentRunDry = true;
+let pendingApproval: { requestId: string; expiresAt: number } | null = null;
+let pendingMode: AgentMode | null = null;
+let alwaysOnTop = false;
+let lastKillTs: number | undefined;
+let configWarningShown = false;
+let fieldSeq = 0;
+
+/* ---------- Small view helpers ---------- */
+
+function timeLabel(ts: number): string {
+  return new Date(ts).toLocaleTimeString("tr-TR", { hour12: false });
+}
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function formatAction(action: unknown): string {
+  try {
+    const text = JSON.stringify(action);
+    return text && text.length > 220 ? `${text.slice(0, 219)}…` : (text ?? String(action));
+  } catch {
+    return String(action);
+  }
+}
+
+function kv(k: string, v: string): HTMLDivElement {
+  const row = h("div", "kv");
+  row.append(h("span", "k", k), h("span", "v", v));
+  return row;
+}
+
+function badge(text: string, tone: "mint" | "amber" | "danger" | "info" | "muted"): HTMLSpanElement {
+  return h("span", `badge badge-${tone}`, text);
+}
+
+function statRow(items: [string, string][]): HTMLDivElement {
+  const row = h("div", "stat-row");
+  for (const [value, label] of items) {
+    const stat = h("div", "stat");
+    stat.append(h("span", "n", value), h("span", "l", label));
+    row.append(stat);
+  }
+  return row;
+}
+
+function blockedReasonLabel(reason: string): string {
+  switch (reason) {
+    case "safety_denied":
+      return "güvenlik politikası";
+    case "approval_declined":
+      return "onay verilmedi";
+    default:
+      return reason;
+  }
+}
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case "done":
+      return "TAMAMLANDI";
+    case "blocked":
+      return "ENGELLENDİ";
+    case "failed":
+      return "HATA";
+    case "incomplete":
+      return "EKSİK";
+    case "max_steps":
+      return "ADIM LİMİTİ";
+    case "aborted":
+      return "DURDURULDU";
+    default:
+      return status.toUpperCase();
+  }
+}
+
+/* ---------- Activity log ---------- */
+
+type ActivityKind = "info" | "action" | "success" | "warn" | "danger" | "say" | "approval";
+
+function appendActivity(kind: ActivityKind, title: string, detail?: string, time = Date.now()): void {
+  activityEmpty.hidden = true;
+  const item = h("article", `log-item log-${kind}`);
+  const body = h("div", "log-body");
+  body.append(h("div", "log-title", title));
+  if (detail) body.append(h("div", "log-detail mono", detail));
+  item.append(h("span", "log-time", timeLabel(time)), body);
+  activity.append(item);
+  while (activity.children.length > 300) activity.firstElementChild?.remove();
+  activity.scrollTop = activity.scrollHeight;
+}
+
+function clearActivity(): void {
+  activity.replaceChildren();
+  activityEmpty.hidden = false;
+}
+
+/* ---------- Mode handling ---------- */
+
+function renderTitlebar(): void {
+  if (!state) return;
+  const mode = state.config.agent.mode;
+  modePill.textContent = MODE_INFO[mode].label.toUpperCase();
+  modePill.className = `pill ${
+    mode === "dry_run"
+      ? "pill-mint"
+      : mode === "guide"
+        ? "pill-info"
+        : mode === "live"
+          ? "pill-danger"
+          : "pill-amber"
+  }`;
+
+  const helper: HelperSummary = state.helper;
+  if (helper.running) {
+    helperPill.textContent = helper.dryRun ? "HELPER · DRY" : "HELPER · AKTİF";
+    helperPill.className = `pill ${helper.dryRun ? "pill-amber" : "pill-mint"}`;
+    helperPill.title = `PID ${helper.pid ?? "?"} · hook ${helper.hookActive ? "açık" : "kapalı"} · v${helper.version ?? "?"}`;
+  } else {
+    helperPill.textContent = "HELPER KAPALI";
+    helperPill.className = "pill pill-danger";
+    helperPill.title = helper.lastError ?? "Yardımcı çalışmıyor.";
+  }
+}
+
+function renderModes(): void {
+  if (!state) return;
+  modeRail.replaceChildren();
+  for (const mode of MODES) {
+    const info = MODE_INFO[mode];
+    const btn = h("button", "mode-btn");
+    btn.type = "button";
+    btn.dataset.mode = mode;
+    const active = state.config.agent.mode === mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+    btn.append(h("span", "mode-name", info.label), h("span", "mode-desc", info.desc));
+    btn.addEventListener("click", () => requestMode(mode));
+    modeRail.append(btn);
+  }
+  composerModeNote.textContent = `${MODE_INFO[state.config.agent.mode].label.toUpperCase()} · ${
+    currentRunDry || state.config.agent.mode === "dry_run" || state.config.agent.mode === "guide"
+      ? "GİRDİ ENJEKTE EDİLMEZ"
+      : "GİRDİ ETKİN"
+  }`;
+}
+
+function requestMode(mode: AgentMode): void {
+  if (!state || mode === state.config.agent.mode) return;
+  const info = MODE_INFO[mode];
+  if (info.confirm) {
+    pendingMode = mode;
+    confirmTitle.textContent = `${info.label} moduna geçilsin mi?`;
+    confirmText.textContent = info.confirm;
+    confirmModal.hidden = false;
+    confirmCancel.focus();
+    return;
+  }
+  void savePatch({ agent: { mode } });
+}
+
+function closeConfirm(): void {
+  pendingMode = null;
+  confirmModal.hidden = true;
+}
+
+/* ---------- Composer ---------- */
+
+function computeBlockers(): { code: string; message: string }[] {
+  if (!state) return [];
+  const active = state.providers.find((provider) => provider.active);
+  const list = active
+    ? [...active.blockers]
+    : [{ code: "provider_missing", message: "Etkin sağlayıcı profili bulunamadı." }];
+  const mode = state.config.agent.mode;
+  if (mode === "background" || mode === "drive" || mode === "live") {
+    if (!state.helper.running) {
+      list.push({ code: "helper_unavailable", message: "Yardımcı çalışmıyor; girdi modları kullanılamaz." });
+    } else if (!state.killSwitch.armed) {
+      list.push({
+        code: "helper_disarmed",
+        message: "Acil durdurma tetiklendi; yardımcıyı yeniden kurmadan girdi modları kullanılamaz.",
+      });
+    }
+  }
+  return list;
+}
+
+function showComposerError(message: string | null): void {
+  if (!message) {
+    composerError.hidden = true;
+    composerError.textContent = "";
+    return;
+  }
+  composerError.hidden = false;
+  composerError.textContent = message;
+}
+
+function renderComposer(): void {
+  if (!state) return;
+  const blockers = computeBlockers();
+  runBlockers.replaceChildren();
+  runBlockers.hidden = blockers.length === 0;
+  for (const blocker of blockers) {
+    runBlockers.append(h("div", "blocker", blocker.message));
+  }
+  runButton.disabled = busy || blockers.length > 0;
+  runButton.textContent = busy ? "Durdur" : "Çalıştır";
+  runButton.className = busy ? "btn btn-danger" : "btn btn-primary";
+  taskInput.disabled = busy;
+  sessionStatus.textContent = busy ? "ÇALIŞIYOR" : "HAZIR";
+}
+
+async function runTask(): Promise<void> {
+  if (!state) return;
+  if (busy) {
+    await skyfall.cancel();
+    return;
+  }
+  const task = taskInput.value.trim();
+  if (!task) {
+    showComposerError("Önce bir görev yazın.");
+    taskInput.focus();
+    return;
+  }
+  showComposerError(null);
+  const result = await skyfall.run(task);
+  if (result.accepted) {
+    busy = true;
+    renderComposer();
+  } else {
+    showComposerError(result.message);
+    appendActivity("warn", "Çalıştırma başlatılamadı.", `${result.code}: ${result.message}`);
+  }
+}
+
+function resolveApproval(approved: boolean): void {
+  const pending = pendingApproval;
+  if (!pending) return;
+  approveButton.disabled = true;
+  denyButton.disabled = true;
+  void skyfall.approve(pending.requestId, approved);
+}
+
+function updateApprovalCountdown(): void {
+  if (!pendingApproval) return;
+  const remaining = Math.max(0, Math.ceil((pendingApproval.expiresAt - Date.now()) / 1000));
+  approvalCountdown.textContent =
+    remaining > 0 ? `${remaining} sn içinde yanıtlayın` : "süre doldu";
+}
+
+/* ---------- Status rail ---------- */
+
+function renderRail(): void {
+  if (!state) return;
+  const cfg: SkyfallConfig = state.config;
+  const active = state.providers.find((provider) => provider.active);
+
+  railProviderBadge.replaceChildren(
+    active
+      ? badge(active.local ? "YEREL" : "BULUT", active.local ? "mint" : "amber")
+      : badge("YOK", "danger"),
+  );
+  railProvider.replaceChildren();
+  if (!active) {
+    railProvider.append(h("div", "rail-main", "Sağlayıcı profili bulunamadı."));
+  } else {
+    railProvider.append(
+      h("div", "rail-main", `${active.id} · ${active.model}`),
+      h("div", "rail-sub mono", active.baseUrl),
+      kv("İzin", active.consentRequired ? (active.consentGiven ? "verildi" : "gerekli") : "yerel (gerekmez)"),
+      kv("API anahtarı", active.apiKeyConfigured ? "oturumda tanımlı" : "tanımsız"),
+      kv("Kare paylaşımı", active.framesAllowed ? "izinli" : "kapalı"),
+    );
+    if (active.blockers.length > 0) {
+      const list = h("ul", "blocker-list");
+      for (const blocker of active.blockers) list.append(h("li", "", blocker.message));
+      railProvider.append(list);
+    }
+  }
+
+  const consentValues = Object.values(cfg.privacy.providerConsent);
+  const consentCount = consentValues.filter(Boolean).length;
+  railPrivacy.replaceChildren(
+    statRow([
+      ["0", "Telemetri"],
+      ["RAM", "Kareler"],
+      [cfg.privacy.shareFramesWithCloud ? "AÇIK" : "KAPALI", "Bulut kare"],
+    ]),
+    kv("Yazılan metin", cfg.privacy.storeTypedText ? "depolanır" : "maskeli"),
+    kv("Ekran görüntüsü", cfg.privacy.storeScreenshots ? "kaydedilir" : "RAM'de"),
+    kv("Bulut ses", cfg.privacy.shareAudioWithCloud ? "açık" : "kapalı"),
+    kv("Sağlayıcı izni", `${consentCount}/${consentValues.length} açık`),
+  );
+
+  railCaptureBadge.replaceChildren(
+    badge(
+      cfg.capture.backend.toUpperCase(),
+      cfg.capture.backend === "auto" || cfg.capture.backend === "dxgi" ? "mint" : "amber",
+    ),
+  );
+  railCapture.replaceChildren(
+    statRow([
+      [String(cfg.capture.targetFps), "FPS hedef"],
+      [`${cfg.capture.frameBudgetMs}ms`, "Bütçe"],
+      [String(cfg.capture.ringBufferFrames), "Ring"],
+    ]),
+    kv("Çözünürlük sınırı", `${cfg.capture.maxWidth}×${cfg.capture.maxHeight}`),
+    kv("Hedefler", cfg.vision.somEnabled ? `SoM · ${cfg.vision.somMaxTargets}` : "kapalı"),
+    kv("OCR", cfg.vision.ocrEnabled ? cfg.vision.ocrBackend : "kapalı"),
+  );
+
+  const ks = cfg.safety.killSwitch;
+  railSafety.replaceChildren(
+    h("div", "rail-main", `Esc ×${ks.presses} · ${ks.windowMs} ms`),
+    h(
+      "div",
+      "rail-sub",
+      state.killSwitch.armed
+        ? "Hazır: iki Esc basışı tüm eylemleri keser."
+        : "Devre dışı: yardımcı kapalı ya da acil durdurma tetiklendi.",
+    ),
+    kv("Onay zaman aşımı", `${Math.round(cfg.safety.approvalTimeoutMs / 1000)} sn`),
+    kv("Güvenli alanlar", "kilitli · asla yazılmaz"),
+  );
+}
+
+function renderKillBanner(): void {
+  if (state?.killSwitch.armed) killBanner.hidden = true;
+}
+
+function showKillBanner(ts: number): void {
+  if (lastKillTs === ts) return;
+  lastKillTs = ts;
+  killBanner.hidden = false;
+  const presses = state?.config.safety.killSwitch.presses ?? 2;
+  killBannerDetail.textContent = `Esc ×${presses} algılandı (${timeLabel(ts)}); tüm eylemler durduruldu ve yardımcı devre dışı bırakıldı.`;
+  appendActivity("danger", "Acil durdurma tetiklendi — tüm eylemler kesildi.", `Esc ×${presses} · ${timeLabel(ts)}`, ts);
+}
+
+/* ---------- State application ---------- */
+
+function applyState(next: HostState): void {
+  state = next;
+  busy = next.agent.running;
+  if (next.configLoadError && !configWarningShown) {
+    configWarningShown = true;
+    appendActivity("warn", "Ayar dosyası okunamadı; varsayılanlar kullanılıyor.", next.configLoadError);
+  }
+  configPath.textContent = next.configPath;
+  renderAll();
+  if (
+    !next.killSwitch.armed &&
+    next.killSwitch.lastTriggeredAt !== undefined &&
+    next.killSwitch.lastTriggeredAt !== lastKillTs
+  ) {
+    showKillBanner(next.killSwitch.lastTriggeredAt);
+  }
+}
+
+function renderAll(): void {
+  renderTitlebar();
+  renderModes();
+  renderComposer();
+  renderRail();
+  renderKillBanner();
+  renderSettingsTab(false);
+}
+
+/* ---------- Agent events ---------- */
+
+function handleAgentEvent(event: AgentEventView): void {
+  switch (event.type) {
+    case "run_started":
+      busy = true;
+      currentRunDry = event.mode === "dry_run" || event.mode === "guide";
+      showComposerError(null);
+      appendActivity(
+        "info",
+        `Görev başlatıldı · ${MODE_INFO[event.mode].label}`,
+        `${event.providerId} / ${event.model} — ${truncate(event.task, 160)}`,
+        event.at,
+      );
+      renderComposer();
+      renderModes();
+      return;
+    case "approval_request":
+      pendingApproval = { requestId: event.requestId, expiresAt: event.expiresAt };
+      approvalAction.textContent = formatAction(event.action);
+      approveButton.disabled = false;
+      denyButton.disabled = false;
+      approvalPanel.hidden = false;
+      updateApprovalCountdown();
+      appendActivity("approval", "Onay bekleniyor.", formatAction(event.action), event.at);
+      return;
+    case "approval_resolved": {
+      if (pendingApproval?.requestId === event.requestId) {
+        pendingApproval = null;
+        approvalPanel.hidden = true;
+      }
+      const label = event.approved
+        ? "Onay verildi."
+        : event.reason === "timeout"
+          ? "Onay zaman aşımına uğradı; eylem reddedildi."
+          : event.reason === "cancelled"
+            ? "Onay iptal edildi."
+            : "Onay reddedildi.";
+      appendActivity(event.approved ? "success" : "warn", label, undefined, event.at);
+      return;
+    }
+    case "finished": {
+      busy = false;
+      pendingApproval = null;
+      approvalPanel.hidden = true;
+      const parts = [`${event.executed} adım`, `${event.turns} tur`];
+      if (event.message) parts.push(event.message);
+      if (event.error) parts.push(event.error);
+      appendActivity(
+        event.status === "done" ? "success" : event.status === "aborted" || event.status === "blocked" ? "warn" : "danger",
+        `Oturum bitti · ${statusLabel(event.status)}`,
+        parts.join(" · "),
+        event.at,
+      );
+      renderComposer();
+      renderModes();
+      return;
+    }
+    case "session": {
+      const inner = event.event;
+      switch (inner.type) {
+        case "turn_started":
+          appendActivity("info", `Tur ${inner.turn} başladı.`, undefined, event.at);
+          return;
+        case "action": {
+          const record = inner.record;
+          const prefix = currentRunDry ? "Planlandı (girdi yok)" : "Uygulandı";
+          const target = record.target
+            ? ` → (${Math.round(record.target.x)}, ${Math.round(record.target.y)})`
+            : "";
+          appendActivity(
+            record.decision === "ask" ? "warn" : "action",
+            `${prefix} · ${record.action.action}`,
+            `${formatAction(record.action)}${target}${record.note ? ` · ${record.note}` : ""}`,
+            event.at,
+          );
+          return;
+        }
+        case "say":
+          appendActivity("say", `Skyfall: ${inner.text}`, undefined, event.at);
+          return;
+        case "blocked":
+          appendActivity(
+            "danger",
+            `Engellendi · ${blockedReasonLabel(inner.reason)}`,
+            formatAction(inner.action),
+            event.at,
+          );
+          return;
+        case "done":
+          appendActivity("success", "Tamamlandı.", inner.message, event.at);
+          return;
+        case "error":
+          appendActivity("danger", "Hata", inner.message, event.at);
+          return;
+        case "approval_required":
+          return;
+      }
+    }
+  }
+}
+
+/* ---------- Settings: descriptors ---------- */
+
+interface SelectOption {
+  value: string;
+  label: string;
+}
+
+interface FieldDef {
+  label: string;
+  help?: string;
+  type: "toggle" | "number" | "text" | "select" | "lines" | "readonly";
+  get: () => unknown;
+  patch: (value: unknown) => unknown;
+  options?: SelectOption[];
+  min?: number;
+  max?: number;
+  step?: number;
+  unit?: string;
+  locked?: boolean;
+  placeholder?: string;
+}
+
+function readPath(config: SkyfallConfig, path: string): unknown {
+  let current: unknown = config;
+  for (const key of path.split(".")) {
+    if (typeof current !== "object" || current === null) return undefined;
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+}
+
+function buildPatch(path: string, value: unknown): Record<string, unknown> {
+  const keys = path.split(".");
+  const root: Record<string, unknown> = {};
+  let current = root;
+  keys.forEach((key, index) => {
+    if (index === keys.length - 1) {
+      current[key] = value;
+    } else {
+      const next: Record<string, unknown> = {};
+      current[key] = next;
+      current = next;
+    }
+  });
+  return root;
+}
+
+function fToggle(
+  label: string,
+  path: string,
+  opts: { help?: string; locked?: boolean } = {},
+): FieldDef {
+  return {
+    label,
+    type: "toggle",
+    ...(opts.help ? { help: opts.help } : {}),
+    ...(opts.locked ? { locked: true } : {}),
+    get: () => (state ? readPath(state.config, path) === true : false),
+    patch: (value) => buildPatch(path, value),
+  };
+}
+
+function fNumber(
+  label: string,
+  path: string,
+  opts: { help?: string; min?: number; max?: number; step?: number; unit?: string },
+): FieldDef {
+  return {
+    label,
+    type: "number",
+    ...opts,
+    get: () => {
+      const value = state ? readPath(state.config, path) : undefined;
+      return typeof value === "number" ? value : 0;
+    },
+    patch: (value) => buildPatch(path, value),
+  };
+}
+
+function fText(
+  label: string,
+  path: string,
+  opts: { help?: string; placeholder?: string } = {},
+): FieldDef {
+  return {
+    label,
+    type: "text",
+    ...opts,
+    get: () => {
+      const value = state ? readPath(state.config, path) : undefined;
+      return typeof value === "string" ? value : "";
+    },
+    patch: (value) => buildPatch(path, value),
+  };
+}
+
+function fSelect(
+  label: string,
+  path: string,
+  options: SelectOption[],
+  opts: { help?: string } = {},
+): FieldDef {
+  return {
+    label,
+    type: "select",
+    options,
+    ...opts,
+    get: () => {
+      const value = state ? readPath(state.config, path) : undefined;
+      return typeof value === "string" ? value : "";
+    },
+    patch: (value) => buildPatch(path, value),
+  };
+}
+
+function fLines(
+  label: string,
+  path: string,
+  opts: { help?: string; placeholder?: string } = {},
+): FieldDef {
+  return {
+    label,
+    type: "lines",
+    ...opts,
+    get: () => {
+      const value = state ? readPath(state.config, path) : undefined;
+      return Array.isArray(value) ? value.map(String) : [];
+    },
+    patch: (value) => buildPatch(path, value),
+  };
+}
+
+function fInfo(label: string, value: string): FieldDef {
+  return { label, type: "readonly", get: () => value, patch: () => ({}) };
+}
+
+function renderFieldDef(def: FieldDef): HTMLElement {
+  if (def.type === "readonly") {
+    const row = h("div", "field field-wide field-readonly");
+    const info = h("div", "field-info");
+    info.append(h("span", "field-label", def.label));
+    row.append(info, h("span", "readonly-value", String(def.get() ?? "")));
+    return row;
+  }
+  const wide = def.type === "lines";
+  const row = h("div", wide ? "field field-wide" : "field");
+  const info = h("div", "field-info");
+  const id = `f-${++fieldSeq}`;
+  const labelEl = h("label", "field-label", def.label);
+  labelEl.htmlFor = id;
+  info.append(labelEl);
+  if (def.help) info.append(h("span", "field-help", def.help));
+
+  if (def.type === "lines") {
+    const area = h("textarea", "inp");
+    area.id = id;
+    area.rows = 4;
+    area.spellcheck = false;
+    area.placeholder = def.placeholder ?? "";
+    const current = def.get();
+    area.value = Array.isArray(current) ? current.join("\n") : "";
+    area.addEventListener("change", () => {
+      const list = area.value
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      void savePatch(def.patch(list));
+    });
+    row.append(info, area);
+    return row;
+  }
+
+  const control = h("div", "field-control");
+  if (def.type === "toggle") {
+    const wrap = h("label", "switch");
+    const input = h("input");
+    input.type = "checkbox";
+    input.id = id;
+    input.checked = def.get() === true;
+    input.disabled = def.locked === true;
+    input.addEventListener("change", () => {
+      void savePatch(def.patch(input.checked));
+    });
+    wrap.append(input, h("span", "track"));
+    control.append(wrap);
+  } else if (def.type === "select") {
+    const select = h("select", "inp inp-select");
+    select.id = id;
+    for (const option of def.options ?? []) {
+      const opt = h("option");
+      opt.value = option.value;
+      opt.textContent = option.label;
+      select.append(opt);
+    }
+    const current = def.get();
+    select.value = typeof current === "string" ? current : "";
+    select.addEventListener("change", () => {
+      void savePatch(def.patch(select.value));
+    });
+    control.append(select);
+  } else if (def.type === "number") {
+    const input = h("input", "inp inp-num");
+    input.type = "number";
+    input.id = id;
+    input.step = String(def.step ?? 1);
+    if (def.min !== undefined) input.min = String(def.min);
+    if (def.max !== undefined) input.max = String(def.max);
+    const current = def.get();
+    input.value = typeof current === "number" ? String(current) : "";
+    input.addEventListener("change", () => {
+      const raw = input.value.trim();
+      const parsed = Number(raw);
+      if (!raw || !Number.isFinite(parsed)) {
+        setSaveStatus("Geçerli bir sayı girin.", "error");
+        renderSettingsTab(true);
+        return;
+      }
+      void savePatch(def.patch(parsed));
+    });
+    control.append(input);
+    if (def.unit) control.append(h("span", "inp-unit", def.unit));
+  } else if (def.type === "text") {
+    const input = h("input", "inp inp-text");
+    input.type = "text";
+    input.id = id;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.placeholder = def.placeholder ?? "";
+    const current = def.get();
+    input.value = typeof current === "string" ? current : "";
+    input.addEventListener("change", () => {
+      void savePatch(def.patch(input.value.trim()));
+    });
+    control.append(input);
+  }
+  row.append(info, control);
+  return row;
+}
+
+function addIntro(panel: HTMLElement, text: string): void {
+  panel.append(h("p", "tab-intro", text));
+}
+
+function addNote(panel: HTMLElement, text: string): void {
+  panel.append(h("p", "tab-note", text));
+}
+
+function addGroup(panel: HTMLElement, title: string, fields: FieldDef[]): void {
+  if (fields.length === 0) return;
+  const group = h("section", "settings-group");
+  group.append(h("div", "settings-group-title", title));
+  for (const field of fields) group.append(renderFieldDef(field));
+  panel.append(group);
+}
+
+function setSaveStatus(text: string, tone: "ok" | "error" | null): void {
+  saveStatus.textContent = text;
+  saveStatus.className = tone === "ok" ? "ok" : tone === "error" ? "error" : "muted";
+}
+
+async function savePatch(patch: unknown): Promise<void> {
+  if (!state) return;
+  setSaveStatus("Kaydediliyor…", null);
+  const result = await skyfall.updateConfig(patch);
+  if (!result.ok) {
+    setSaveStatus(result.errors[0] ?? "Kayıt başarısız.", "error");
+    renderSettingsTab(true);
+    return;
+  }
+  applyState(result.state);
+  setSaveStatus("Kaydedildi.", "ok");
+}
+
+/* ---------- Settings: drawer ---------- */
+
+function isEditingSettings(): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) return false;
+  if (!active.closest("#settings-panel")) return false;
+  const tag = active.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function openSettings(tab?: string): void {
+  if (tab) activeTab = tab;
+  settingsBackdrop.hidden = false;
+  settingsDrawer.hidden = false;
+  configPath.textContent = state?.configPath ?? "";
+  setSaveStatus("Değişiklikler anında kaydedilir.", null);
+  renderSettingsTab(true, true);
+}
+
+function closeSettings(): void {
+  settingsDrawer.hidden = true;
+  settingsBackdrop.hidden = true;
+}
+
+function renderSettingsTab(force: boolean, resetScroll = false): void {
+  if (!state || settingsDrawer.hidden) return;
+  if (!force && isEditingSettings()) return;
+  if (!SETTINGS_TABS.some((tab) => tab.id === activeTab)) activeTab = "general";
+
+  settingsTabs.replaceChildren();
+  SETTINGS_TABS.forEach((tab, index) => {
+    const btn = h("button", "settings-tab");
+    btn.type = "button";
+    btn.setAttribute("role", "tab");
+    btn.dataset.settingsTab = tab.id;
+    btn.setAttribute("aria-selected", String(tab.id === activeTab));
+    btn.append(h("span", "idx", String(index + 1).padStart(2, "0")), h("span", "", tab.label));
+    btn.addEventListener("click", () => {
+      if (activeTab === tab.id) return;
+      activeTab = tab.id;
+      renderSettingsTab(true, true);
+    });
+    settingsTabs.append(btn);
+  });
+
+  const scroll = settingsPanel.scrollTop;
+  settingsPanel.replaceChildren();
+  buildSettingsTab(activeTab, settingsPanel);
+  settingsPanel.scrollTop = resetScroll ? 0 : scroll;
+}
+
+function buildSettingsTab(tabId: string, panel: HTMLElement): void {
+  if (!state) return;
+  switch (tabId) {
+    case "general":
+      buildGeneralTab(panel);
+      return;
+    case "provider":
+      buildProviderTab(panel);
+      return;
+    case "capture":
+      buildCaptureTab(panel);
+      return;
+    case "vision":
+      buildVisionTab(panel);
+      return;
+    case "voice":
+      buildVoiceTab(panel);
+      return;
+    case "agent":
+      buildAgentTab(panel);
+      return;
+    case "safety":
+      buildSafetyTab(panel);
+      return;
+    case "privacy":
+      buildPrivacyTab(panel);
+      return;
+    case "network":
+      buildNetworkTab(panel);
+      return;
+    case "integrations":
+      buildIntegrationsTab(panel);
+      return;
+    case "performance":
+      buildPerformanceTab(panel);
+      return;
+    case "developer":
+      buildDeveloperTab(panel);
+      return;
+    default:
+      buildGeneralTab(panel);
+  }
+}
+
+function buildGeneralTab(panel: HTMLElement): void {
+  if (!state) return;
+  addIntro(panel, "Uygulama dili, görünüm ve başlangıç davranışı.");
+  addGroup(panel, "ARAYÜZ", [
+    fSelect(
+      "Dil",
+      "general.language",
+      [
+        { value: "tr", label: "Türkçe" },
+        { value: "en", label: "English" },
+      ],
+      { help: "Arayüz dili; İngilizce metinler P1'de tamamlanır." },
+    ),
+    fSelect(
+      "Tema",
+      "general.theme",
+      [
+        { value: "dark", label: "Koyu" },
+        { value: "light", label: "Açık" },
+        { value: "system", label: "Sistem" },
+      ],
+      { help: "Tema uygulaması P1'de tamamlanır; seçim şimdiden kaydedilir." },
+    ),
+    fToggle("Sistem tepsisi simgesi", "general.showTray", {
+      help: "Tepsi simgesi P1'de etkinleşir; ayar şimdiden kaydedilir.",
+    }),
+  ]);
+  addGroup(panel, "BAŞLANGIÇ", [
+    fToggle("Windows açılışında başlat", "general.startOnLogin", {
+      help: "Oturum açıldığında Skyfall arka planda başlar (P1'de kayıt defteriyle bağlanır).",
+    }),
+    fToggle("Küçültülmüş başlat", "general.startMinimized"),
+    fToggle("İlk kurulum tamamlandı", "general.onboardingComplete", {
+      help: "Kurulum sihirbazı P1'de bu bayrağı kullanır.",
+    }),
+  ]);
+  addGroup(panel, "UYGULAMA BİLGİSİ", [
+    fInfo("Sürüm", state.appVersion),
+    fInfo("Ayar dosyası", state.configPath),
+    fInfo("Veri akışı", "Yerel · telemetri yok"),
+  ]);
+}
+
+function buildProviderTab(panel: HTMLElement): void {
+  if (!state) return;
+  const active = state.providers.find((provider) => provider.active);
+  addIntro(
+    panel,
+    "Sağlayıcı profilleri. Bulut planlayıcı yalnızca metin durum ve görev alır; 45–60 FPS kare akışı asla bulut modele gönderilmez.",
+  );
+
+  const cards = h("div");
+  for (const provider of state.providers) {
+    const card = h("button", `provider-card${provider.active ? " active" : ""}`);
+    card.type = "button";
+    const top = h("div", "provider-card-top");
+    top.append(
+      h("span", "provider-name", provider.id),
+      badge(provider.local ? "YEREL" : "BULUT", provider.local ? "mint" : "amber"),
+    );
+    card.append(top, h("span", "provider-model", `${provider.model} · ${provider.baseUrl}`));
+    if (provider.blockers.length > 0) {
+      card.append(h("span", "provider-model", `Engel: ${provider.blockers.map((b) => b.message).join(" · ")}`));
+    }
+    card.addEventListener("click", () => {
+      if (!provider.active) void savePatch({ providers: { active: provider.id } });
+    });
+    cards.append(card);
+  }
+  panel.append(cards);
+  if (!active) return;
+
+  const base = `providers.profiles.${active.id}`;
+  addGroup(panel, `PROFİL · ${active.id.toUpperCase()}`, [
+    fSelect("Ön ayar", `${base}.preset`, [
+      { value: "opencode-zen", label: "OpenCode Zen" },
+      { value: "deepseek", label: "DeepSeek" },
+      { value: "ollama", label: "Ollama (yerel)" },
+      { value: "custom", label: "Özel (OpenAI uyumlu)" },
+    ]),
+    fText("Base URL", `${base}.baseUrl`, {
+      help: "Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1 veya http://127.0.0.1:11434/v1",
+    }),
+    fText("Model", `${base}.model`, {
+      help: "OpenCode/OpenChamber'de seçtiğiniz model kimliği (görüntü yeteneği profil bayrağından yönetilir).",
+    }),
+    fToggle("Yerel uç nokta", `${base}.local`, {
+      help: "Yalnızca loopback (127.0.0.1 / localhost) adresleri gerçekten yerel sayılır; uzak adres bulut kuralına tabidir.",
+    }),
+    fToggle("Görüntü (vision) desteği", `${base}.vision`, {
+      help: "Kapalıysa planlayıcı yalnızca metin ve yerel algı durumunu kullanır.",
+    }),
+    fNumber("Maks. çıktı token", `${base}.maxTokens`, { min: 64, max: 32768, step: 1 }),
+    fNumber("Sıcaklık", `${base}.temperature`, { min: 0, max: 2, step: 0.05 }),
+  ]);
+
+  addGroup(panel, "İZİNLER", [
+    {
+      label: "Bulut sağlayıcı izni",
+      help: active.consentRequired
+        ? "Bu sağlayıcıya istek gönderilmesine açıkça izin verir. İzin verilmeden çalıştırma engellenir."
+        : "Yerel uç nokta için bulut izni gerekmez; yine de kayıt tutulur.",
+      type: "toggle",
+      get: () =>
+        state ? readPath(state.config, `privacy.providerConsent.${active.id}`) === true : false,
+      patch: (value) => buildPatch(`privacy.providerConsent.${active.id}`, value),
+    },
+    fToggle("Ekran karelerini bu sağlayıcıya gönder", `${base}.consentToSendFrames`, {
+      help: `Etkili olması için Gizlilik sekmesinde "Bulutla kare paylaş" da açık olmalı. Şu an: ${active.framesAllowed ? "paylaşım izinli" : "paylaşım kapalı"}.`,
+    }),
+  ]);
+
+  const keyGroup = h("section", "settings-group");
+  keyGroup.append(h("div", "settings-group-title", "OTURUM API ANAHTARI"));
+  const keyField = h("div", "field field-wide");
+  const keyInfo = h("div", "field-info");
+  const keyLabel = h("span", "field-label", `${active.id} için API anahtarı`);
+  keyInfo.append(
+    keyLabel,
+    h(
+      "span",
+      "field-help",
+      "Anahtar yalnızca bu oturumun belleğinde tutulur; diske, ayar dosyasına veya günlüklere yazılmaz. Uygulama kapanınca silinir.",
+    ),
+  );
+  const keyRow = h("div", "key-row");
+  const keyInput = h("input", "inp");
+  keyInput.type = "password";
+  keyInput.autocomplete = "off";
+  keyInput.spellcheck = false;
+  keyInput.setAttribute("aria-label", `${active.id} API anahtarı`);
+  keyInput.placeholder = active.apiKeyConfigured
+    ? "Yeni anahtar gir (mevcut anahtar gizli)"
+    : "Oturumluk anahtar (kaydedilmez)";
+  const saveKeyButton = h("button", "btn btn-sm", active.apiKeyConfigured ? "Değiştir" : "Kaydet");
+  saveKeyButton.type = "button";
+  const clearKeyButton = h("button", "btn btn-ghost btn-sm", "Sil");
+  clearKeyButton.type = "button";
+  clearKeyButton.disabled = !active.apiKeyConfigured;
+
+  const saveKey = async (): Promise<void> => {
+    const raw = keyInput.value;
+    keyInput.value = "";
+    if (!raw.trim()) {
+      setSaveStatus("API anahtarı boş olamaz.", "error");
+      return;
+    }
+    const providerId = active.id;
+    const result = await skyfall.setApiKey(providerId, raw);
+    if (!result.ok) {
+      setSaveStatus(result.errors[0] ?? "Anahtar kaydedilemedi.", "error");
+      return;
+    }
+    applyState(result.state);
+    setSaveStatus("Anahtar oturum belleğine alındı.", "ok");
+  };
+  saveKeyButton.addEventListener("click", () => {
+    void saveKey();
+  });
+  keyInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void saveKey();
+    }
+  });
+  clearKeyButton.addEventListener("click", () => {
+    const providerId = active.id;
+    void skyfall.clearApiKey(providerId).then((result) => {
+      if (!result.ok) {
+        setSaveStatus(result.errors[0] ?? "Anahtar silinemedi.", "error");
+        return;
+      }
+      applyState(result.state);
+      setSaveStatus("Anahtar bellekten silindi.", "ok");
+    });
+  });
+  keyRow.append(keyInput, saveKeyButton, clearKeyButton);
+  keyField.append(keyInfo, keyRow);
+  keyGroup.append(keyField);
+  const statusField = h("div", "field");
+  const statusInfo = h("div", "field-info");
+  statusInfo.append(
+    h("span", "field-label", "Durum"),
+    h(
+      "span",
+      "field-help",
+      active.apiKeyConfigured ? "Anahtar oturumda tanımlı." : "Anahtar tanımlı değil.",
+    ),
+  );
+  statusField.append(statusInfo);
+  keyGroup.append(statusField);
+  panel.append(keyGroup);
+
+  if (active.blockers.length > 0) {
+    const warn = h("section", "settings-group");
+    warn.append(h("div", "settings-group-title", "AKTİF ENGELLER"));
+    const list = h("ul", "blocker-list padded");
+    for (const blocker of active.blockers) list.append(h("li", "", blocker.message));
+    warn.append(list);
+    panel.append(warn);
+  }
+}
+
+function buildCaptureTab(panel: HTMLElement): void {
+  addIntro(
+    panel,
+    "Yakalama hattı 45–60 FPS için yerel çalışır; kareler halka tamponda RAM'de tutulur ve karar modellerine ham 60 FPS akış gönderilmez.",
+  );
+  addGroup(panel, "YAKALAMA ARKA UCU", [
+    fSelect(
+      "Arka uç",
+      "capture.backend",
+      [
+        { value: "auto", label: "Otomatik (DXGI → GDI)" },
+        { value: "dxgi", label: "DXGI Desktop Duplication" },
+        { value: "gdi", label: "GDI BitBlt (yedek)" },
+        { value: "desktop_capturer", label: "Desktop Capturer (P1)" },
+      ],
+      { help: "DXGI önerilir; kilit ekranı veya GPU kaybında GDI'ya düşer." },
+    ),
+    fNumber("Hedef FPS", "capture.targetFps", {
+      min: 1,
+      max: 120,
+      step: 1,
+      unit: "FPS",
+      help: "Yerel yakalama hedefi (P0 doğrulaması 60 FPS).",
+    }),
+    fNumber("Kare bütçesi", "capture.frameBudgetMs", {
+      min: 1,
+      max: 100,
+      step: 1,
+      unit: "ms",
+      help: "16 ms = 60 FPS bütçesi.",
+    }),
+    fNumber("Azami genişlik", "capture.maxWidth", { min: 160, max: 7680, step: 1, unit: "px" }),
+    fNumber("Azami yükseklik", "capture.maxHeight", { min: 120, max: 4320, step: 1, unit: "px" }),
+  ]);
+  addGroup(panel, "TAMPON VE KALİTE", [
+    fNumber("JPEG kalitesi", "capture.jpegQuality", { min: 10, max: 100, step: 1 }),
+    fNumber("Değişim eşiği", "capture.diffThreshold", {
+      min: 0,
+      max: 1,
+      step: 0.005,
+      help: "İki kare arasındaki fark bu oranın altındaysa değişmemiş sayılır.",
+    }),
+    fNumber("Halka tampon kare", "capture.ringBufferFrames", { min: 1, max: 240, step: 1 }),
+    fToggle("Kareleri diske kaydet", "capture.saveFrames", {
+      help: "Varsayılan kapalı. Açılsa bile kayıt yalnızca açık rıza ile ve şifreli kasada yapılır (P1).",
+    }),
+  ]);
+}
+
+function buildVisionTab(panel: HTMLElement): void {
+  addIntro(
+    panel,
+    "Set-of-Mark hedef kimlikleri ve yerel OCR ayarları. Bulut modeller yalnızca özet durum ve hedef listesi görür.",
+  );
+  addGroup(panel, "HEDEFLER", [
+    fToggle("Set-of-Mark hedef kimlikleri", "vision.somEnabled", {
+      help: "Hedeflere e1, e2… kimlikleri atanır; tıklamalar taze karede yeniden doğrulanır.",
+    }),
+    fNumber("Azami hedef sayısı", "vision.somMaxTargets", { min: 1, max: 500, step: 1 }),
+  ]);
+  addGroup(panel, "YEREL METİN TANIMA", [
+    fToggle("OCR etkin", "vision.ocrEnabled", { help: "P1'de Windows OCR / Tesseract ile yerel çalışır." }),
+    fSelect("OCR arka ucu", "vision.ocrBackend", [
+      { value: "off", label: "Kapalı" },
+      { value: "windows", label: "Windows OCR (yerel)" },
+      { value: "tesseract", label: "Tesseract (yerel)" },
+    ]),
+    fNumber("Analiz sıklığı", "vision.analyzeHz", {
+      min: 0.1,
+      max: 30,
+      step: 0.1,
+      unit: "Hz",
+      help: "Bulut planlayıcı sıklığından bağımsız yerel görü analizi.",
+    }),
+  ]);
+  addNote(panel, "Güvenli alan (şifre) tespiti OCR'dan bağımsızdır; güvenli alan işaretlendiğinde yazma eylemleri yerel politikayla engellenir.");
+}
+
+function buildVoiceTab(panel: HTMLElement): void {
+  addIntro(panel, "Ses giriş/çıkış ayarları. Ses hattı P1'de bağlanır; tüm seçimler şimdiden kaydedilir.");
+  addGroup(panel, "GİRİŞ", [
+    fToggle("Sesli komut etkin", "voice.enabled"),
+    fToggle("Bas-konuş", "voice.pushToTalk", { help: "Bas-konuş kapalıyken uyandırma kelimesi dinlenir." }),
+    fText("Bas-konuş kısayolu", "voice.hotkey", { help: "Örn. Ctrl+Shift+Space" }),
+    fText("Uyandırma kelimesi", "voice.wakeWord"),
+    fSelect("Konuşma tanıma", "voice.stt", [
+      { value: "local_whisper", label: "Yerel Whisper (önerilir)" },
+      { value: "provider", label: "Sağlayıcı (bulut)" },
+      { value: "off", label: "Kapalı" },
+    ]),
+    fText("Yerel Whisper modeli", "voice.localWhisperModel", { help: "Örn. base, small, medium" }),
+  ]);
+  addGroup(panel, "ÇIKIŞ", [
+    fSelect("Seslendirme", "voice.tts", [
+      { value: "system", label: "Sistem sesi (SAPI)" },
+      { value: "local", label: "Yerel model (P1)" },
+      { value: "off", label: "Kapalı" },
+    ]),
+  ]);
+  addNote(panel, "Ses bulutla paylaşılacaksa Gizlilik sekmesindeki 'Bulutla ses paylaş' ayrıca açık olmalıdır. Varsayılan kapalıdır.");
+}
+
+function buildAgentTab(panel: HTMLElement): void {
+  if (!state) return;
+  addIntro(panel, "Planlayıcı hızı, tur ve adım limitleri. Mod üstteki mod şeridinden onaylı olarak değiştirilir.");
+  addGroup(panel, "OTURUM", [
+    fInfo("Etkin mod", `${MODE_INFO[state.config.agent.mode].label} — ${state.config.agent.mode}`),
+    fNumber("Planlayıcı sıklığı", "agent.plannerHz", {
+      min: 0.1,
+      max: 10,
+      step: 0.1,
+      unit: "Hz",
+      help: "Bulut planlayıcı çağrı hızı (tipik 0.5–2 Hz). 60 FPS akıştan bağımsızdır.",
+    }),
+    fNumber("Azami tur", "agent.maxTurns", { min: 1, max: 20, step: 1 }),
+    fNumber("Görev başına azami adım", "agent.maxStepsPerTask", { min: 1, max: 200, step: 1 }),
+    fNumber("Adım zaman aşımı", "agent.stepTimeoutMs", {
+      min: 1000,
+      max: 300000,
+      step: 1000,
+      unit: "ms",
+      help: "Tek sağlayıcı isteği için üst sınır.",
+    }),
+  ]);
+  addGroup(panel, "DOĞRULAMA", [
+    fToggle("Eylem sonrası doğrula", "agent.verifyAfterAction", {
+      help: "Her eylemden sonra taze kare ve durum kontrolü (P1 algı hattıyla etkin).",
+    }),
+    fToggle("Geri alınamaz eylemleri onaylat", "agent.confirmIrreversible", {
+      help: "Yıkıcı kısayollar ve izin isteyen eylemler her zaman yerel onay ister.",
+    }),
+  ]);
+}
+
+function buildSafetyTab(panel: HTMLElement): void {
+  addIntro(
+    panel,
+    "Yerel güvenlik politikası model çıktısından önce uygulanır. Kurallar model tarafından değiştirilemez; şifre alanlarına yazma kilitli olarak engellenir.",
+  );
+  addGroup(panel, "ACİL DURDURMA", [
+    fInfo("Tetikleyici", "Esc ×2 (her uygulamada)"),
+    fNumber("Basış sayısı", "safety.killSwitch.presses", {
+      min: 1,
+      max: 5,
+      step: 1,
+      help: "Yardımcının tekrar başlatılmasıyla etkinleşir.",
+    }),
+    fNumber("Zaman penceresi", "safety.killSwitch.windowMs", {
+      min: 100,
+      max: 3000,
+      step: 50,
+      unit: "ms",
+      help: "Basışlar bu süre içinde yapılmalıdır.",
+    }),
+    fToggle("Güvenli alanlarda yazmayı engelle", "safety.blockSecureFields", {
+      locked: true,
+      help: "Kilitli true: şifre alanlarında type/press/hotkey her zaman reddedilir.",
+    }),
+    fNumber("Onay zaman aşımı", "safety.approvalTimeoutMs", {
+      min: 1000,
+      max: 600000,
+      step: 1000,
+      unit: "ms",
+      help: "Süre dolunca onay bekleyen eylem reddedilir (varsayılan 60 sn).",
+    }),
+  ]);
+
+  const ruleFields: FieldDef[] = ACTION_KINDS.map((kind) => ({
+    label: kind,
+    help: `Yerleşik varsayılan: ${DEFAULT_RULES[kind]}`,
+    type: "select" as const,
+    options: [
+      { value: "allow", label: "İzin ver" },
+      { value: "ask", label: "Onay iste" },
+      { value: "deny", label: "Engelle" },
+    ],
+    get: () => {
+      const override = state ? readPath(state.config, `safety.rules.${kind}`) : undefined;
+      return typeof override === "string" ? override : DEFAULT_RULES[kind];
+    },
+    patch: (value: unknown) => buildPatch(`safety.rules.${kind}`, value),
+  }));
+  addGroup(panel, "EYLEM KURALLARI", ruleFields);
+  addNote(panel, "Yıkıcı kısayollar (Alt+F4, Ctrl+Alt+Del vb.) politika 'izin ver' dese bile her zaman onay ister.");
+}
+
+function buildPrivacyTab(panel: HTMLElement): void {
+  addIntro(panel, "Veri akışı haritası: kareler RAM'de, yazılan metin maskeli, telemetri ve çökme raporları kilitli olarak kapalı.");
+  addGroup(panel, "TELEMETRİ (KİLİTLİ)", [
+    fToggle("Telemetri", "privacy.telemetry", {
+      locked: true,
+      help: "Kilitli false: Skyfall hiçbir kullanım verisi toplamaz veya göndermez.",
+    }),
+    fToggle("Çökme raporları", "privacy.crashReports", {
+      locked: true,
+      help: "Kilitli false: çökme raporu hiçbir yere gönderilmez.",
+    }),
+  ]);
+
+  const consentFields: FieldDef[] = state
+    ? state.providers.map((provider) => ({
+        label: `${provider.id} ${provider.local ? "(yerel)" : "(bulut)"}`,
+        help: provider.local
+          ? "Yerel uç nokta; bulut izni gerekmez."
+          : "Bu sağlayıcıya metin istekleri gönderilmesine izin verir.",
+        type: "toggle" as const,
+        get: () =>
+          state ? readPath(state.config, `privacy.providerConsent.${provider.id}`) === true : false,
+        patch: (value: unknown) =>
+          buildPatch(`privacy.providerConsent.${provider.id}`, value),
+      }))
+    : [];
+  addGroup(panel, "SAĞLAYICI İZİNLERİ", consentFields);
+
+  addGroup(panel, "PAYLAŞIM", [
+    fToggle("Bulutla kare paylaş", "privacy.shareFramesWithCloud", {
+      help: "Küresel ana anahtar. Kapalıyken hiçbir bulut sağlayıcı kare almaz.",
+    }),
+    fToggle("Bulutla ses paylaş", "privacy.shareAudioWithCloud", { help: "Varsayılan kapalı." }),
+    fToggle("Yazılan metni sakla", "privacy.storeTypedText", {
+      help: "Kapalıyken yazılan metin yalnızca uzunluk olarak kaydedilir.",
+    }),
+    fToggle("Ekran görüntülerini sakla", "privacy.storeScreenshots", {
+      help: "Kapalıyken kareler yalnızca RAM halka tamponunda tutulur.",
+    }),
+  ]);
+  addGroup(panel, "GÜNLÜKLER", [
+    fSelect("Günlük seviyesi", "privacy.logLevel", [
+      { value: "debug", label: "debug" },
+      { value: "info", label: "info" },
+      { value: "warn", label: "warn" },
+      { value: "error", label: "error" },
+    ]),
+    fNumber("Günlük saklama", "privacy.logRetentionDays", {
+      min: 1,
+      max: 365,
+      step: 1,
+      unit: "gün",
+    }),
+    fNumber("Kare saklama", "privacy.frameRetentionSeconds", {
+      min: 0,
+      max: 3600,
+      step: 1,
+      unit: "sn",
+      help: "0 = kareler yalnızca RAM'de.",
+    }),
+  ]);
+}
+
+function buildNetworkTab(panel: HTMLElement): void {
+  addIntro(panel, "Çıkış kısıtları. Varsayılan olarak yalnızca izin listesindeki host'lara bağlantı açılır.");
+  addGroup(panel, "PROXY", [
+    fSelect("Proxy modu", "network.proxyMode", [
+      { value: "system", label: "Sistem proxy'si" },
+      { value: "none", label: "Proxy yok" },
+      { value: "manual", label: "Elle" },
+    ]),
+    fText("Proxy URL", "network.proxyUrl", { placeholder: "http://127.0.0.1:7890" }),
+  ]);
+  addGroup(panel, "ÇIKIŞ İZİN LİSTESİ", [
+    fToggle("Yalnızca izin verilen host'lara çıkış", "network.allowlistOnly", {
+      help: "Kapalıyken bile sağlayıcı izni ve yerel politika geçerlidir.",
+    }),
+    fLines("İzinli host'lar (satır başına bir tane)", "network.allowedHosts", {
+      help: "Alt alan adları da eşleşir. Yerel sağlayıcılar için 127.0.0.1 ve localhost satırlarını koruyun.",
+      placeholder: "opencode.ai\napi.deepseek.com\n127.0.0.1\nlocalhost",
+    }),
+  ]);
+}
+
+function buildIntegrationsTab(panel: HTMLElement): void {
+  if (!state) return;
+  addIntro(panel, "Yerel entegrasyonlar varsayılan olarak kapalıdır; P1'de bearer token ve yalnızca localhost bağlamasıyla açılır.");
+  addGroup(panel, "MCP SUNUCUSU", [
+    fToggle("Yerel MCP köprüsü", "integrations.mcp.enabled", {
+      help: "Yalnızca 127.0.0.1 üzerinde dinler; varsayılan kapalı.",
+    }),
+    fNumber("Port", "integrations.mcp.port", { min: 1024, max: 65535, step: 1 }),
+    fInfo("Bağlama adresi", "127.0.0.1 (sabit)"),
+  ]);
+  addGroup(panel, "CLI VE WEBHOOK", [
+    fToggle("CLI köprüsü", "integrations.cli.enabled", { help: "Yerel komut satırı köprüsü; varsayılan kapalı." }),
+    fToggle("Giden webhook'lar", "integrations.webhooks.enabled", { help: "Varsayılan kapalı." }),
+    fLines("Webhook uç noktaları", "integrations.webhooks.endpoints", {
+      placeholder: "https://…",
+      help: "Yalnızca webhook'lar etkinse ve izin listesi uygunsa çağrılır.",
+    }),
+  ]);
+}
+
+function buildPerformanceTab(panel: HTMLElement): void {
+  addIntro(panel, "Yerel yakalama ve algı iş parçacığı önceliği. 60 FPS hedefi için 16 ms kare bütçesi korunur.");
+  addGroup(panel, "İŞ PARÇACIKLARI", [
+    fSelect("Yakalama önceliği", "performance.capturePriority", [
+      { value: "normal", label: "Normal" },
+      { value: "high", label: "Yüksek" },
+    ]),
+    fToggle("GPU kullan", "performance.useGpu", {
+      help: "DXGI Desktop Duplication donanım yolunu tercih eder.",
+    }),
+    fNumber("Bütçe uyarı eşiği", "performance.budgetWarningMs", {
+      min: 1,
+      max: 1000,
+      step: 1,
+      unit: "ms",
+      help: "Aşıldığında geliştirici katmanında uyarı üretilir.",
+    }),
+  ]);
+}
+
+function buildDeveloperTab(panel: HTMLElement): void {
+  addIntro(panel, "Geliştirici ve tanılama seçenekleri. Replay bellek içi halka tamponu kullanır; kareler diske yazılmaz.");
+  addGroup(panel, "TANILAMA", [
+    fToggle("Geliştirici modu", "developer.devMode", {
+      help: "Ayrıntılı günlük ve DevTools erişimi (paketlenmiş sürümde sınırlı).",
+    }),
+    fToggle("Durum katmanı gösterimi", "developer.showOverlay", {
+      help: "Hedef kutuları ve kare süresi katmanı (P1 algı hattıyla).",
+    }),
+    fToggle("Halka tampon tekrar oynatma", "developer.replay.enabled", {
+      help: "Yalnızca RAM'de son kareleri tutar (P1).",
+    }),
+    fNumber("Azami tekrar süresi", "developer.replay.maxSeconds", {
+      min: 1,
+      max: 300,
+      step: 1,
+      unit: "sn",
+    }),
+    fToggle("Açılışta yakalama ölçümü", "developer.benchOnStart", {
+      help: "Yardımcı açılır açılmaz kısa FPS ölçümü çalıştırır.",
+    }),
+  ]);
+}
+
+/* ---------- Wiring ---------- */
+
+function wireEvents(): void {
+  settingsButton.addEventListener("click", () => {
+    if (settingsDrawer.hidden) openSettings();
+    else closeSettings();
+  });
+  settingsClose.addEventListener("click", closeSettings);
+  settingsBackdrop.addEventListener("click", closeSettings);
+  settingsPanel.addEventListener("focusout", () => {
+    window.setTimeout(() => {
+      if (!isEditingSettings()) renderSettingsTab(false);
+    }, 0);
+  });
+
+  pinButton.addEventListener("click", () => {
+    alwaysOnTop = !alwaysOnTop;
+    pinButton.setAttribute("aria-pressed", String(alwaysOnTop));
+    pinButton.title = alwaysOnTop ? "Her zaman üstte: açık" : "Her zaman üstte";
+    void skyfall.setAlwaysOnTop(alwaysOnTop);
+  });
+  minimizeButton.addEventListener("click", () => {
+    void skyfall.minimize();
+  });
+  closeButton.addEventListener("click", () => {
+    void skyfall.close();
+  });
+
+  runButton.addEventListener("click", () => {
+    void runTask();
+  });
+  taskInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      void runTask();
+    }
+  });
+  taskInput.addEventListener("input", () => {
+    if (!composerError.hidden) showComposerError(null);
+  });
+  clearLogButton.addEventListener("click", clearActivity);
+  approveButton.addEventListener("click", () => resolveApproval(true));
+  denyButton.addEventListener("click", () => resolveApproval(false));
+  rearmButton.addEventListener("click", () => {
+    rearmButton.disabled = true;
+    void skyfall
+      .armHelper()
+      .then((result) => {
+        rearmButton.disabled = false;
+        if (result.ok) {
+          applyState(result.state);
+          appendActivity("success", "Acil durdurma yeniden kuruldu.", "Esc ×2 tekrar etkin.");
+        } else {
+          appendActivity("danger", "Yardımcı yeniden kurulamadı.", result.errors.join(" · "));
+        }
+      })
+      .catch((error: unknown) => {
+        rearmButton.disabled = false;
+        appendActivity(
+          "danger",
+          "Yardımcı yeniden kurulamadı.",
+          error instanceof Error ? error.message : String(error),
+        );
+      });
+  });
+
+  confirmCancel.addEventListener("click", closeConfirm);
+  confirmOk.addEventListener("click", () => {
+    const mode = pendingMode;
+    pendingMode = null;
+    confirmModal.hidden = true;
+    if (mode) void savePatch({ agent: { mode } });
+  });
+  confirmModal.addEventListener("click", (event) => {
+    if (event.target === confirmModal) closeConfirm();
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!confirmModal.hidden) {
+      closeConfirm();
+      event.preventDefault();
+      return;
+    }
+    if (!settingsDrawer.hidden) {
+      closeSettings();
+      event.preventDefault();
+    }
+  });
+
+  window.setInterval(updateApprovalCountdown, 250);
+}
+
+async function init(): Promise<void> {
+  wireEvents();
+  skyfall.onState((next) => applyState(next));
+  skyfall.onAgentEvent((event) => handleAgentEvent(event));
+  skyfall.onKillSwitch((payload) => showKillBanner(payload.ts));
+  const initial = await skyfall.getState();
+  if (initial) applyState(initial);
+  await skyfall.uiReady();
+}
+
+void init().catch((error: unknown) => {
+  appendActivity("danger", "Arayüz başlatılamadı.", error instanceof Error ? error.message : String(error));
+});

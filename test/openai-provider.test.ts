@@ -1,0 +1,175 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { OpenAICompatibleProvider } from "../src/providers/openai-compatible.ts";
+import { ProviderError } from "../src/providers/types.ts";
+
+function sseStream(parts: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const part of parts) controller.enqueue(encoder.encode(part));
+      controller.close();
+    },
+  });
+}
+
+test("streams OpenAI-compatible SSE content across split chunks", async () => {
+  const contents = [
+    '{"action":"move","x":10,"y":20}\n',
+    '{"action":"done","message":"ok"}\n',
+  ];
+  const events = contents.map(
+    (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`,
+  );
+  const splitAt = 17;
+  const chunks = [
+    events[0]!.slice(0, splitAt),
+    events[0]!.slice(splitAt) + events[1]!.slice(0, 11),
+    events[1]!.slice(11) + "data: [DONE]\n\n",
+  ];
+
+  let seenUrl = "";
+  let seenInit: RequestInit | undefined;
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    seenUrl = String(url);
+    seenInit = init;
+    return new Response(sseStream(chunks), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }) as typeof fetch;
+
+  const provider = new OpenAICompatibleProvider({
+    id: "opencode-zen",
+    baseUrl: "https://opencode.ai/zen/v1/",
+    model: "deepseek-v4.1-flash-free",
+    apiKey: "test-key",
+    temperature: 0.1,
+    maxTokens: 256,
+    fetchImpl,
+  });
+
+  const chunksOut: string[] = [];
+  for await (const text of provider.stream({ system: "sys", user: "task" })) {
+    chunksOut.push(text);
+  }
+  assert.equal(chunksOut.join(""), contents.join(""));
+  assert.equal(seenUrl, "https://opencode.ai/zen/v1/chat/completions");
+  const headers = seenInit?.headers as Record<string, string>;
+  assert.equal(headers.authorization, "Bearer test-key");
+  assert.equal(headers["content-type"], "application/json");
+  const body = JSON.parse(String(seenInit?.body)) as {
+    model: string;
+    stream: boolean;
+    temperature: number;
+    max_tokens: number;
+    messages: { role: string; content: string }[];
+  };
+  assert.equal(body.model, "deepseek-v4.1-flash-free");
+  assert.equal(body.stream, true);
+  assert.equal(body.temperature, 0.1);
+  assert.equal(body.max_tokens, 256);
+  assert.deepEqual(
+    body.messages.map((message) => [message.role, message.content]),
+    [
+      ["system", "sys"],
+      ["user", "task"],
+    ],
+  );
+});
+
+test("ignores malformed SSE lines and handles stream end without DONE", async () => {
+  const chunks = [
+    ": keepalive\n\n",
+    'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
+    "data: not-json\n\n",
+    'data: {"choices":[]}\n\n',
+    'data: {"choices":[{"delta":{"content":" world"}}]}\n',
+  ];
+  const fetchImpl = (async () =>
+    new Response(sseStream(chunks), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    })) as typeof fetch;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "http://127.0.0.1:11434/v1",
+    model: "local",
+    fetchImpl,
+  });
+  let text = "";
+  for await (const chunk of provider.stream({ system: "s", user: "u" })) text += chunk;
+  assert.equal(text, "hello world");
+});
+
+test("HTTP errors are surfaced and API keys are redacted", async () => {
+  const apiKey = "sk-super-secret-value";
+  const fetchImpl = (async () =>
+    new Response(`rejected key ${apiKey}`, { status: 401 })) as typeof fetch;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    apiKey,
+    fetchImpl,
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of provider.stream({ system: "s", user: "u" })) {
+        // no-op
+      }
+    },
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError);
+      assert.equal(error.status, 401);
+      assert.equal(error.message.includes(apiKey), false);
+      assert.ok(error.message.includes("[redacted]"));
+      return true;
+    },
+  );
+});
+
+test("network failures become ProviderError and empty config is rejected", async () => {
+  assert.throws(
+    () => new OpenAICompatibleProvider({ baseUrl: " ", model: "m" }),
+    ProviderError,
+  );
+  assert.throws(
+    () => new OpenAICompatibleProvider({ baseUrl: "https://example.test", model: "" }),
+    ProviderError,
+  );
+  const fetchImpl = (async () => {
+    throw new TypeError("network down");
+  }) as typeof fetch;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    fetchImpl,
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of provider.stream({ system: "s", user: "u" })) {
+        // no-op
+      }
+    },
+    (error: unknown) =>
+      error instanceof ProviderError && error.message.includes("network down"),
+  );
+});
+
+test("aborted signals stop the stream quietly", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    return new Response(sseStream([]), { status: 200 });
+  }) as typeof fetch;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    fetchImpl,
+  });
+  let count = 0;
+  for await (const _chunk of provider.stream({ system: "s", user: "u", signal: controller.signal })) {
+    count++;
+  }
+  assert.equal(count, 0);
+});

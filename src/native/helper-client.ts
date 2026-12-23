@@ -1,0 +1,351 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export class HelperError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "HelperError";
+    this.code = code;
+  }
+}
+
+export interface HelperOptions {
+  helperPath?: string;
+  dryRun?: boolean;
+  noHook?: boolean;
+  killWindowMs?: number;
+  requestTimeoutMs?: number;
+  token?: string;
+  noDxgi?: boolean;
+}
+
+export interface HelperPing {
+  pong: boolean;
+  pid: number;
+  version: string;
+  dryRun: boolean;
+  hookActive: boolean;
+  armed: boolean;
+}
+
+export interface CaptureResult {
+  width: number;
+  height: number;
+  stride: number;
+  format: "bgra";
+  backend?: "dxgi" | "gdi";
+  fresh?: boolean;
+  timestampMs: number;
+  dataBase64: string;
+  data: Uint8Array;
+}
+
+export interface CaptureBenchResult {
+  frames: number;
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  targetFps: number;
+  achievedFps: number;
+  elapsedMs: number;
+  avgMs: number;
+  p95Ms: number;
+  maxMs: number;
+  freshMsAvg?: number;
+  freshMsP95?: number;
+  freshFrames?: number;
+  reusedFrames?: number;
+  backend?: string;
+  hash: string;
+}
+
+export type HelperEvent =
+  | { type: "hello"; version: string; pid: number; dryRun: boolean; hook: boolean }
+  | { type: "kill_switch"; ts: number }
+  | { type: "exit"; code: number | null };
+
+export type HelperInput = Record<string, unknown> & { action: string };
+
+export function defaultHelperPath(): string {
+  if (process.env.SKYFALL_HELPER_PATH) return process.env.SKYFALL_HELPER_PATH;
+  const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+  return join(
+    projectRoot,
+    "native",
+    "Skyfall.Helper",
+    "bin",
+    "Release",
+    "net10.0-windows",
+    "Skyfall.Helper.exe",
+  );
+}
+
+function minimalEnv(token: string): NodeJS.ProcessEnv {
+  const allow = [
+    "SystemRoot",
+    "WINDIR",
+    "PATH",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PATHEXT",
+  ];
+  const env: NodeJS.ProcessEnv = { SKYFALL_HELPER_TOKEN: token };
+  for (const key of allow) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+export class NativeHelperClient {
+  private readonly options: HelperOptions;
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private pending = new Map<string, PendingRequest>();
+  private listeners = new Set<(event: HelperEvent) => void>();
+  private nextId = 1;
+  private stdoutBuffer = "";
+  private startError: Error | null = null;
+  private token = "";
+
+  constructor(options: HelperOptions = {}) {
+    this.options = options;
+  }
+
+  onEvent(listener: (event: HelperEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  get running(): boolean {
+    return this.child !== null;
+  }
+
+  async start(): Promise<HelperPing> {
+    if (this.child) throw new HelperError("already_started", "Native helper is already running.");
+    const exe = this.options.helperPath ?? defaultHelperPath();
+    if (!existsSync(exe)) {
+      throw new HelperError(
+        "helper_missing",
+        `Native helper not found at ${exe}. Run "npm run build:helper".`,
+      );
+    }
+    const token = this.options.token ?? randomBytes(24).toString("hex");
+    this.token = token;
+    const args = ["--kill-window-ms", String(this.options.killWindowMs ?? 600)];
+    if (this.options.dryRun) args.push("--dry-run");
+    if (this.options.noHook) args.push("--no-hook");
+    if (this.options.noDxgi) args.push("--no-dxgi");
+
+    this.startError = null;
+    this.stdoutBuffer = "";
+    const child = spawn(exe, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: minimalEnv(token),
+    });
+    this.child = child;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
+    child.stderr.on("data", () => {
+      // Helper stderr is diagnostics only; never forward secrets or raw request data.
+    });
+    child.once("error", (error) => {
+      this.startError = error;
+      this.rejectAll(new HelperError("helper_start_failed", `Native helper failed to start: ${error.message}`));
+      if (this.child === child) this.child = null;
+    });
+    child.once("exit", (code) => {
+      if (this.child === child) this.child = null;
+      this.rejectAll(new HelperError("helper_exited", `Native helper exited (${code ?? "null"}).`));
+      this.emit({ type: "exit", code });
+    });
+
+    try {
+      const ping = await this.request<HelperPing>("ping");
+      return ping;
+    } catch (error) {
+      this.stop();
+      if (error instanceof HelperError) throw error;
+      throw new HelperError(
+        "helper_start_failed",
+        `Native helper failed to start: ${this.currentStartError()?.message ?? "unknown error"}`,
+      );
+    }
+  }
+
+  stop(): void {
+    const child = this.child;
+    this.child = null;
+    this.rejectAll(new HelperError("helper_stopped", "Native helper stopped."));
+    if (child) {
+      try {
+        child.stdin.end();
+      } catch {
+        // Ignore closed pipe.
+      }
+      try {
+        child.kill();
+      } catch {
+        // Ignore already exited process.
+      }
+    }
+  }
+
+  request<T>(cmd: string, payload?: Record<string, unknown>, timeoutMs?: number): Promise<T> {
+    const child = this.child;
+    if (!child) {
+      return Promise.reject(
+        this.startError
+          ? new HelperError("helper_start_failed", `Native helper failed to start: ${this.startError.message}`)
+          : new HelperError("helper_not_running", "Native helper is not running."),
+      );
+    }
+    const id = String(this.nextId++);
+    const line = `${JSON.stringify({ id, token: this.token, cmd, ...(payload ? { payload } : {}) })}\n`;
+    const timeout = timeoutMs ?? this.options.requestTimeoutMs ?? 15000;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new HelperError("helper_timeout", `Native helper timed out on ${cmd}.`));
+      }, timeout);
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer,
+      });
+      child.stdin.write(line, (error) => {
+        if (!error) return;
+        const entry = this.pending.get(id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pending.delete(id);
+          entry.reject(new HelperError("helper_write_failed", error.message));
+        }
+      });
+    });
+  }
+
+  async ping(): Promise<HelperPing> {
+    return this.request<HelperPing>("ping");
+  }
+
+  async arm(): Promise<void> {
+    await this.request("arm");
+  }
+
+  async input(action: HelperInput): Promise<void> {
+    await this.request("input", action, 20000);
+  }
+
+  async capture(options: { scale?: number } = {}): Promise<CaptureResult> {
+    const result = await this.request<Omit<CaptureResult, "data">>("capture", {
+      ...(options.scale === undefined ? {} : { scale: options.scale }),
+    });
+    return { ...result, data: new Uint8Array(Buffer.from(result.dataBase64, "base64")) };
+  }
+
+  async benchCapture(options: {
+    frames?: number;
+    intervalMs?: number;
+    scale?: number;
+  } = {}): Promise<CaptureBenchResult> {
+    return this.request<CaptureBenchResult>("bench_capture", { ...options }, 120000);
+  }
+
+  async focusWindow(target: { id?: string; title?: string }): Promise<{ focused: boolean; handle: string; title: string }> {
+    return this.request("focus_window", { ...target });
+  }
+
+  async launchApp(name: string): Promise<{ launched: boolean; pid?: number; dryRun?: boolean }> {
+    return this.request("launch_app", { name });
+  }
+
+  private currentStartError(): Error | null {
+    return this.startError;
+  }
+
+  private onStdout(chunk: string): void {
+    this.stdoutBuffer += chunk;
+    let newline = this.stdoutBuffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = this.stdoutBuffer.slice(0, newline).trim();
+      this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
+      if (line) this.handleLine(line);
+      newline = this.stdoutBuffer.indexOf("\n");
+    }
+  }
+
+  private handleLine(line: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null) return;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.event === "string") {
+      if (record.event === "hello") {
+        const info = (record as { version?: unknown; pid?: unknown; dryRun?: unknown; hook?: unknown });
+        this.emit({
+          type: "hello",
+          version: String(info.version ?? ""),
+          pid: Number(info.pid ?? 0),
+          dryRun: info.dryRun === true,
+          hook: info.hook === true,
+        });
+      } else if (record.event === "kill_switch") {
+        this.emit({ type: "kill_switch", ts: Number((record as { ts?: unknown }).ts ?? Date.now()) });
+      }
+      return;
+    }
+    const id = record.id;
+    if (typeof id !== "string" && typeof id !== "number") return;
+    const entry = this.pending.get(String(id));
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.pending.delete(String(id));
+    if (record.ok === true) {
+      entry.resolve(record.result);
+    } else {
+      const error = record.error as { code?: unknown; message?: unknown } | undefined;
+      entry.reject(
+        new HelperError(String(error?.code ?? "helper_error"), String(error?.message ?? "Helper error.")),
+      );
+    }
+  }
+
+  private rejectAll(error: Error): void {
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+      this.pending.delete(id);
+    }
+  }
+
+  private emit(event: HelperEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Listeners must not break IPC parsing.
+      }
+    }
+  }
+}
