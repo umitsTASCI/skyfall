@@ -3,6 +3,7 @@ import type {
   AgentEventView,
   ConfigUpdateResult,
   HostState,
+  IntegrationTokenResult,
   RunAccepted,
   SkyfallBridge,
   TestProviderResult,
@@ -20,6 +21,11 @@ const api: SkyfallBridge = {
     invoke("skyfall:clear-api-key", providerId) as Promise<ConfigUpdateResult>,
   testProvider: (providerId: string) =>
     invoke("skyfall:test-provider", providerId) as Promise<TestProviderResult>,
+  getIntegrationToken: () =>
+    invoke("skyfall:get-integration-token") as Promise<IntegrationTokenResult>,
+  rotateIntegrationToken: () =>
+    invoke("skyfall:rotate-integration-token") as Promise<IntegrationTokenResult>,
+  copyText: (text: string) => invoke("skyfall:copy-text", text) as Promise<boolean>,
   run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
   cancel: () => invoke("skyfall:cancel") as Promise<void>,
   approve: (requestId: string, approved: boolean) =>

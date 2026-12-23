@@ -8,8 +8,20 @@ import {
 } from "../config/schema.ts";
 import { defaultConfigPath, loadConfig, saveConfig } from "../config/store.ts";
 import type { SecretVault } from "../config/vault.ts";
+import { randomBytes } from "node:crypto";
 import { SafetyGate } from "../core/safety.ts";
 import { AgentSession } from "../core/session.ts";
+import {
+  INTEGRATION_HOST,
+  INTEGRATION_TOKEN_VAULT_KEY,
+  LocalIntegrationServer,
+  isValidIntegrationToken,
+} from "../integrations/server.ts";
+import type {
+  IntegrationApi,
+  IntegrationLastFinished,
+  IntegrationStatusSnapshot,
+} from "../integrations/mcp.ts";
 import { NativeExecutor, type InputSink } from "../native/executor.ts";
 import {
   NativeHelperClient,
@@ -37,6 +49,8 @@ import type {
   HelperSummary,
   HostChannel,
   HostState,
+  IntegrationTokenResult,
+  IntegrationsSummary,
   PerceptionSummary,
   ProviderSummary,
   RunAccepted,
@@ -165,7 +179,24 @@ export class AgentHost {
   private pendingApprovals = new Map<string, PendingApproval>();
   private nextApprovalId = 1;
   private lastKillAt: number | undefined;
+  private lastFinished: IntegrationLastFinished | undefined;
+  private integrationServer: LocalIntegrationServer | null = null;
+  private integrationSync: Promise<void> = Promise.resolve();
+  private integrationToken: string | null = null;
+  private integrationTokenPersisted = false;
+  private integrationError: string | undefined;
   private disposed = false;
+
+  /** Narrow, policy-gated surface exposed to the local MCP/CLI server. */
+  private readonly integrationApi: IntegrationApi = {
+    status: () => this.buildIntegrationStatus(),
+    run: (task) => this.run(task),
+    cancel: () => {
+      const wasRunning = this.running;
+      if (wasRunning) this.cancel();
+      return { wasRunning };
+    },
+  };
 
   constructor(options: AgentHostOptions = {}) {
     this.configPath = options.configPath ?? defaultConfigPath();
@@ -202,21 +233,19 @@ export class AgentHost {
 
   async start(): Promise<void> {
     await this.ensureVaultLoaded();
-    if (!this.helper) {
-      this.emitState();
-      return;
+    if (this.helper && !this.helper.running) {
+      this.helperInfo = { running: false };
+      try {
+        const ping = await this.helper.start();
+        this.applyPing(ping);
+      } catch (error) {
+        this.helperInfo = {
+          running: false,
+          lastError: error instanceof Error ? error.message : "Native helper failed to start.",
+        };
+      }
     }
-    if (this.helper.running) return;
-    this.helperInfo = { running: false };
-    try {
-      const ping = await this.helper.start();
-      this.applyPing(ping);
-    } catch (error) {
-      this.helperInfo = {
-        running: false,
-        lastError: error instanceof Error ? error.message : "Native helper failed to start.",
-      };
-    }
+    await this.queueIntegrationSync();
     this.emitState();
   }
 
@@ -232,6 +261,9 @@ export class AgentHost {
       this.config = next;
       this.invalidateChangedCapabilities(previous, next);
       this.configLoadError = undefined;
+      // Integration servers start/stop asynchronously; state events report the
+      // bound port or a bind error once the transition settles.
+      void this.queueIntegrationSync();
       const state = this.buildState();
       this.emit("skyfall:state", state);
       return { ok: true, state };
@@ -363,6 +395,212 @@ export class AgentHost {
     }
   }
 
+  // Explicit, sender-checked IPC only: returns the local bridge bearer token.
+  // It is never included in HostState, events, config exports or logs.
+  async getIntegrationToken(): Promise<IntegrationTokenResult> {
+    if (!this.disposed) await this.ensureVaultLoaded();
+    await this.integrationSync;
+    if (!this.integrationToken) {
+      return {
+        ok: false,
+        errors: ["Entegrasyon token'ı henüz oluşturulmadı. Yerel köprüyü açtığınızda üretilir."],
+      };
+    }
+    return { ok: true, token: this.integrationToken, state: this.buildState() };
+  }
+
+  async rotateIntegrationToken(): Promise<IntegrationTokenResult> {
+    if (this.disposed) return { ok: false, errors: ["Host is disposed."] };
+    await this.ensureVaultLoaded();
+    await this.integrationSync;
+    if (!(this.config.integrations.mcp.enabled || this.config.integrations.cli.enabled)) {
+      return {
+        ok: false,
+        errors: ["Yerel köprü kapalı; token yenilemek için MCP veya CLI köprüsünü etkinleştirin."],
+      };
+    }
+    const token = randomBytes(32).toString("base64url");
+    this.integrationToken = token;
+    this.integrationTokenPersisted = false;
+    await this.persistIntegrationToken(token);
+    const state = this.buildState();
+    this.emit("skyfall:state", state);
+    return { ok: true, token, state };
+  }
+
+  private queueIntegrationSync(): Promise<void> {
+    const run = this.integrationSync.then(() => this.applyIntegrationConfig());
+    this.integrationSync = run.catch(() => undefined);
+    return run;
+  }
+
+  private describeIntegrationError(port: number, error: unknown): string {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "EADDRINUSE") {
+      return `127.0.0.1:${port} portu kullanımda; yerel köprü başlatılamadı.`;
+    }
+    if (code === "EACCES") {
+      return `127.0.0.1:${port} portuna erişim reddedildi; yerel köprü başlatılamadı.`;
+    }
+    return "Yerel köprü başlatılamadı.";
+  }
+
+  private async ensureIntegrationToken(): Promise<string> {
+    if (this.integrationToken) return this.integrationToken;
+    const token = randomBytes(32).toString("base64url");
+    this.integrationToken = token;
+    this.integrationTokenPersisted = false;
+    await this.persistIntegrationToken(token);
+    return token;
+  }
+
+  private async persistIntegrationToken(token: string): Promise<void> {
+    if (!this.vault) return;
+    try {
+      await this.vault.set(INTEGRATION_TOKEN_VAULT_KEY, token);
+      if (this.integrationToken === token) {
+        this.integrationTokenPersisted = true;
+        this.vaultError = undefined;
+      }
+    } catch {
+      // The bridge still works with a session-only random token; the UI shows
+      // that it is not persisted and the existing vault error stays visible.
+      if (this.integrationToken === token) this.integrationTokenPersisted = false;
+    }
+  }
+
+  private async applyIntegrationConfig(): Promise<void> {
+    if (this.disposed) {
+      const server = this.integrationServer;
+      this.integrationServer = null;
+      if (server) await server.stop();
+      return;
+    }
+    const integrations = this.config.integrations;
+    const enabled = integrations.mcp.enabled || integrations.cli.enabled;
+    if (!enabled) {
+      const server = this.integrationServer;
+      this.integrationServer = null;
+      if (server) await server.stop();
+      if (server || this.integrationError !== undefined) {
+        this.integrationError = undefined;
+        if (!this.disposed) this.emitState();
+      }
+      return;
+    }
+
+    await this.ensureIntegrationToken();
+    const port = integrations.mcp.port;
+    const existing = this.integrationServer;
+    if (existing) {
+      if (existing.port === port) return;
+      this.integrationServer = null;
+      await existing.stop();
+    }
+
+    const server = new LocalIntegrationServer({
+      port,
+      getToken: () => this.integrationToken,
+      mcpEnabled: () => this.config.integrations.mcp.enabled,
+      cliEnabled: () => this.config.integrations.cli.enabled,
+      api: this.integrationApi,
+      version: this.appVersion,
+    });
+    try {
+      await server.start();
+    } catch (error) {
+      const message = this.describeIntegrationError(port, error);
+      if (!this.disposed) {
+        this.integrationError = message;
+        this.emitState();
+      }
+      return;
+    }
+    // The config may have changed (or the host may have been disposed) while
+    // the server was binding; never leave an obsolete listener behind.
+    const stillDesired =
+      !this.disposed &&
+      (this.config.integrations.mcp.enabled || this.config.integrations.cli.enabled) &&
+      this.config.integrations.mcp.port === port;
+    if (!stillDesired) {
+      await server.stop();
+      return;
+    }
+    this.integrationServer = server;
+    this.integrationError = undefined;
+    this.emitState();
+  }
+
+  private buildIntegrationsSummary(): IntegrationsSummary {
+    const cfg = this.config.integrations;
+    const enabled = cfg.mcp.enabled || cfg.cli.enabled;
+    const running = this.integrationServer?.listening === true;
+    const port = running && this.integrationServer ? this.integrationServer.port : cfg.mcp.port;
+    const tokenAvailable = this.integrationToken !== null;
+    const base = `http://${INTEGRATION_HOST}:${port}`;
+    return {
+      enabled,
+      running,
+      host: INTEGRATION_HOST,
+      port,
+      configuredPort: cfg.mcp.port,
+      mcpEnabled: cfg.mcp.enabled,
+      cliEnabled: cfg.cli.enabled,
+      mcpUrl: `${base}/mcp`,
+      cliBaseUrl: base,
+      tokenAvailable,
+      tokenStored: tokenAvailable ? (this.integrationTokenPersisted ? "vault" : "session") : "none",
+      ...(this.integrationError === undefined ? {} : { error: this.integrationError }),
+    };
+  }
+
+  private buildIntegrationStatus(): IntegrationStatusSnapshot {
+    const config = this.config;
+    const perception = summarizePerception(this.perceptionStats, config);
+    return {
+      appVersion: this.appVersion,
+      mode: config.agent.mode,
+      agent: {
+        running: this.running,
+        ...(this.currentTask === undefined ? {} : { currentTask: this.currentTask }),
+        ...(this.lastFinished === undefined ? {} : { lastFinished: this.lastFinished }),
+      },
+      helper: {
+        running: this.helperInfo.running,
+        armed: this.helperInfo.running && this.helperInfo.armed !== false,
+        ...(this.helperInfo.dryRun === undefined ? {} : { dryRun: this.helperInfo.dryRun }),
+        ...(this.helperInfo.hookActive === undefined
+          ? {}
+          : { hookActive: this.helperInfo.hookActive }),
+      },
+      killSwitch: {
+        armed: this.helperInfo.running && this.helperInfo.armed !== false,
+        ...(this.lastKillAt === undefined ? {} : { lastTriggeredAt: this.lastKillAt }),
+      },
+      privacy: {
+        localOnly: config.privacy.localOnly,
+        telemetry: false,
+        shareFramesWithCloud: config.privacy.shareFramesWithCloud === true,
+      },
+      providers: Object.entries(config.providers.profiles).map(([id, profile]) => ({
+        id,
+        model: profile.model,
+        local: isLocalProfile(profile),
+        active: id === config.providers.active,
+        blockers: getProviderBlockers(id, config, this.apiKeys.has(id)).map((item) => item.code),
+      })),
+      perception: {
+        active: perception.active,
+        fps: perception.achievedFps,
+        targets: perception.targets,
+        frames: perception.frames,
+      },
+    };
+  }
+
   private invalidateChangedCapabilities(previous: SkyfallConfig, next: SkyfallConfig): void {
     const ids = new Set([
       ...Object.keys(previous.providers.profiles),
@@ -385,6 +623,13 @@ export class AgentHost {
         try {
           const stored = await this.vault!.load();
           for (const [id, key] of Object.entries(stored)) {
+            if (id === INTEGRATION_TOKEN_VAULT_KEY) {
+              if (!this.integrationToken && isValidIntegrationToken(key)) {
+                this.integrationToken = key;
+                this.integrationTokenPersisted = true;
+              }
+              continue;
+            }
             if (
               Object.hasOwn(this.config.providers.profiles, id) &&
               typeof key === "string" &&
@@ -483,6 +728,7 @@ export class AgentHost {
     this.currentAbort = controller;
     this.perception = perception;
     this.perceptionStats = null;
+    this.lastFinished = undefined;
     perception?.start();
     this.emitState();
 
@@ -522,24 +768,44 @@ export class AgentHost {
     void session
       .run(task)
       .then((result) => {
-        this.emitAgent({
-          type: "finished",
+        const at = this.now();
+        const executed = result.records.filter((record) => record.executed).length;
+        const finished: IntegrationLastFinished = {
           status: result.status,
-          executed: result.records.filter((record) => record.executed).length,
+          executed,
           turns: result.turns,
           ...(result.message === undefined ? {} : { message: result.message }),
           ...(result.error === undefined ? {} : { error: result.error }),
-          at: this.now(),
+          at,
+        };
+        this.lastFinished = finished;
+        this.emitAgent({
+          type: "finished",
+          status: result.status,
+          executed,
+          turns: result.turns,
+          ...(result.message === undefined ? {} : { message: result.message }),
+          ...(result.error === undefined ? {} : { error: result.error }),
+          at,
         });
       })
       .catch((error: unknown) => {
+        const at = this.now();
+        const message = error instanceof Error ? error.message : "Session failed.";
+        this.lastFinished = {
+          status: "failed",
+          executed: 0,
+          turns: 0,
+          error: message,
+          at,
+        };
         this.emitAgent({
           type: "finished",
           status: "failed",
           executed: 0,
           turns: 0,
-          error: error instanceof Error ? error.message : "Session failed.",
-          at: this.now(),
+          error: message,
+          at,
         });
       })
       .finally(() => {
@@ -581,6 +847,7 @@ export class AgentHost {
     this.helperUnsubscribe?.();
     this.helperUnsubscribe = undefined;
     this.helper?.stop();
+    void this.queueIntegrationSync();
   }
 
   private cancelInternal(): void {
@@ -787,6 +1054,7 @@ export class AgentHost {
         ...(this.vaultError === undefined ? {} : { error: this.vaultError }),
       },
       perception: summarizePerception(this.perceptionStats, config),
+      integrations: this.buildIntegrationsSummary(),
       ...(this.configLoadError === undefined ? {} : { configLoadError: this.configLoadError }),
     };
   }

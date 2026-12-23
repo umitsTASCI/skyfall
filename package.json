@@ -10,6 +10,7 @@
     "build:helper": "dotnet build native/Skyfall.Helper/Skyfall.Helper.csproj -c Release --nologo -v:minimal",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test \"test/*.test.ts\"",
+    "cli": "node dist/cli.js",
     "smoke": "node scripts/smoke-electron.mjs",
     "start": "npm run build && electron dist/desktop/main.js"
   },

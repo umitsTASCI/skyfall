@@ -10,11 +10,14 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > into the session loop. Provider reliability is covered too: an explicit
 > policy-gated connection/capability probe (text streaming, model listing,
 > synthetic-image vision check) and ordered per-model fallback that only switches
-> before the first streamed chunk. The Electron shell (floating console plus a
-> 12-tab settings drawer), `AgentHost` runtime, policy/safety gate,
-> OpenAI-compatible provider adapter, core protocol/state/session loop and the
-> native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 114 passing tests; the Electron smoke test passes. Live perception
+> before the first streamed chunk. On top of that, a loopback-only local
+> integration bridge (bearer-authenticated MCP endpoint at `/mcp` plus a small
+> CLI client for `/v1/status|run|cancel`, both off by default) and a five-step
+> first-run onboarding wizard are implemented. The Electron shell (floating
+> console plus a 12-tab settings drawer), `AgentHost` runtime, policy/safety
+> gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
+> the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
+> covered by 127 passing tests; the Electron smoke test passes. Live perception
 > measured ~58 FPS (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a
 > 1920×1080 source while scanning UIA targets every 500 ms.
 
@@ -50,15 +53,18 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (114 tests) |
+| `npm test` | Runs all Node tests (127 tests) |
+| `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
 | `node src/native/bench-capture.ts 0.5 120` | Benchmarks capture at 0.5 scale (960×540 from 1920×1080) |
 
 `npm run smoke` sets `SKYFALL_SMOKE_SCREENSHOT=<dir>` to save PNGs of the main
-window and every settings tab. Smoke uses the helper with `dryRun` and `noHook`
-enabled and a fresh temp config path, so it never injects input or touches the
-user's `%LOCALAPPDATA%\Skyfall\config.json`.
+window, the onboarding wizard steps and every settings tab. Smoke uses the
+helper with `dryRun` and `noHook` enabled and a fresh temp config path, so it
+never injects input or touches the user's `%LOCALAPPDATA%\Skyfall\config.json`.
+It also verifies the fresh-config onboarding overlay, walks all five wizard
+steps, skips the wizard and requires `general.onboardingComplete === true`.
 
 ## Desktop shell
 
@@ -83,6 +89,19 @@ user's `%LOCALAPPDATA%\Skyfall\config.json`.
   The Providers tab shows each profile's last capability result, an explicit
   **Bağlantıyı test et** action with detailed rows (reachability, auth, text
   stream, vision, model listing, latency), and an ordered fallback list.
+- **Onboarding wizard:** fresh configs (`general.onboardingComplete === false`)
+  show a five-step overlay: welcome/data-flow summary, privacy toggles
+  (local-only mode), active provider selection plus per-provider cloud consent
+  and API-key entry, safety summary (kill switch, blocked password fields,
+  active mode), and integrations (off by default). **İleri / Geri / Kurulumu
+  tamamla** and **Atla** persist `general.onboardingComplete: true`; General tab
+  has a matching toggle and **Sihirbazı aç** button to replay it.
+- **Integrations tab:** live bridge status (HATA / ÇALIŞIYOR / BAŞLATILIYOR /
+  KAPALI), fixed loopback bind and endpoint URLs, token storage state
+  (encrypted vault or session-only), and explicit **Token'ı göster / Kopyala /
+  Token'ı yenile** actions. A revealed token stays in renderer memory only and
+  is cleared when the tab changes, the drawer closes or the bridge is disabled;
+  rotation asks for confirmation and immediately invalidates the old token.
 - **IPC:** narrow preload API over named channels; main-process handlers verify
   `event.sender === mainWindow.webContents`.
 
@@ -181,6 +200,10 @@ src/
   native/helper-client.ts      Stdio JSON-lines helper client
   native/executor.ts           Native action executor over the helper
   native/bench-capture.ts      Capture benchmark CLI
+  integrations/server.ts       Loopback HTTP bridge, bearer auth, route gating
+  integrations/mcp.ts          Stateless MCP JSON-RPC handler (3 tools)
+  integrations/cli-client.ts   Local CLI parser/runner (status/run/cancel)
+  cli.ts                       CLI entry point (npm run cli)
   desktop/main.ts              Electron main process, protocol, IPC, smoke test
   desktop/preload.cts          Context-isolated preload bridge
   desktop/bridge.ts            IPC channel names and shared state types
@@ -191,7 +214,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (114)
+test/                          Node test runner tests (127)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -311,12 +334,68 @@ finish, cancel or kill switch:
   renderer rail: running state, achieved FPS, frame latency, ring usage,
   targets/scans, frame-budget overruns and capture/scan errors.
 
+## Local MCP/CLI bridge
+
+Both integration routes are disabled by default and share one loopback-only
+HTTP listener (`src/integrations/server.ts`):
+
+- Binds only `127.0.0.1` (configurable port, default `43110`), refuses any
+  `Host` header other than `127.0.0.1:<port>` and any request carrying an
+  `Origin` header (DNS-rebinding and browser cross-origin defense), and rejects
+  request bodies over 64 KB.
+- Every request requires the integration bearer token. The token is 32 random
+  bytes (43-character base64url), compared in constant time via SHA-256 digests;
+  it is never placed in config, `HostState`, events, logs or exports. On first
+  enable it is generated and stored in the encrypted vault under the reserved
+  key `__skyfall_integration_token__`; if no vault is available it stays
+  session-only and the UI says so. `skyfall:get-integration-token` and
+  `skyfall:rotate-integration-token` are explicit, sender-checked IPC calls;
+  rotation immediately invalidates the previous token.
+- **MCP (`integrations.mcp.enabled`, off):** `POST /mcp` implements a stateless
+  JSON-RPC 2.0 subset for the MCP Streamable HTTP transport: `initialize`
+  (negotiates `2025-06-18`, `2025-03-26` or `2024-11-05`, defaulting to
+  `2025-06-18`), notifications (HTTP 202), `ping`, `tools/list` and
+  `tools/call`. Exactly three tools exist: `skyfall_status`, `skyfall_run`
+  and `skyfall_cancel`. Approvals are deliberately not exposed remotely and
+  still happen only in the desktop window.
+- **CLI (`integrations.cli.enabled`, off):** `GET /v1/status`, `POST /v1/run`
+  (`{ "task": "..." }`) and `POST /v1/cancel` (`{}`).
+- Every run must pass the same `AgentHost.run` policy/safety gate as the UI:
+  consent, API key, host allowlist, `local_only` and running/armed helper checks
+  for input modes all apply. Disabled routes return `404 integration_disabled`
+  after auth; request-shape errors return 400/415/413; all responses are
+  `cache-control: no-store`.
+
+The CLI client lives in `src/integrations/cli-client.ts` (entry `src/cli.ts`,
+`npm run cli -- <args>`):
+
+```powershell
+$env:SKYFALL_TOKEN = "<token from Settings → Integrations>"
+npm run cli -- status
+npm run cli -- run "Notepad'i aç" --wait 30
+npm run cli -- cancel --json
+```
+
+`SKYFALL_URL` or `--url` must be a loopback HTTP origin (no credentials, path,
+query or hash); other loopback spellings are normalized to `127.0.0.1` because
+the bridge only accepts that literal `Host`. The token stays in the
+`Authorization` header and is never printed. `--wait` polls status until the
+agent is idle or the timeout (1–3600 s) expires.
+
+## Onboarding
+
+Fresh configs ship with `general.onboardingComplete: false`, which opens the
+five-step onboarding overlay described under Desktop shell. Finishing or
+skipping sets the flag to `true` and saves it atomically; the General tab can
+replay the wizard or reset the flag. `general.onboardingComplete` must be a
+boolean, local bridges remain off by default after onboarding, and the smoke
+test exercises the overlay before capturing the main window.
+
 ## Not yet implemented (next milestones)
 
 - OCR and local reflex/decision heuristics on the preview stream, and voice
   input wired into the session loop.
-- MCP/CLI with bearer auth and localhost binding, onboarding, installer/signing
-  and CI egress tests.
+- Installer/signing, CI egress tests and additional usability polish.
 
 ## Attribution
 

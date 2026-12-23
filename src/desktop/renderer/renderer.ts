@@ -69,6 +69,8 @@ const confirmTitle = byId<HTMLHeadingElement>("confirm-title");
 const confirmText = byId<HTMLParagraphElement>("confirm-text");
 const confirmCancel = byId<HTMLButtonElement>("confirm-cancel");
 const confirmOk = byId<HTMLButtonElement>("confirm-ok");
+const onboardingOverlay = byId<HTMLDivElement>("onboarding-overlay");
+const onboardingCard = byId<HTMLDivElement>("onboarding-card");
 
 const MODES: AgentMode[] = ["dry_run", "guide", "background", "drive", "live"];
 
@@ -157,10 +159,39 @@ let busy = false;
 let currentRunDry = true;
 let pendingApproval: { requestId: string; expiresAt: number } | null = null;
 let pendingMode: AgentMode | null = null;
+let pendingConfirmAction: (() => void) | null = null;
 let alwaysOnTop = false;
 let lastKillTs: number | undefined;
 let configWarningShown = false;
 let fieldSeq = 0;
+let onboardingStep = 0;
+let onboardingNotice: { text: string; tone: "ok" | "error" } | null = null;
+let integrationTokenReveal: string | null = null;
+let integrationNotice: { text: string; tone: "ok" | "error" } | null = null;
+let integrationBusy = false;
+
+const ONBOARDING_STEPS = [
+  {
+    title: "Skyfall'a hoş geldiniz",
+    lead: "Windows için yerel öncelikli, modelden bağımsız ses ve ekran ajanı. Verileriniz bu bilgisayarda kalır.",
+  },
+  {
+    title: "Gizlilik ve veri",
+    lead: "Varsayılanlar en az veri paylaşımıyla çalışır; bulut paylaşımı her katmanda ayrıca onay ister.",
+  },
+  {
+    title: "Sağlayıcı ve model",
+    lead: "OpenCode/OpenChamber'de kullandığınız görüntü yetenekli modeller dahil her OpenAI uyumlu profili seçebilirsiniz.",
+  },
+  {
+    title: "Güvenlik ve acil durdurma",
+    lead: "Her eylem yerel güvenlik kapısından geçer; Esc ×2 her yerde tüm eylemleri keser.",
+  },
+  {
+    title: "Yerel entegrasyonlar",
+    lead: "MCP ve CLI köprüsü isteğe bağlıdır ve kapalı gelir. Açtığınızda yalnızca 127.0.0.1 üzerinde dinler.",
+  },
+] as const;
 
 /* ---------- Small view helpers ---------- */
 
@@ -302,15 +333,26 @@ function renderModes(): void {
   }`;
 }
 
+function openConfirm(
+  title: string,
+  text: string,
+  okLabel: string,
+  action?: () => void,
+): void {
+  pendingConfirmAction = action ?? null;
+  confirmTitle.textContent = title;
+  confirmText.textContent = text;
+  confirmOk.textContent = okLabel;
+  confirmModal.hidden = false;
+  confirmCancel.focus();
+}
+
 function requestMode(mode: AgentMode): void {
   if (!state || mode === state.config.agent.mode) return;
   const info = MODE_INFO[mode];
   if (info.confirm) {
     pendingMode = mode;
-    confirmTitle.textContent = `${info.label} moduna geçilsin mi?`;
-    confirmText.textContent = info.confirm;
-    confirmModal.hidden = false;
-    confirmCancel.focus();
+    openConfirm(`${info.label} moduna geçilsin mi?`, info.confirm, "Etkinleştir");
     return;
   }
   void savePatch({ agent: { mode } });
@@ -318,6 +360,7 @@ function requestMode(mode: AgentMode): void {
 
 function closeConfirm(): void {
   pendingMode = null;
+  pendingConfirmAction = null;
   confirmModal.hidden = true;
 }
 
@@ -535,6 +578,11 @@ function showKillBanner(ts: number): void {
 function applyState(next: HostState): void {
   state = next;
   busy = next.agent.running;
+  if (!next.integrations.enabled) {
+    // Hide any revealed token as soon as the bridge is disabled.
+    integrationTokenReveal = null;
+    if (integrationNotice && integrationNotice.tone !== "error") integrationNotice = null;
+  }
   if (next.configLoadError && !configWarningShown) {
     configWarningShown = true;
     appendActivity("warn", "Ayar dosyası okunamadı; varsayılanlar kullanılıyor.", next.configLoadError);
@@ -561,6 +609,7 @@ function renderAll(): void {
   renderRail();
   renderKillBanner();
   renderSettingsTab(false);
+  renderOnboarding(false);
 }
 
 /* ---------- Agent events ---------- */
@@ -956,8 +1005,14 @@ function isEditingSettings(): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
+function clearIntegrationView(): void {
+  integrationTokenReveal = null;
+  integrationNotice = null;
+}
+
 function openSettings(tab?: string): void {
   if (tab) activeTab = tab;
+  if (settingsDrawer.hidden) clearIntegrationView();
   settingsBackdrop.hidden = false;
   settingsDrawer.hidden = false;
   configPath.textContent = state?.configPath ?? "";
@@ -968,6 +1023,7 @@ function openSettings(tab?: string): void {
 function closeSettings(): void {
   settingsDrawer.hidden = true;
   settingsBackdrop.hidden = true;
+  clearIntegrationView();
 }
 
 function renderSettingsTab(force: boolean, resetScroll = false): void {
@@ -985,6 +1041,7 @@ function renderSettingsTab(force: boolean, resetScroll = false): void {
     btn.append(h("span", "idx", String(index + 1).padStart(2, "0")), h("span", "", tab.label));
     btn.addEventListener("click", () => {
       if (activeTab === tab.id) return;
+      clearIntegrationView();
       activeTab = tab.id;
       renderSettingsTab(true, true);
     });
@@ -1074,9 +1131,38 @@ function buildGeneralTab(panel: HTMLElement): void {
     }),
     fToggle("Küçültülmüş başlat", "general.startMinimized"),
     fToggle("İlk kurulum tamamlandı", "general.onboardingComplete", {
-      help: "Kurulum sihirbazı P1'de bu bayrağı kullanır.",
+      help: "Kapalıyken kurulum sihirbazı açılır; kapatmak için sihirbazı tamamlayın veya atlayın.",
     }),
   ]);
+  const wizardGroup = h("section", "settings-group");
+  wizardGroup.append(h("div", "settings-group-title", "KURULUM SİHİRBAZI"));
+  const wizardRow = h("div", "field");
+  const wizardInfo = h("div", "field-info");
+  wizardInfo.append(
+    h("span", "field-label", "Kurulum sihirbazını aç"),
+    h(
+      "span",
+      "field-help",
+      "Gizlilik, sağlayıcı izni, güvenlik ve yerel entegrasyon adımlarını baştan gösterir.",
+    ),
+  );
+  const wizardButton = h(
+    "button",
+    "btn btn-sm",
+    state.config.general.onboardingComplete === true ? "Sihirbazı aç" : "Sihirbaz açık",
+  );
+  wizardButton.type = "button";
+  wizardButton.id = "reopen-onboarding";
+  wizardButton.disabled = state.config.general.onboardingComplete !== true;
+  wizardButton.addEventListener("click", () => {
+    onboardingStep = 0;
+    onboardingNotice = null;
+    closeSettings();
+    void applyOnboardingPatch({ general: { onboardingComplete: false } });
+  });
+  wizardRow.append(wizardInfo, wizardButton);
+  wizardGroup.append(wizardRow);
+  panel.append(wizardGroup);
   addGroup(panel, "UYGULAMA BİLGİSİ", [
     fInfo("Sürüm", state.appVersion),
     fInfo("Ayar dosyası", state.configPath),
@@ -1635,7 +1721,11 @@ function buildNetworkTab(panel: HTMLElement): void {
 
 function buildIntegrationsTab(panel: HTMLElement): void {
   if (!state) return;
-  addIntro(panel, "Yerel entegrasyonlar varsayılan olarak kapalıdır; P1'de bearer token ve yalnızca localhost bağlamasıyla açılır.");
+  const info = state.integrations;
+  addIntro(
+    panel,
+    "Yerel MCP ve CLI köprüsü kapalı gelir. Açıldığında yalnızca 127.0.0.1 üzerinde dinler; her istek bearer token ister, onay istemleri bu uçlardan yanıtlanamaz; token config.json'a, olaylara veya günlüklere yazılmaz.",
+  );
   addGroup(panel, "MCP SUNUCUSU", [
     fToggle("Yerel MCP köprüsü", "integrations.mcp.enabled", {
       help: "Yalnızca 127.0.0.1 üzerinde dinler; varsayılan kapalı.",
@@ -1644,13 +1734,708 @@ function buildIntegrationsTab(panel: HTMLElement): void {
     fInfo("Bağlama adresi", "127.0.0.1 (sabit)"),
   ]);
   addGroup(panel, "CLI VE WEBHOOK", [
-    fToggle("CLI köprüsü", "integrations.cli.enabled", { help: "Yerel komut satırı köprüsü; varsayılan kapalı." }),
+    fToggle("CLI köprüsü", "integrations.cli.enabled", {
+      help: "Yerel komut satırı köprüsü (/v1/status, /v1/run, /v1/cancel); varsayılan kapalı.",
+    }),
     fToggle("Giden webhook'lar", "integrations.webhooks.enabled", { help: "Varsayılan kapalı." }),
     fLines("Webhook uç noktaları", "integrations.webhooks.endpoints", {
       placeholder: "https://…",
       help: "Yalnızca webhook'lar etkinse ve izin listesi uygunsa çağrılır.",
     }),
   ]);
+
+  const statusGroup = h("section", "settings-group");
+  statusGroup.append(h("div", "settings-group-title", "YEREL KÖPRÜ DURUMU"));
+  const appendInfoRow = (label: string, value: string | Node): void => {
+    const row = h("div", "field field-wide field-readonly");
+    const rowInfo = h("div", "field-info");
+    rowInfo.append(h("span", "field-label", label));
+    if (typeof value === "string") {
+      row.append(rowInfo, h("span", "readonly-value", value));
+    } else {
+      const wrap = h("span", "readonly-value");
+      wrap.append(value);
+      row.append(rowInfo, wrap);
+    }
+    statusGroup.append(row);
+  };
+  if (info.error) appendInfoRow("Durum", badge("HATA", "danger"));
+  else if (info.running) appendInfoRow("Durum", badge("ÇALIŞIYOR", "mint"));
+  else if (info.enabled) appendInfoRow("Durum", badge("BAŞLATILIYOR", "amber"));
+  else appendInfoRow("Durum", badge("KAPALI", "muted"));
+  appendInfoRow("Bağlama", "127.0.0.1 (sabit) · yalnızca loopback");
+  appendInfoRow("MCP uç noktası", info.mcpEnabled ? info.mcpUrl : `${info.mcpUrl} (kapalı)`);
+  appendInfoRow(
+    "CLI adresi",
+    info.cliEnabled ? info.cliBaseUrl : `${info.cliBaseUrl} (kapalı)`,
+  );
+  appendInfoRow(
+    "Bearer token",
+    !info.tokenAvailable
+      ? "henüz oluşturulmadı"
+      : info.tokenStored === "vault"
+        ? "şifreli kasada (vault.bin)"
+        : "yalnızca bu oturumda (kasa yok veya erişilemez)",
+  );
+  if (info.error) {
+    statusGroup.append(h("p", "tab-note cap-note integration-error", `Köprü hatası: ${info.error}`));
+  }
+  statusGroup.append(
+    h(
+      "p",
+      "tab-note cap-note",
+      "Köprüyü açtığınızda 32 rastgele baytlık bearer token üretilir; kasa kullanılabiliyorsa DPAPI ile şifrelenmiş vault.bin içinde saklanır. Token'ı yalnızca güvendiğiniz yerel istemcilere verin.",
+    ),
+  );
+  panel.append(statusGroup);
+
+  const tokenGroup = h("section", "settings-group");
+  tokenGroup.append(h("div", "settings-group-title", "BEARER TOKEN · İSTEMCİ BAĞLANTISI"));
+  const tokenRow = h("div", "field field-wide");
+  const tokenInfo = h("div", "field-info");
+  tokenInfo.append(
+    h("span", "field-label", "Entegrasyon token'ı"),
+    h(
+      "span",
+      "field-help",
+      "Token yalnızca buradaki düğmelerle açığa çıkar; sekmeden ayrılınca veya ayarlar kapanınca arayüzden silinir. CLI için SKYFALL_TOKEN ortam değişkenine kopyalayın.",
+    ),
+  );
+  const tokenControls = h("div", "key-row integration-token-row");
+  const revealButton = h(
+    "button",
+    "btn btn-sm",
+    integrationTokenReveal ? "Token'ı gizle" : "Token'ı göster",
+  );
+  revealButton.type = "button";
+  revealButton.id = "integration-reveal-token";
+  revealButton.disabled = !info.tokenAvailable || integrationBusy;
+  revealButton.addEventListener("click", () => {
+    if (integrationTokenReveal) {
+      integrationTokenReveal = null;
+      integrationNotice = null;
+      renderSettingsTab(true);
+    } else {
+      void revealIntegrationToken();
+    }
+  });
+  const copyButton = h("button", "btn btn-sm", "Kopyala");
+  copyButton.type = "button";
+  copyButton.id = "integration-copy-token";
+  copyButton.disabled = !info.tokenAvailable || integrationBusy;
+  copyButton.addEventListener("click", () => {
+    void copyIntegrationToken();
+  });
+  const rotateButton = h("button", "btn btn-ghost btn-sm", "Token'ı yenile");
+  rotateButton.type = "button";
+  rotateButton.id = "integration-rotate-token";
+  rotateButton.disabled = !info.enabled || integrationBusy;
+  rotateButton.addEventListener("click", () => {
+    if (!state?.integrations.enabled || integrationBusy) return;
+    openConfirm(
+      "Entegrasyon token'ı yenilensin mi?",
+      "Mevcut bearer token hemen geçersiz olur; bağlı MCP/CLI istemcilerinin yeni token ile güncellenmesi gerekir. Yeni token yalnızca kasa/oturum belleğinde tutulur ve burada bir kez açığa çıkarılabilir.",
+      "Yenile",
+      () => {
+        void rotateIntegrationTokenNow();
+      },
+    );
+  });
+  tokenControls.append(revealButton, copyButton, rotateButton);
+  tokenRow.append(tokenInfo, tokenControls);
+  if (integrationTokenReveal) {
+    const tokenOutput = h("input", "inp mono integration-token-output");
+    tokenOutput.type = "text";
+    tokenOutput.readOnly = true;
+    tokenOutput.spellcheck = false;
+    tokenOutput.autocomplete = "off";
+    tokenOutput.id = "integration-token-value";
+    tokenOutput.setAttribute("aria-label", "Entegrasyon bearer token");
+    tokenOutput.value = integrationTokenReveal;
+    tokenRow.append(tokenOutput);
+  }
+  tokenGroup.append(tokenRow);
+  if (integrationNotice) {
+    tokenGroup.append(
+      h(
+        "p",
+        `tab-note integration-notice ${
+          integrationNotice.tone === "error" ? "integration-error" : "integration-ok"
+        }`,
+        integrationNotice.text,
+      ),
+    );
+  }
+  panel.append(tokenGroup);
+}
+
+async function revealIntegrationToken(): Promise<void> {
+  if (!state || integrationBusy) return;
+  integrationBusy = true;
+  integrationNotice = null;
+  try {
+    const result = await skyfall.getIntegrationToken();
+    if (!result.ok) {
+      integrationNotice = {
+        text: result.errors[0] ?? "Entegrasyon token'ı alınamadı.",
+        tone: "error",
+      };
+      return;
+    }
+    integrationTokenReveal = result.token;
+    applyState(result.state);
+  } catch (error) {
+    integrationNotice = {
+      text: error instanceof Error ? error.message : "Entegrasyon token'ı alınamadı.",
+      tone: "error",
+    };
+  } finally {
+    integrationBusy = false;
+    renderSettingsTab(true);
+  }
+}
+
+async function copyIntegrationToken(): Promise<void> {
+  if (!state || integrationBusy) return;
+  integrationBusy = true;
+  try {
+    let token = integrationTokenReveal;
+    if (!token) {
+      const result = await skyfall.getIntegrationToken();
+      if (!result.ok) {
+        integrationNotice = {
+          text: result.errors[0] ?? "Entegrasyon token'ı alınamadı.",
+          tone: "error",
+        };
+        return;
+      }
+      token = result.token;
+      integrationTokenReveal = token;
+      applyState(result.state);
+    }
+    const copied = await skyfall.copyText(token);
+    integrationNotice = copied
+      ? { text: "Token panoya kopyalandı.", tone: "ok" }
+      : { text: "Token panoya kopyalanamadı.", tone: "error" };
+  } catch (error) {
+    integrationNotice = {
+      text: error instanceof Error ? error.message : "Token panoya kopyalanamadı.",
+      tone: "error",
+    };
+  } finally {
+    integrationBusy = false;
+    renderSettingsTab(true);
+  }
+}
+
+async function rotateIntegrationTokenNow(): Promise<void> {
+  if (!state || integrationBusy) return;
+  integrationBusy = true;
+  integrationTokenReveal = null;
+  try {
+    const result = await skyfall.rotateIntegrationToken();
+    if (!result.ok) {
+      integrationNotice = {
+        text: result.errors[0] ?? "Entegrasyon token'ı yenilenemedi.",
+        tone: "error",
+      };
+      return;
+    }
+    integrationTokenReveal = result.token;
+    integrationNotice = { text: "Token yenilendi; eski token artık geçersiz.", tone: "ok" };
+    applyState(result.state);
+  } catch (error) {
+    integrationNotice = {
+      text: error instanceof Error ? error.message : "Entegrasyon token'ı yenilenemedi.",
+      tone: "error",
+    };
+  } finally {
+    integrationBusy = false;
+    renderSettingsTab(true);
+  }
+}
+
+/* ---------- Onboarding wizard ---------- */
+
+function onboardingVisible(): boolean {
+  return state !== null && state.config.general.onboardingComplete !== true;
+}
+
+function isEditingOnboarding(): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLInputElement) || !onboardingCard.contains(active)) return false;
+  return active.type !== "checkbox";
+}
+
+async function applyOnboardingPatch(patch: unknown, okMessage?: string): Promise<boolean> {
+  if (!state) return false;
+  const result = await skyfall.updateConfig(patch);
+  if (!result.ok) {
+    onboardingNotice = {
+      text: result.errors[0] ?? "Ayar kaydedilemedi.",
+      tone: "error",
+    };
+    renderOnboarding(true);
+    return false;
+  }
+  if (okMessage) onboardingNotice = { text: okMessage, tone: "ok" };
+  applyState(result.state);
+  renderOnboarding(true);
+  return true;
+}
+
+function onboardingBullets(items: string[]): HTMLUListElement {
+  const list = h("ul", "onboarding-list");
+  for (const item of items) list.append(h("li", "", item));
+  return list;
+}
+
+function onboardingToggleRow(
+  label: string,
+  help: string,
+  checked: boolean,
+  onChange: (checked: boolean) => void | Promise<void>,
+): HTMLDivElement {
+  const row = h("div", "field onboarding-field");
+  const info = h("div", "field-info");
+  info.append(h("span", "field-label", label), h("span", "field-help", help));
+  const control = h("div", "field-control");
+  const wrap = h("label", "switch");
+  const input = h("input");
+  input.type = "checkbox";
+  input.checked = checked;
+  input.setAttribute("aria-label", label);
+  input.addEventListener("change", () => {
+    void onChange(input.checked);
+  });
+  wrap.append(input, h("span", "track"));
+  control.append(wrap);
+  row.append(info, control);
+  return row;
+}
+
+function onboardingReadonlyRow(label: string, value: string | Node): HTMLDivElement {
+  const row = h("div", "field field-wide field-readonly onboarding-field");
+  const info = h("div", "field-info");
+  info.append(h("span", "field-label", label));
+  if (typeof value === "string") {
+    row.append(info, h("span", "readonly-value", value));
+  } else {
+    const wrap = h("span", "readonly-value");
+    wrap.append(value);
+    row.append(info, wrap);
+  }
+  return row;
+}
+
+function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
+  if (!state) return;
+  const cfg = state.config;
+  if (step === 0) {
+    body.append(
+      statRow([
+        ["%100", "Yerel veri"],
+        ["0", "Telemetri"],
+        ["RAM", "Kareler"],
+      ]),
+      onboardingBullets([
+        "Ekran kareleri RAM halka tamponunda işlenir; varsayılan olarak diske yazılmaz.",
+        "API anahtarları Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz.",
+        "Bulut planlayıcıya yalnızca görev metni ve metin durum gider; 45–60 FPS kare akışı asla bulut modele gönderilmez.",
+        "Her eylem yerel güvenlik kapısından geçer; Esc ×2 her yerde acil durdurma sağlar.",
+      ]),
+    );
+    return;
+  }
+  if (step === 1) {
+    body.append(
+      onboardingToggleRow(
+        "Yalnızca yerel mod",
+        "Açıkken bulut sağlayıcıları ve kare çıkışı tamamen engellenir; yalnızca 127.0.0.1 / localhost üzerindeki yerel sağlayıcılar çalışır.",
+        cfg.privacy.localOnly,
+        async (checked) => {
+          await applyOnboardingPatch(
+            { privacy: { localOnly: checked } },
+            checked ? "Yalnızca yerel mod açıldı." : "Yalnızca yerel mod kapatıldı.",
+          );
+        },
+      ),
+      onboardingReadonlyRow(
+        "Telemetri",
+        badge("KAPALI · KİLİTLİ", "mint"),
+      ),
+      onboardingReadonlyRow(
+        "Kareler",
+        `RAM halka tamponu · ${cfg.capture.ringBufferFrames} kare · ${cfg.capture.targetFps} FPS hedef`,
+      ),
+      onboardingReadonlyRow(
+        "Yazılan metin",
+        cfg.privacy.storeTypedText ? "depolanır (isteğe bağlı açık)" : "maskeli (varsayılan)",
+      ),
+      onboardingReadonlyRow(
+        "Ekran görüntüleri",
+        cfg.privacy.storeScreenshots ? "kaydedilir (isteğe bağlı açık)" : "yalnızca RAM'de (varsayılan)",
+      ),
+      h(
+        "p",
+        "tab-note",
+        "Bulutla kare paylaşımı ve sağlayıcı izinleri varsayılan kapalıdır; sonraki adımda yalnızca seçtiğiniz sağlayıcı için ayrıca onay verirsiniz.",
+      ),
+    );
+    return;
+  }
+  if (step === 2) {
+    const active = state.providers.find((provider) => provider.active);
+    if (!active) {
+      body.append(h("p", "tab-note integration-error", "Etkin sağlayıcı profili bulunamadı."));
+      return;
+    }
+    const selectRow = h("div", "field onboarding-field");
+    const selectInfo = h("div", "field-info");
+    selectInfo.append(
+      h("span", "field-label", "Sağlayıcı profili"),
+      h("span", "field-help", "OpenCode/OpenChamber'de kullandığınız modeli buradan etkinleştirebilirsiniz."),
+    );
+    const selectControl = h("div", "field-control");
+    const select = h("select", "inp inp-select");
+    select.id = "onboarding-provider-select";
+    select.setAttribute("aria-label", "Sağlayıcı profili");
+    for (const provider of state.providers) {
+      const option = h("option");
+      option.value = provider.id;
+      option.textContent = `${provider.id} · ${provider.model}`;
+      select.append(option);
+    }
+    select.value = active.id;
+    select.addEventListener("change", () => {
+      void applyOnboardingPatch(
+        { providers: { active: select.value } },
+        `Etkin sağlayıcı: ${select.value}`,
+      );
+    });
+    selectControl.append(select);
+    selectRow.append(selectInfo, selectControl);
+    body.append(selectRow);
+
+    const providerCard = h("div", "onboarding-provider");
+    const providerTop = h("div", "provider-card-top");
+    providerTop.append(
+      h("span", "provider-name", `${active.id} · ${active.model}`),
+      badge(active.local ? "YEREL" : "BULUT", active.local ? "mint" : "amber"),
+    );
+    providerCard.append(
+      providerTop,
+      h("span", "provider-model mono", active.baseUrl),
+      h(
+        "span",
+        "provider-model",
+        active.blockers.length === 0
+          ? "Profil hazır."
+          : `Engel: ${active.blockers.map((blocker) => blocker.message).join(" · ")}`,
+      ),
+    );
+    body.append(providerCard);
+
+    if (active.consentRequired) {
+      body.append(
+        onboardingToggleRow(
+          "Bu sağlayıcıya bulut isteği izni",
+          cfg.privacy.localOnly
+            ? "Yalnızca yerel mod açıkken bu izin etkisizdir; bulut sağlayıcı yine engellenir."
+            : "Görev metni ve metin durum bu sağlayıcıya gönderilir. Ekran kareleri ayrıca açılmadıkça gönderilmez.",
+          active.consentGiven,
+          async (checked) => {
+            await applyOnboardingPatch(
+              { privacy: { providerConsent: { [active.id]: checked } } },
+              checked
+                ? `${active.id} için bulut izni verildi.`
+                : `${active.id} için bulut izni kaldırıldı.`,
+            );
+          },
+        ),
+      );
+    } else {
+      body.append(
+        h("p", "tab-note", "Yerel sağlayıcı: bulut izni gerekmez. Yalnızca loopback adresine bağlanır."),
+      );
+    }
+
+    const keyRow = h("div", "onboarding-key");
+    const keyInfo = h("div", "field-info");
+    const keyStatus = h("div", "onboarding-key-status");
+    keyStatus.append(h("span", "field-label", "API anahtarı · DPAPI kasası"));
+    if (active.apiKeyConfigured) keyStatus.append(badge("KAYITLI", "mint"));
+    keyInfo.append(
+      keyStatus,
+      h(
+        "span",
+        "field-help",
+        state.vault.persistent
+          ? "Anahtar DPAPI ile şifrelenmiş vault.bin içinde saklanır; config.json'a veya günlüklere yazılmaz."
+          : "Kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.",
+      ),
+    );
+    const keyControls = h("div", "key-row");
+    const keyInput = h("input", "inp");
+    keyInput.type = "password";
+    keyInput.autocomplete = "off";
+    keyInput.spellcheck = false;
+    keyInput.id = "onboarding-api-key-input";
+    keyInput.setAttribute("aria-label", `${active.id} API anahtarı`);
+    keyInput.placeholder = active.apiKeyConfigured
+      ? "Yeni anahtar gir (mevcut anahtar gizli)"
+      : state.vault.persistent
+        ? "API anahtarı (şifreli kasaya kaydedilir)"
+        : "Oturumluk anahtar (kaydedilmez)";
+    const saveKeyButton = h(
+      "button",
+      "btn btn-sm",
+      active.apiKeyConfigured ? "Değiştir" : "Kaydet",
+    );
+    saveKeyButton.type = "button";
+    saveKeyButton.id = "onboarding-save-key";
+    saveKeyButton.addEventListener("click", () => {
+      void saveOnboardingKey(active.id, keyInput);
+    });
+    keyInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      void saveOnboardingKey(active.id, keyInput);
+    });
+    keyControls.append(keyInput, saveKeyButton);
+    if (active.apiKeyConfigured) {
+      const clearButton = h("button", "btn btn-ghost btn-sm", "Anahtarı sil");
+      clearButton.type = "button";
+      clearButton.addEventListener("click", () => {
+        void clearOnboardingKey(active.id);
+      });
+      keyControls.append(clearButton);
+    }
+    keyRow.append(keyInfo, keyControls);
+    body.append(keyRow);
+    if (active.local) {
+      body.append(
+        h(
+          "p",
+          "tab-note",
+          "Yerel sağlayıcılar çoğunlukla anahtar istemez; yine de gerekiyorsa ekleyebilirsiniz.",
+        ),
+      );
+    }
+    return;
+  }
+  if (step === 3) {
+    const ks = cfg.safety.killSwitch;
+    body.append(
+      onboardingReadonlyRow(
+        "Acil durdurma",
+        `Esc ×${ks.presses} · ${ks.windowMs} ms · ${state.killSwitch.armed ? "hazır" : "yardımcı beklemede/devre dışı"}`,
+      ),
+      onboardingReadonlyRow(
+        "Onay zaman aşımı",
+        `${Math.round(cfg.safety.approvalTimeoutMs / 1000)} sn · zaman aşımında eylem reddedilir`,
+      ),
+      onboardingReadonlyRow("Güvenli alanlar", "parola alanlarına yazma engelli · kilitli"),
+      onboardingReadonlyRow("Etkin mod", MODE_INFO[cfg.agent.mode].label),
+      onboardingBullets([
+        "Dry run ve Guide modları hiçbir fare/klavye girdisi enjekte etmez.",
+        "Background, Drive ve Live modları yalnızca çalışan ve kurulu yardımcıyla eylem uygular; her eylem yerel güvenlik kapısından geçer.",
+        "Riski yüksek veya izin isteyen eylemler Skyfall penceresinde onay bekler; onaylanmazsa reddedilir.",
+        "Esc ×2 her yerde çalışır: tüm eylemleri keser ve yardımcıyı devre dışı bırakır.",
+      ]),
+    );
+    return;
+  }
+
+  const integrations = state.integrations;
+  body.append(
+    h(
+      "p",
+      "tab-note",
+      "Yerel köprü varsayılan kapalıdır. Açtığınızda yalnızca 127.0.0.1 üzerinde dinler; her istek bearer token ister. Onay istemleri bu uçlardan yanıtlanamaz; yalnızca Skyfall penceresinde yanıtlanır.",
+    ),
+    onboardingToggleRow(
+      "Yerel MCP köprüsü",
+      `HTTP JSON-RPC uç noktası: http://127.0.0.1:${cfg.integrations.mcp.port}/mcp`,
+      cfg.integrations.mcp.enabled,
+      async (checked) => {
+        await applyOnboardingPatch(
+          { integrations: { mcp: { enabled: checked } } },
+          checked ? "MCP köprüsü açılıyor." : "MCP köprüsü kapatıldı.",
+        );
+      },
+    ),
+    onboardingToggleRow(
+      "Yerel CLI köprüsü",
+      `Komut satırı istemcisi /v1/status, /v1/run ve /v1/cancel uçlarını kullanır.`,
+      cfg.integrations.cli.enabled,
+      async (checked) => {
+        await applyOnboardingPatch(
+          { integrations: { cli: { enabled: checked } } },
+          checked ? "CLI köprüsü açılıyor." : "CLI köprüsü kapatıldı.",
+        );
+      },
+    ),
+  );
+  let bridgeStatus = "Kapalı";
+  if (integrations.error) bridgeStatus = `Hata: ${integrations.error}`;
+  else if (integrations.running) bridgeStatus = `Çalışıyor · ${integrations.cliBaseUrl}`;
+  else if (integrations.enabled) bridgeStatus = "Başlatılıyor…";
+  body.append(
+    onboardingReadonlyRow("Köprü durumu", bridgeStatus),
+    onboardingReadonlyRow(
+      "Bearer token",
+      !integrations.tokenAvailable
+        ? "köprü açıldığında üretilir"
+        : integrations.tokenStored === "vault"
+          ? "şifreli kasada (vault.bin)"
+          : "yalnızca bu oturumda",
+    ),
+    h(
+      "p",
+      "tab-note",
+      "Token'ı görmek, kopyalamak veya yenilemek için Ayarlar → Entegrasyonlar sekmesini kullanın. Webhook'lar varsayılan kapalıdır.",
+    ),
+  );
+}
+
+async function saveOnboardingKey(providerId: string, input: HTMLInputElement): Promise<void> {
+  const raw = input.value;
+  input.value = "";
+  if (!raw.trim()) {
+    onboardingNotice = { text: "API anahtarı boş olamaz.", tone: "error" };
+    renderOnboarding(true);
+    return;
+  }
+  const result = await skyfall.setApiKey(providerId, raw);
+  if (!result.ok) {
+    onboardingNotice = {
+      text: result.errors[0] ?? "API anahtarı kaydedilemedi.",
+      tone: "error",
+    };
+    renderOnboarding(true);
+    return;
+  }
+  applyState(result.state);
+  onboardingNotice = result.state.vault.persistent
+    ? { text: "API anahtarı DPAPI kasasına kaydedildi.", tone: "ok" }
+    : { text: "Kasa kullanılamıyor; anahtar yalnızca bu oturumda tutuluyor.", tone: "error" };
+  renderOnboarding(true);
+}
+
+async function clearOnboardingKey(providerId: string): Promise<void> {
+  const result = await skyfall.clearApiKey(providerId);
+  if (!result.ok) {
+    onboardingNotice = {
+      text: result.errors[0] ?? "API anahtarı silinemedi.",
+      tone: "error",
+    };
+    renderOnboarding(true);
+    return;
+  }
+  applyState(result.state);
+  onboardingNotice = { text: "API anahtarı silindi.", tone: "ok" };
+  renderOnboarding(true);
+}
+
+function renderOnboarding(force: boolean): void {
+  if (!state || !onboardingVisible()) {
+    onboardingOverlay.hidden = true;
+    if (onboardingCard.childElementCount > 0) onboardingCard.replaceChildren();
+    return;
+  }
+  if (!force && isEditingOnboarding()) return;
+  const wasHidden = onboardingOverlay.hidden;
+  const focusWasInside = onboardingCard.contains(document.activeElement);
+  const step = Math.min(Math.max(onboardingStep, 0), ONBOARDING_STEPS.length - 1);
+  onboardingStep = step;
+  const info = ONBOARDING_STEPS[step];
+  if (!info) return;
+
+  onboardingCard.replaceChildren();
+  const top = h("div", "onboarding-top");
+  top.append(
+    h(
+      "span",
+      "onboarding-kicker",
+      `İLK KURULUM · ${step + 1}/${ONBOARDING_STEPS.length}`,
+    ),
+  );
+  const skipButton = h("button", "btn btn-ghost btn-sm", "Atla");
+  skipButton.type = "button";
+  skipButton.id = "onboarding-skip";
+  skipButton.title = "Kurulumu tamamlamadan ana ekrana geç";
+  skipButton.addEventListener("click", () => {
+    onboardingNotice = null;
+    void applyOnboardingPatch({ general: { onboardingComplete: true } });
+  });
+  top.append(skipButton);
+
+  const title = h("h2", "onboarding-title", info.title);
+  title.id = "onboarding-title";
+  const lead = h("p", "onboarding-lead", info.lead);
+  const body = h("div", "onboarding-body");
+  renderOnboardingStepBody(body, step);
+
+  const footer = h("div", "onboarding-foot");
+  const dots = h("div", "onboarding-dots");
+  dots.setAttribute("aria-hidden", "true");
+  for (let index = 0; index < ONBOARDING_STEPS.length; index++) {
+    const dot = h("span", `onboarding-dot${index === step ? " active" : index < step ? " done" : ""}`);
+    dots.append(dot);
+  }
+  const backButton = h("button", "btn btn-sm", "Geri");
+  backButton.type = "button";
+  backButton.id = "onboarding-back";
+  backButton.disabled = step === 0;
+  backButton.addEventListener("click", () => {
+    if (onboardingStep <= 0) return;
+    onboardingStep--;
+    onboardingNotice = null;
+    renderOnboarding(true);
+  });
+  const primary = h(
+    "button",
+    "btn btn-primary btn-sm",
+    step === ONBOARDING_STEPS.length - 1 ? "Kurulumu tamamla" : "İleri",
+  );
+  primary.type = "button";
+  if (step === ONBOARDING_STEPS.length - 1) primary.id = "onboarding-finish";
+  else primary.id = "onboarding-next";
+  primary.addEventListener("click", () => {
+    if (onboardingStep < ONBOARDING_STEPS.length - 1) {
+      onboardingStep++;
+      onboardingNotice = null;
+      renderOnboarding(true);
+    } else {
+      onboardingNotice = null;
+      void applyOnboardingPatch({ general: { onboardingComplete: true } });
+    }
+  });
+  const spacer = h("span", "spacer");
+  footer.append(dots, spacer, backButton, primary);
+
+  onboardingCard.append(
+    top,
+    title,
+    lead,
+    body,
+    ...(onboardingNotice
+      ? [
+          h(
+            "p",
+            `onboarding-notice ${
+              onboardingNotice.tone === "error" ? "integration-error" : "integration-ok"
+            }`,
+            onboardingNotice.text,
+          ),
+        ]
+      : []),
+    footer,
+  );
+  onboardingOverlay.hidden = false;
+  onboardingOverlay.dataset.step = String(step);
+  if (wasHidden || focusWasInside) primary.focus();
 }
 
 function buildPerformanceTab(panel: HTMLElement): void {
@@ -1766,9 +2551,12 @@ function wireEvents(): void {
   confirmCancel.addEventListener("click", closeConfirm);
   confirmOk.addEventListener("click", () => {
     const mode = pendingMode;
+    const action = pendingConfirmAction;
     pendingMode = null;
+    pendingConfirmAction = null;
     confirmModal.hidden = true;
-    if (mode) void savePatch({ agent: { mode } });
+    if (action) action();
+    else if (mode) void savePatch({ agent: { mode } });
   });
   confirmModal.addEventListener("click", (event) => {
     if (event.target === confirmModal) closeConfirm();

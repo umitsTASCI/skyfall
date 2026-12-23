@@ -46,6 +46,21 @@ export interface PerceptionSummary {
   captureError?: string;
 }
 
+export interface IntegrationsSummary {
+  enabled: boolean;
+  running: boolean;
+  host: "127.0.0.1";
+  port: number;
+  configuredPort: number;
+  mcpEnabled: boolean;
+  cliEnabled: boolean;
+  mcpUrl: string;
+  cliBaseUrl: string;
+  tokenAvailable: boolean;
+  tokenStored: "vault" | "session" | "none";
+  error?: string;
+}
+
 export interface HostState {
   appVersion: string;
   configPath: string;
@@ -57,6 +72,7 @@ export interface HostState {
   killSwitch: { lastTriggeredAt?: number; armed: boolean };
   vault: { persistent: boolean; error?: string };
   perception: PerceptionSummary;
+  integrations: IntegrationsSummary;
   configLoadError?: string;
 }
 
@@ -73,6 +89,12 @@ export type RunAccepted =
 export type TestProviderResult =
   | { ok: true; capability: ProviderCapabilityResult; state: HostState }
   | { ok: false; errors: string[]; capability?: ProviderCapabilityResult; state?: HostState };
+
+// The bearer token is returned only by explicit IPC calls and is never part of
+// HostState, events, config, logs or error messages.
+export type IntegrationTokenResult =
+  | { ok: true; token: string; state: HostState }
+  | { ok: false; errors: string[] };
 
 export type AgentEventView =
   | { type: "run_started"; task: string; mode: AgentMode; providerId: string; model: string; at: number }
@@ -109,6 +131,9 @@ export interface SkyfallBridge {
   setApiKey(providerId: string, key: string): Promise<ConfigUpdateResult>;
   clearApiKey(providerId: string): Promise<ConfigUpdateResult>;
   testProvider(providerId: string): Promise<TestProviderResult>;
+  getIntegrationToken(): Promise<IntegrationTokenResult>;
+  rotateIntegrationToken(): Promise<IntegrationTokenResult>;
+  copyText(text: string): Promise<boolean>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;
   approve(requestId: string, approved: boolean): Promise<void>;

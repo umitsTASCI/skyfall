@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   ipcMain,
   protocol,
   safeStorage,
@@ -134,6 +135,26 @@ function registerIpc(): void {
     assertSender(event);
     if (!host) return { ok: false, errors: ["Host not ready."] };
     return await host.testProvider(providerId);
+  });
+  ipcMain.handle("skyfall:get-integration-token", async (event) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.getIntegrationToken();
+  });
+  ipcMain.handle("skyfall:rotate-integration-token", async (event) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.rotateIntegrationToken();
+  });
+  ipcMain.handle("skyfall:copy-text", (event, text: unknown) => {
+    assertSender(event);
+    if (typeof text !== "string" || text.length === 0 || text.length > 8192) return false;
+    try {
+      clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
   });
   ipcMain.handle("skyfall:run", (event, task: unknown) => {
     assertSender(event);
@@ -277,6 +298,13 @@ async function captureSettingsShots(): Promise<void> {
     );
     await new Promise((resolve) => setTimeout(resolve, 160));
     await captureSmokeScreenshot(`settings-${tab}.png`);
+    if (tab === "integrations") {
+      await mainWindow.webContents.executeJavaScript(
+        "(() => { const body = document.querySelector('.drawer-body'); if (body) body.scrollTop = body.scrollHeight; })()",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      await captureSmokeScreenshot("settings-integrations-status.png");
+    }
   }
 }
 
@@ -287,9 +315,58 @@ async function finishSmoke(): Promise<void> {
     clearTimeout(smokeTimer);
     smokeTimer = undefined;
   }
-  if (process.env.SKYFALL_SMOKE_SCREENSHOT) {
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    await captureSmokeScreenshot("main.png");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  let onboardingShown = false;
+  let onboardingOk = false;
+  let onboardingSteps = 0;
+  try {
+    const win = mainWindow;
+    if (win) {
+      onboardingShown =
+        (await win.webContents.executeJavaScript(
+          "(() => { const el = document.getElementById('onboarding-overlay'); return !!el && !el.hidden; })()",
+        )) === true;
+      if (onboardingShown) {
+        await captureSmokeScreenshot("onboarding.png");
+        // Walk every wizard step so rendering errors in any step fail smoke.
+        for (let step = 1; step < 5; step++) {
+          const clicked =
+            (await win.webContents.executeJavaScript(
+              "(() => { const b = document.getElementById('onboarding-next'); if (!b || b.disabled) return false; b.click(); return true; })()",
+            )) === true;
+          if (!clicked) break;
+          await new Promise((resolve) => setTimeout(resolve, 70));
+          const advanced =
+            (await win.webContents.executeJavaScript(
+              "Number(document.getElementById('onboarding-overlay')?.dataset.step ?? -1)",
+            )) === step;
+          if (!advanced) break;
+          onboardingSteps = step;
+          await captureSmokeScreenshot(`onboarding-step-${step + 1}.png`);
+        }
+        await win.webContents.executeJavaScript(
+          "document.getElementById('onboarding-skip')?.click()",
+        );
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const hidden =
+            (await win.webContents.executeJavaScript(
+              "document.getElementById('onboarding-overlay')?.hidden === true",
+            )) === true;
+          if (hidden && host?.getState().config.general.onboardingComplete === true) {
+            onboardingOk = onboardingSteps === 4;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      } else {
+        onboardingOk = host?.getState().config.general.onboardingComplete === true;
+      }
+      await captureSmokeScreenshot("main.png");
+    }
+  } catch (error) {
+    rendererErrors.push(error instanceof Error ? error.message : "Smoke onboarding check failed.");
   }
   // Give the native helper a bounded window to answer its ping before we
   // summarize, so a slow start is not reported as a missing helper.
@@ -325,6 +402,9 @@ async function finishSmoke(): Promise<void> {
   const base = smokeSummary();
   const summary = {
     ...base,
+    onboardingShown,
+    onboardingSteps,
+    onboardingOk,
     bridgeOk,
     tabCount,
     title,
@@ -333,6 +413,7 @@ async function finishSmoke(): Promise<void> {
   const helperOk =
     base.helperRunning === true && base.helperDryRun === true && base.helperHookActive === false;
   const ok =
+    onboardingOk &&
     bridgeOk &&
     tabCount >= 10 &&
     rendererErrors.length === 0 &&
