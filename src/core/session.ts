@@ -2,6 +2,7 @@ import type { AgentMode } from "../config/schema.ts";
 import { ActionStreamParser, type Action, type Point } from "../protocol/actions.ts";
 import { buildPlannerPrompt } from "../providers/prompt.ts";
 import type { PlannerProvider } from "../providers/types.ts";
+import { planReflex } from "../reflex/reflex.ts";
 import type { ActionExecutor } from "./executor.ts";
 import { SafetyGate, type SafetyDecision } from "./safety.ts";
 import { resolveTarget, TargetError, type WorldState } from "./world.ts";
@@ -24,6 +25,7 @@ export interface ActionRecord {
 
 export type SessionEvent =
   | { type: "turn_started"; turn: number }
+  | { type: "reflex"; rule: string; actions: number }
   | { type: "action"; record: ActionRecord }
   | { type: "blocked"; action: Action; reason: string }
   | { type: "approval_required"; action: Action }
@@ -37,6 +39,8 @@ export interface SessionResult {
   turns: number;
   message?: string;
   error?: string;
+  // "reflex" means the local deterministic fast path handled the task.
+  source?: "provider" | "reflex";
 }
 
 export interface SessionOptions {
@@ -51,6 +55,8 @@ export interface SessionOptions {
   // Re-checks the focused control right before typing, key presses or
   // hotkeys so a password field focused mid-task still blocks input.
   probeSecureField?: () => Promise<boolean> | boolean;
+  // Tries the deterministic local reflex fast path before any provider call.
+  reflex?: boolean;
   onEvent?: (event: SessionEvent) => void;
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -100,6 +106,72 @@ export class AgentSession {
     let turns = 0;
     let stepCount = 0;
     const nextStep = () => ++stepCount;
+
+    // Deterministic local reflex path: handles direct single commands without
+    // any provider round-trip. Every action still goes through the same safety
+    // gate, approval flow, fresh target resolution and executor.
+    if (this.options.reflex) {
+      let reflexWorld: WorldState | null = null;
+      if (this.options.getWorld) {
+        try {
+          reflexWorld = await this.options.getWorld({ fresh: true });
+        } catch {
+          reflexWorld = null;
+        }
+      }
+      if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
+      const plan = planReflex(task, reflexWorld);
+      if (plan) {
+        turns = 1;
+        this.emit({ type: "turn_started", turn: 1 });
+        this.emit({ type: "reflex", rule: plan.rule, actions: plan.actions.length });
+        const context: HandlerContext = {
+          task,
+          records,
+          nextStep,
+          getWorld: () => reflexWorld,
+          setWorld: (world) => {
+            reflexWorld = world;
+          },
+        };
+        let outcome: TerminalOutcome | null = null;
+        for (const action of plan.actions) {
+          if (stepCount >= maxSteps) {
+            outcome = {
+              kind: "halt",
+              status: "max_steps",
+              error: `Action limit reached (${maxSteps}).`,
+            };
+            break;
+          }
+          const result = await this.handleAction(action, context);
+          if (result.kind !== "continue") {
+            outcome = result;
+            break;
+          }
+        }
+        if (signal?.aborted) {
+          return { status: "aborted", records, turns, error: "Aborted.", source: "reflex" };
+        }
+        if (outcome) {
+          if (outcome.kind === "done" || outcome.kind === "look") {
+            this.emit({ type: "done", message: plan.message });
+            return { status: "done", records, turns, message: plan.message, source: "reflex" };
+          }
+          this.emit({ type: "error", message: outcome.error ?? outcome.status });
+          return {
+            status: outcome.status,
+            records,
+            turns,
+            ...(outcome.error === undefined ? {} : { error: outcome.error }),
+            ...(outcome.message === undefined ? {} : { message: outcome.message }),
+            source: "reflex",
+          };
+        }
+        this.emit({ type: "done", message: plan.message });
+        return { status: "done", records, turns, message: plan.message, source: "reflex" };
+      }
+    }
 
     for (let turn = 1; turn <= maxTurns; turn++) {
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };

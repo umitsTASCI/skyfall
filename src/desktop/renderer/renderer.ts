@@ -696,6 +696,14 @@ function handleAgentEvent(event: AgentEventView): void {
         case "turn_started":
           appendActivity("info", `Tur ${inner.turn} başladı.`, undefined, event.at);
           return;
+        case "reflex":
+          appendActivity(
+            "info",
+            `Yerel refleks · ${inner.rule}`,
+            `${inner.actions} eylem · planlayıcı çağrılmadı`,
+            event.at,
+          );
+          return;
         case "action": {
           const record = inner.record;
           const prefix = currentRunDry ? "Planlandı (girdi yok)" : "Uygulandı";
@@ -1580,6 +1588,11 @@ function buildAgentTab(panel: HTMLElement): void {
       step: 1000,
       unit: "ms",
       help: "Tek sağlayıcı isteği için üst sınır.",
+    }),
+  ]);
+  addGroup(panel, "YEREL REFLEKS", [
+    fToggle("Yerel refleks hızlı yolu", "agent.reflexEnabled", {
+      help: "Basit doğrudan komutlar (tıkla, yaz, kaydır, aç, kısayol) bulut planlayıcıya gitmeden yerelde çalışır; güvenlik kapısı ve taze hedef doğrulaması aynen uygulanır.",
     }),
   ]);
   addGroup(panel, "DOĞRULAMA", [

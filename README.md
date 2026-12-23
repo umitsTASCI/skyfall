@@ -8,8 +8,11 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > slice: a 45–60 FPS capture loop with a RAM ring buffer, read-only UI Automation
 > target scans (Set-of-Mark ids with roles), local Windows OCR (`vision.ocrEnabled`
 > + `windows` backend, warm in-memory PowerShell bridge, OCR text lines as
-> `OcrText` targets and `ocrText` in the world snapshot), and fresh `WorldState`
-> snapshots fed into the session loop. Provider reliability is covered too: an explicit
+> `OcrText` targets and `ocrText` in the world snapshot), fresh `WorldState`
+> snapshots fed into the session loop, and a deterministic local reflex fast path
+> for direct Turkish/English commands (`agent.reflexEnabled`) that avoids the
+> planner round-trip while keeping the safety gate, fresh-target revalidation and
+> redaction. Provider reliability is covered too: an explicit
 > policy-gated connection/capability probe (text streaming, model listing,
 > synthetic-image vision check) and ordered per-model fallback that only switches
 > before the first streamed chunk. On top of that, a loopback-only local
@@ -19,7 +22,9 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > console plus a 12-tab settings drawer), `AgentHost` runtime, policy/safety
 > gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
 > the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 133 passing tests; the Electron smoke test passes. Live perception
+> covered by 142 passing tests; the Electron smoke test passes. The eval harness
+> covers 40 tile clicks, 22 reflex commands (each verified provider-free with
+> p95 well under 50 ms), multi-step fallback cases and 4 safety scenarios. Live perception
 > measured ~58 FPS (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a
 > 1920×1080 source while scanning UIA targets every 500 ms.
 
@@ -55,7 +60,7 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (133 tests) |
+| `npm test` | Runs all Node tests (142 tests) |
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
@@ -216,7 +221,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (133)
+test/                          Node test runner tests (142)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -336,6 +341,25 @@ finish, cancel or kill switch:
   renderer rail: running state, achieved FPS, frame latency, ring usage,
   targets/scans, frame-budget overruns and capture/scan errors.
 
+## Local reflex fast path
+
+`src/reflex/reflex.ts` parses a direct imperative (Turkish or English, diacritic-
+and case-insensitive) and returns a deterministic action plan before any planner
+call. It handles clicks (single/double/right click on a named target, with
+quoted/possessive Turkish suffixes and optional role nouns such as `butonuna`),
+`yaz: ...` / `type ...` literal typing, scrolling, hotkeys, single key presses,
+window focus and app launch. Targets are matched against the current world:
+UIA wins over an OCR line covering the same region, ambiguous or missing labels
+fall back to the planner, and multi-step phrasing is never claimed.
+
+Every reflex action still runs through the normal session pipeline: safety gate,
+approvals (e.g. `launch_app`), fresh-frame revalidation before clicks, secure
+field blocking, payload redaction in records/events, and the native executor.
+The settings Agent tab exposes **Yerel refleks hızlı yolu**
+(`agent.reflexEnabled`, default on). The eval harness runs 22 reflex cases
+through the full session without any provider call and requires p95 under 50 ms,
+plus fallback checks for unknown/multi-step tasks.
+
 ## Local MCP/CLI bridge
 
 Both integration routes are disabled by default and share one loopback-only
@@ -395,8 +419,8 @@ test exercises the overlay before capturing the main window.
 
 ## Not yet implemented (next milestones)
 
-- Reflex/decision heuristics on the preview stream, voice input wired into the
-  session loop, tray/start-on-login, per-app profiles and config UX levels.
+- Voice input/output wired into the session loop, tray/start-on-login, per-app
+  profiles and config UX levels.
 - Installer/signing, CI egress tests and additional usability polish.
 
 ## Attribution

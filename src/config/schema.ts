@@ -69,6 +69,7 @@ export interface SkyfallConfig {
     stepTimeoutMs: number;
     verifyAfterAction: boolean;
     confirmIrreversible: boolean;
+    reflexEnabled: boolean;
   };
   safety: {
     killSwitch: {
@@ -202,6 +203,7 @@ export function createDefaultConfig(): SkyfallConfig {
       stepTimeoutMs: 30000,
       verifyAfterAction: true,
       confirmIrreversible: true,
+      reflexEnabled: true,
     },
     safety: {
       killSwitch: { key: "Escape", presses: 2, windowMs: 600 },
@@ -337,6 +339,7 @@ const CONFIG_SPEC = obj({
     stepTimeoutMs: num(100, 300000, true),
     verifyAfterAction: bool(),
     confirmIrreversible: bool(),
+    reflexEnabled: bool(),
   }),
   safety: obj({
     killSwitch: obj({

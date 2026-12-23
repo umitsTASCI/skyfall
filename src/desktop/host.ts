@@ -753,6 +753,7 @@ export class AgentHost {
       mode,
       maxTurns: config.agent.maxTurns,
       maxSteps: config.agent.maxStepsPerTask,
+      reflex: config.agent.reflexEnabled,
       signal: controller.signal,
       getWorld: (options) => {
         if (!perception || this.perception !== perception) return Promise.resolve(null);

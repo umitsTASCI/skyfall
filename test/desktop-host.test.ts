@@ -396,7 +396,10 @@ test("host: dry-run session streams events, redacts typed text, executes zero re
       },
     ),
   });
-  host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  host.updateConfig({
+    agent: { reflexEnabled: false },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
   await host.setApiKey("opencode-zen", "sk-test-key");
   const accepted = host.run("type hello");
   assert.deepEqual(accepted, { accepted: true });
@@ -841,7 +844,7 @@ test("host: perception feeds target scans into the session and resolves id click
   assert.equal(host.getState().perception.active, false);
   assert.equal(host.getState().perception.frames, 0);
   host.updateConfig({
-    agent: { mode: "drive" },
+    agent: { mode: "drive", reflexEnabled: false },
     privacy: { providerConsent: { "opencode-zen": true } },
   });
   await host.setApiKey("opencode-zen", "sk-test-key");
@@ -877,6 +880,68 @@ test("host: perception feeds target scans into the session and resolves id click
     ),
   );
   host.dispose();
+});
+
+test("host: direct reflex command runs through the helper without calling the provider", async () => {
+  const configPath = testConfigPath();
+  const fake = fakeHelper({
+    perception: {
+      targets: [{ label: "Save", role: "Button", x: 100, y: 200, width: 200, height: 100 }],
+      activeWindow: "Document - Editor",
+      scanDelayMs: 5,
+    },
+  });
+  const events: AgentEventView[] = [];
+  let providerCalls = 0;
+  const host = new AgentHost({
+    configPath,
+    helper: fake.helper,
+    perceptionOptions: {
+      targetFps: 60,
+      previewLongSide: 96,
+      updateIntervalMs: 0,
+      scanWaitMs: 800,
+      firstFrameWaitMs: 800,
+      analyzeHz: 2,
+    },
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream() {
+        providerCalls++;
+        yield '{"action":"done"}\n';
+      },
+    }),
+  });
+  try {
+    await host.start();
+    host.updateConfig({
+      agent: { mode: "drive" },
+      privacy: { providerConsent: { "opencode-zen": true } },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+    assert.deepEqual(host.run("Save'e tıkla"), { accepted: true });
+    await waitFor(() => events.some((event) => event.type === "finished"));
+    const finished = events.find((event) => event.type === "finished");
+    assert.ok(finished && finished.type === "finished");
+    assert.equal(finished.status, "done");
+    assert.equal(finished.executed, 1);
+    assert.equal(providerCalls, 0);
+    assert.ok(
+      events.some(
+        (event) => event.type === "session" && event.event.type === "reflex" && event.event.rule === "click",
+      ),
+    );
+    assert.equal(fake.inputCalls(), 1);
+    assert.deepEqual(fake.inputs(), [{ action: "click", x: 200, y: 250 }]);
+    await waitFor(() => host.getState().agent.running === false);
+  } finally {
+    host.dispose();
+  }
 });
 
 test("host: perception stops capturing on cancel and stays stopped", async () => {

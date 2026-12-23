@@ -767,7 +767,9 @@ test("perception: local OCR text and lines join the world without blocking the c
     somMaxTargets: 8,
     ocrEnabled: true,
     ocrIntervalMs: 30,
-    staleOcrMs: 0,
+    // Negative staleness means every fresh world request waits for a new pass,
+    // even when a scheduled pass finished in the same millisecond.
+    staleOcrMs: -1,
     previewLongSide: 96,
     firstFrameWaitMs: 500,
     scanWaitMs: 500,
