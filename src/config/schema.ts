@@ -29,6 +29,9 @@ export interface SkyfallConfig {
   };
   providers: {
     active: string;
+    // Ordered profile ids tried when the active provider fails before it
+    // produces any output. Each fallback must pass the same policy checks.
+    fallback: string[];
     profiles: Record<string, ProviderProfile>;
   };
   capture: {
@@ -157,6 +160,7 @@ export function createDefaultConfig(): SkyfallConfig {
     },
     providers: {
       active: "opencode-zen",
+      fallback: [],
       profiles: {
         "opencode-zen": { preset: "opencode-zen", ...PROVIDER_PRESETS["opencode-zen"], consentToSendFrames: false },
         deepseek: { preset: "deepseek", ...PROVIDER_PRESETS.deepseek, consentToSendFrames: false },
@@ -295,6 +299,7 @@ const CONFIG_SPEC = obj({
   }),
   providers: obj({
     active: str(),
+    fallback: arr(str()),
     profiles: { kind: "record", values: providerProfileSpec },
   }),
   capture: obj({
@@ -478,6 +483,20 @@ export function validateConfig(value: unknown): ValidationResult {
     const profiles = value.providers.profiles;
     if (typeof active === "string" && isPlainObject(profiles) && !(active in profiles)) {
       errors.push(`config.providers.active: unknown provider profile "${active}"`);
+    }
+    const fallback = value.providers.fallback;
+    if (Array.isArray(fallback) && isPlainObject(profiles)) {
+      fallback.forEach((entry, index) => {
+        if (typeof entry !== "string") return;
+        if (entry.trim().length === 0) {
+          errors.push(`config.providers.fallback[${index}]: profile id is empty`);
+        } else if (!(entry in profiles)) {
+          errors.push(`config.providers.fallback[${index}]: unknown provider profile "${entry}"`);
+        }
+      });
+      if (fallback.length > 8) {
+        errors.push("config.providers.fallback: at most 8 fallback profiles are allowed");
+      }
     }
   }
   if (isPlainObject(value) && isPlainObject(value.privacy)) {

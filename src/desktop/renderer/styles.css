@@ -1044,6 +1044,12 @@ button:focus-visible,
   overflow-y: auto;
 }
 
+/* Settings sections must keep their natural height and scroll inside the
+   panel; without this, tall tabs shrink groups and clip their fields. */
+.settings-panel > * {
+  flex: none;
+}
+
 .tab-intro {
   margin: 0;
   font-size: 12px;
@@ -1289,6 +1295,14 @@ textarea.inp {
 
 .field-readonly {
   gap: 5px;
+}
+
+.settings-group > .cap-note {
+  margin: 10px 12px 0;
+}
+
+.settings-group > .cap-test-btn {
+  margin: 10px 12px 12px;
 }
 
 .key-row {

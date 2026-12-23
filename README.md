@@ -7,13 +7,16 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > live secure-field probing before text/key input, and the first live perception
 > slice: a 45–60 FPS capture loop with a RAM ring buffer, read-only UI Automation
 > target scans (Set-of-Mark ids with roles), and fresh `WorldState` snapshots fed
-> into the session loop. The Electron shell (floating console plus a 12-tab
-> settings drawer), `AgentHost` runtime, policy/safety gate, OpenAI-compatible
-> provider adapter, core protocol/state/session loop and the native Windows
-> helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are covered by 93
-> passing tests; the Electron smoke test passes. Live perception measured
-> ~58 FPS (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a 1920×1080
-> source while scanning UIA targets every 500 ms.
+> into the session loop. Provider reliability is covered too: an explicit
+> policy-gated connection/capability probe (text streaming, model listing,
+> synthetic-image vision check) and ordered per-model fallback that only switches
+> before the first streamed chunk. The Electron shell (floating console plus a
+> 12-tab settings drawer), `AgentHost` runtime, policy/safety gate,
+> OpenAI-compatible provider adapter, core protocol/state/session loop and the
+> native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
+> covered by 114 passing tests; the Electron smoke test passes. Live perception
+> measured ~58 FPS (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a
+> 1920×1080 source while scanning UIA targets every 500 ms.
 
 ## Requirements
 
@@ -47,7 +50,7 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (93 tests) |
+| `npm test` | Runs all Node tests (114 tests) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
 | `node src/native/bench-capture.ts 0.5 120` | Benchmarks capture at 0.5 scale (960×540 from 1920×1080) |
@@ -75,7 +78,11 @@ user's `%LOCALAPPDATA%\Skyfall\config.json`.
 - **Settings drawer:** 12 tabs — General, Providers & Model, Capture, Vision &
   Targets, Voice, Agent Behavior, Safety & Approval, Privacy & Data, Network &
   Proxy, Integrations, Performance, Developer. Changes are validated and saved
-  immediately; unsafe changes (e.g. enabling telemetry) are rejected.
+  immediately; unsafe changes (e.g. enabling telemetry) are rejected. Sections
+  keep their natural height and scroll inside the drawer instead of clipping.
+  The Providers tab shows each profile's last capability result, an explicit
+  **Bağlantıyı test et** action with detailed rows (reachability, auth, text
+  stream, vision, model listing, latency), and an ordered fallback list.
 - **IPC:** narrow preload API over named channels; main-process handlers verify
   `event.sender === mainWindow.webContents`.
 
@@ -94,6 +101,8 @@ call:
   pointed at a remote host is treated as cloud.
 - With `network.allowlistOnly` enabled, the endpoint host must match an
   allowlisted host exactly or as a subdomain.
+- Explicit capability probes and every `providers.fallback` candidate go through
+  the same gate (`getProviderBlockers`) before any request is made.
 - Input modes (`background`, `drive`, `live`) require a running helper that is
   armed; after a kill-switch trip the helper stays disarmed until re-armed.
 - Frames may only be sent to a provider when the profile's
@@ -168,7 +177,7 @@ src/
   config/schema.ts             Typed settings schema, defaults, validation
   config/store.ts              Atomic JSON config load/save (user profile dir)
   config/vault.ts              Encrypted per-provider API key vault (DPAPI)
-  providers/                   OpenAI-compatible streaming adapter + prompt
+  providers/                   OpenAI-compatible adapter, capability probe, fallback, prompt
   native/helper-client.ts      Stdio JSON-lines helper client
   native/executor.ts           Native action executor over the helper
   native/bench-capture.ts      Capture benchmark CLI
@@ -182,7 +191,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (93)
+test/                          Node test runner tests (114)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -222,6 +231,48 @@ The provider layer is model-agnostic: any OpenCode/OpenChamber-compatible
 image/text model can be used as the async planner, while the local pipeline is
 designed to handle capture and reflex decisions at 45–60 FPS. Session API keys
 are passed at runtime and never written into config exports or logs.
+
+### Capability probe
+
+`probeProviderCapabilities` (`src/providers/capabilities.ts`) runs only when the
+user clicks **Bağlantıyı test et** in the Providers tab (`skyfall:test-provider`
+IPC) and is cached per profile in `HostState.providers[].capability`:
+
+- The profile must first pass the same policy gate as a run (`local_only`,
+  consent, API key, host allowlist); blocked profiles are reported as blocked
+  with zero network requests.
+- It sends only a fixed text prompt (`Reply with the single word: OK`) through
+  the real streaming adapter, an optional `GET /models` check, and one
+  non-streaming request containing a synthetic 1×1 PNG. The task, screen frames,
+  target labels and typed text are never sent.
+- The result classifies reachability, authentication, text streaming, vision
+  support (`true` / `false` / unknown), model listing and latency. Only an
+  explicit image/vision/content-type rejection marks vision as unsupported;
+  transient errors stay unknown. HTTP 401/403 marks authentication failed and
+  skips the remaining probes.
+- Total time is bounded (`timeoutMs`, default 8 s); errors are truncated and any
+  API key echoed by the provider is replaced with `[redacted]` before being
+  stored, emitted or rendered.
+- Results are invalidated when the profile, its API key or the provider list
+  changes; concurrent tests for the same profile share one in-flight probe.
+
+### Automatic fallback
+
+`providers.fallback` is an ordered list of profile ids (default empty, max 8).
+When the active provider throws before yielding any text chunk (network error,
+HTTP error, timeout or construction error), `FallbackPlannerProvider`
+(`src/providers/fallback.ts`) tries the next candidate in order:
+
+- Candidates are filtered at admission time through `getProviderBlockers`, so
+  local-only mode, missing consent, missing API key or host-allowlist violations
+  skip a candidate instead of contacting it. Duplicates and the primary id are
+  ignored.
+- Fallback factories are lazy; the healthy primary path creates no extra
+  providers (and with an empty list the host uses the plain provider unchanged).
+- A `provider_fallback` agent event (`from`, `to`, `model`, `reason`) is emitted
+  and shown in the activity timeline. Once any chunk has streamed to the
+  session, a later error is surfaced as a failed run rather than replaying the
+  turn on another model, because earlier action lines may already have executed.
 
 ## Privacy defaults
 
@@ -264,8 +315,8 @@ finish, cancel or kill switch:
 
 - OCR and local reflex/decision heuristics on the preview stream, and voice
   input wired into the session loop.
-- Provider capability tests and automatic fallback, MCP/CLI with bearer auth and
-  localhost binding, onboarding, installer/signing and CI egress tests.
+- MCP/CLI with bearer auth and localhost binding, onboarding, installer/signing
+  and CI egress tests.
 
 ## Attribution
 

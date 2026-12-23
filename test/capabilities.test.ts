@@ -1,0 +1,417 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createDefaultConfig, mergeConfig, type SkyfallConfig } from "../src/config/schema.ts";
+import { probeProviderCapabilities } from "../src/providers/capabilities.ts";
+
+const KEY = "sk-cap-secret-12345";
+const OPENCODE = "https://opencode.ai/zen/v1";
+const OLLAMA = "http://127.0.0.1:11434/v1";
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+}
+
+type Handler = (
+  url: string,
+  init: RequestInit,
+  call: RecordedCall,
+) => Promise<Response> | Response;
+
+function fakeFetch(handler: Handler): { fetchImpl: typeof fetch; calls: RecordedCall[] } {
+  const calls: RecordedCall[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+    const call: RecordedCall = {
+      url,
+      method: init.method ?? "GET",
+      headers,
+      ...(typeof init.body === "string" ? { body: init.body } : {}),
+    };
+    calls.push(call);
+    return await handler(url, init, call);
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function textResponse(status: number, body: string): Response {
+  return new Response(body, { status, headers: { "content-type": "text/plain" } });
+}
+
+function streamResponse(text = "OK"): Response {
+  return new Response(
+    `data: {"choices":[{"delta":{"content":${JSON.stringify(text)}}}]}\n\ndata: [DONE]\n\n`,
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function defaultHandler(overrides: { models?: () => Response; vision?: () => Response } = {}): Handler {
+  return (url, init) => {
+    if (url.endsWith("/models")) {
+      return (
+        overrides.models?.() ??
+        jsonResponse(200, { data: [{ id: "test-model" }, { id: "other-model" }] })
+      );
+    }
+    const body = JSON.parse(String(init.body ?? "{}")) as { stream?: boolean };
+    if (body.stream === true) return streamResponse();
+    return overrides.vision?.() ?? jsonResponse(200, { choices: [{ message: { content: "OK" } }] });
+  };
+}
+
+function cloudConfig(): SkyfallConfig {
+  return mergeConfig(createDefaultConfig(), {
+    providers: { active: "opencode-zen", profiles: { "opencode-zen": { model: "test-model" } } },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+}
+
+test("capability probe is blocked locally and makes no network requests", async () => {
+  const { fetchImpl, calls } = fakeFetch(defaultHandler());
+
+  // No provider consent.
+  const noConsent = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "deepseek",
+    apiKey: KEY,
+    fetchImpl,
+  });
+  assert.equal(noConsent.ok, false);
+  assert.equal(noConsent.blocked, true);
+  assert.equal(noConsent.reachable, null);
+  assert.deepEqual(noConsent.blockers.map((b) => b.code), ["consent_required"]);
+  assert.ok(noConsent.errors[0]?.includes("consent"));
+  assert.equal(JSON.stringify(noConsent).includes(KEY), false);
+
+  // Consent but no API key.
+  const noKey = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    fetchImpl,
+  });
+  assert.equal(noKey.blocked, true);
+  assert.deepEqual(noKey.blockers.map((b) => b.code), ["missing_api_key"]);
+
+  // Local-only mode blocks cloud regardless of consent and key.
+  const localOnly = await probeProviderCapabilities({
+    config: mergeConfig(cloudConfig(), { privacy: { localOnly: true } }),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl,
+  });
+  assert.equal(localOnly.blocked, true);
+  assert.ok(localOnly.blockers.some((b) => b.code === "local_only"));
+
+  // Host not in the allowlist.
+  const blockedHost = await probeProviderCapabilities({
+    config: mergeConfig(cloudConfig(), {
+      network: { allowlistOnly: true, allowedHosts: ["example.com"] },
+    }),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl,
+  });
+  assert.equal(blockedHost.blocked, true);
+  assert.deepEqual(blockedHost.blockers.map((b) => b.code), ["host_not_allowed"]);
+
+  // Unknown profile.
+  const missing = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "nope",
+    apiKey: KEY,
+    fetchImpl,
+  });
+  assert.equal(missing.blocked, true);
+  assert.deepEqual(missing.blockers.map((b) => b.code), ["provider_missing"]);
+
+  assert.equal(calls.length, 0);
+});
+
+test("capability probe reports streaming text, vision support and model listing", async () => {
+  const { fetchImpl, calls } = fakeFetch(
+    defaultHandler({
+      models: () => jsonResponse(200, { data: [{ id: "test-model" }, { id: "other-model" }] }),
+    }),
+  );
+  const result = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl,
+    timeoutMs: 3000,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.blocked, false);
+  assert.deepEqual(result.blockers, []);
+  assert.equal(result.reachable, true);
+  assert.equal(result.authOk, true);
+  assert.equal(result.textOk, true);
+  assert.equal(result.visionSupported, true);
+  assert.equal(result.modelListed, true);
+  assert.equal(result.model, "test-model");
+  assert.equal(typeof result.latencyMs, "number");
+  assert.ok(result.latencyMs !== null && result.latencyMs >= 0);
+  assert.ok(result.durationMs >= 0);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.visionError, undefined);
+
+  assert.equal(calls.length, 3);
+  assert.deepEqual(
+    calls.map((call) => [call.method, call.url]),
+    [
+      ["GET", `${OPENCODE}/models`],
+      ["POST", `${OPENCODE}/chat/completions`],
+      ["POST", `${OPENCODE}/chat/completions`],
+    ],
+  );
+  for (const call of calls) {
+    assert.equal(call.headers.authorization, `Bearer ${KEY}`);
+    assert.equal((call.body ?? "").includes(KEY), false);
+  }
+  const textBody = JSON.parse(calls[1]!.body!) as {
+    model: string;
+    stream: boolean;
+    max_tokens: number;
+    messages: Array<{ role: string; content: string }>;
+  };
+  assert.equal(textBody.model, "test-model");
+  assert.equal(textBody.stream, true);
+  assert.equal(textBody.max_tokens, 128);
+  assert.equal(textBody.messages.length, 2);
+  assert.equal(textBody.messages[0]?.role, "system");
+
+  const visionBody = JSON.parse(calls[2]!.body!) as {
+    model: string;
+    stream: boolean;
+    messages: Array<{ content: unknown }>;
+  };
+  assert.equal(visionBody.model, "test-model");
+  assert.equal(visionBody.stream, false);
+  const parts = visionBody.messages[0]!.content as Array<Record<string, unknown>>;
+  assert.equal(parts[0]?.type, "text");
+  const image = parts[1]?.image_url as { url?: string };
+  assert.equal(parts[1]?.type, "image_url");
+  assert.ok(image.url?.startsWith("data:image/png;base64,"));
+
+  assert.equal(JSON.stringify(result).includes(KEY), false);
+});
+
+test("capability probe tolerates missing model listings without failing", async () => {
+  const missingEndpoint = fakeFetch(
+    defaultHandler({ models: () => textResponse(404, "not found") }),
+  );
+  const first = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: missingEndpoint.fetchImpl,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.modelListed, null);
+  assert.equal(first.textOk, true);
+  assert.equal(first.visionSupported, true);
+
+  const missingModel = fakeFetch(
+    defaultHandler({ models: () => jsonResponse(200, { data: [{ id: "different-model" }] }) }),
+  );
+  const second = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: missingModel.fetchImpl,
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.modelListed, false);
+  assert.equal(second.textOk, true);
+});
+
+test("capability probe classifies vision rejections and transient failures", async () => {
+  const rejected = fakeFetch(
+    defaultHandler({
+      vision: () =>
+        jsonResponse(400, { error: { message: "This model does not support image input." } }),
+    }),
+  );
+  const noVision = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: rejected.fetchImpl,
+  });
+  assert.equal(noVision.ok, true);
+  assert.equal(noVision.textOk, true);
+  assert.equal(noVision.visionSupported, false);
+  assert.ok(noVision.visionError?.includes("image input"));
+
+  const anonymousKey = fakeFetch(
+    defaultHandler({
+      vision: () => textResponse(422, "invalid content type: image_url rejected"),
+    }),
+  );
+  const contentRejected = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: anonymousKey.fetchImpl,
+  });
+  assert.equal(contentRejected.ok, true);
+  assert.equal(contentRejected.visionSupported, false);
+
+  const transient = fakeFetch(
+    defaultHandler({ vision: () => textResponse(500, "upstream overloaded") }),
+  );
+  const unknown = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: transient.fetchImpl,
+  });
+  assert.equal(unknown.ok, true);
+  assert.equal(unknown.visionSupported, null);
+  assert.ok(unknown.visionError?.includes("HTTP 500"));
+
+  const visionNetwork = fakeFetch((url, init) => {
+    const body = JSON.parse(String(init.body ?? "{}")) as { stream?: boolean };
+    if (url.endsWith("/models")) return jsonResponse(200, { data: [{ id: "test-model" }] });
+    if (body.stream === true) return streamResponse();
+    throw new TypeError("socket hang up");
+  });
+  const unreachableVision = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: visionNetwork.fetchImpl,
+  });
+  assert.equal(unreachableVision.ok, true);
+  assert.equal(unreachableVision.visionSupported, null);
+  assert.ok(unreachableVision.visionError?.includes("Vision probe request failed"));
+});
+
+test("capability probe surfaces auth rejection and redacts the key", async () => {
+  // The provider echoes the rejected key in its 401 body; the probe must
+  // redact it and skip the vision request.
+  const rejecting = fakeFetch((url, init) => {
+    const body = JSON.parse(String(init.body ?? "{}")) as { stream?: boolean };
+    if (url.endsWith("/models")) return jsonResponse(200, { data: [{ id: "test-model" }] });
+    if (body.stream === true) {
+      return jsonResponse(401, { error: `Incorrect API key provided: ${KEY}` });
+    }
+    return jsonResponse(200, {});
+  });
+  const result = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: rejecting.fetchImpl,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reachable, true);
+  assert.equal(result.authOk, false);
+  assert.equal(result.textOk, false);
+  assert.equal(result.visionSupported, null);
+  assert.equal(rejecting.calls.length, 2);
+  assert.ok(result.errors.length > 0);
+  const joined = result.errors.join(" | ");
+  assert.ok(joined.includes("[redacted]"));
+  assert.ok(joined.includes("401"));
+  assert.equal(JSON.stringify(result).includes(KEY), false);
+
+  // When /models itself rejects the key, the text probe is skipped.
+  const modelsReject = fakeFetch(() =>
+    jsonResponse(403, { error: `Forbidden for key ${KEY}` }),
+  );
+  const blockedAuth = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: modelsReject.fetchImpl,
+  });
+  assert.equal(blockedAuth.ok, false);
+  assert.equal(blockedAuth.authOk, false);
+  assert.equal(blockedAuth.textOk, false);
+  assert.equal(modelsReject.calls.length, 1);
+  assert.equal(JSON.stringify(blockedAuth).includes(KEY), false);
+});
+
+test("capability probe reports network failures and bounded timeouts", async () => {
+  const offline = fakeFetch(() => {
+    throw new TypeError("fetch failed");
+  });
+  const network = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: offline.fetchImpl,
+  });
+  assert.equal(network.ok, false);
+  assert.equal(network.reachable, false);
+  assert.equal(network.authOk, null);
+  assert.equal(network.blocked, false);
+  assert.ok(network.errors[0]?.includes("fetch failed"));
+  assert.equal(offline.calls.length, 2);
+
+  const hanging = fakeFetch(
+    (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init.signal;
+        const fail = () => reject(signal?.reason ?? new Error("aborted"));
+        if (signal?.aborted) fail();
+        else signal?.addEventListener("abort", fail, { once: true });
+      }),
+  );
+  const started = performance.now();
+  const timedOut = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: hanging.fetchImpl,
+    timeoutMs: 120,
+  });
+  const elapsed = performance.now() - started;
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.textOk, false);
+  assert.equal(timedOut.reachable, null);
+  assert.ok(timedOut.errors.length > 0);
+  assert.ok(timedOut.durationMs >= 100);
+  assert.ok(elapsed < 1500, `timeout probe took ${elapsed.toFixed(1)}ms`);
+});
+
+test("local profile probe works under local-only mode without consent or key", async () => {
+  const config = mergeConfig(createDefaultConfig(), {
+    providers: {
+      active: "ollama",
+      profiles: { ollama: { model: "test-model" } },
+    },
+    privacy: { localOnly: true },
+    network: { allowlistOnly: true, allowedHosts: ["127.0.0.1"] },
+  });
+  const { fetchImpl, calls } = fakeFetch(defaultHandler());
+  const result = await probeProviderCapabilities({
+    config,
+    providerId: "ollama",
+    fetchImpl,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.blocked, false);
+  assert.equal(result.textOk, true);
+  assert.equal(result.visionSupported, true);
+  assert.equal(result.modelListed, true);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((call) => call.url.startsWith(OLLAMA)));
+  assert.ok(calls.every((call) => call.headers.authorization === undefined));
+});

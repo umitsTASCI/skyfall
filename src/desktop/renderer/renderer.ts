@@ -2,6 +2,7 @@ type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
 type HelperSummary = import("../bridge.ts").HelperSummary;
 type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
+type ProviderCapabilityResult = import("../../providers/capabilities.ts").ProviderCapabilityResult;
 type AgentMode = import("../../config/schema.ts").AgentMode;
 type SkyfallConfig = import("../../config/schema.ts").SkyfallConfig;
 type ActionKind = import("../../protocol/actions.ts").ActionKind;
@@ -579,6 +580,14 @@ function handleAgentEvent(event: AgentEventView): void {
       renderComposer();
       renderModes();
       return;
+    case "provider_fallback":
+      appendActivity(
+        "warn",
+        `Sağlayıcı yedeğe geçti · ${event.from} → ${event.to}`,
+        `${event.model ? `${event.model} · ` : ""}${event.reason}`,
+        event.at,
+      );
+      return;
     case "approval_request":
       pendingApproval = { requestId: event.requestId, expiresAt: event.expiresAt };
       approvalAction.textContent = formatAction(event.action);
@@ -1075,6 +1084,18 @@ function buildGeneralTab(panel: HTMLElement): void {
   ]);
 }
 
+function capabilityShort(cap: ProviderCapabilityResult): string {
+  if (cap.blocked) {
+    return `Test: engelli (${cap.errors[0] ?? "izin yok"})`;
+  }
+  const parts = [cap.ok ? "Test: geçti" : "Test: başarısız"];
+  if (cap.visionSupported === true) parts.push("görüntü destekli");
+  else if (cap.visionSupported === false) parts.push("görüntü yok");
+  else if (cap.textOk) parts.push("görüntü bilinmiyor");
+  if (cap.latencyMs !== null) parts.push(`${cap.latencyMs} ms`);
+  return parts.join(" · ");
+}
+
 function buildProviderTab(panel: HTMLElement): void {
   if (!state) return;
   const active = state.providers.find((provider) => provider.active);
@@ -1095,6 +1116,9 @@ function buildProviderTab(panel: HTMLElement): void {
     card.append(top, h("span", "provider-model", `${provider.model} · ${provider.baseUrl}`));
     if (provider.blockers.length > 0) {
       card.append(h("span", "provider-model", `Engel: ${provider.blockers.map((b) => b.message).join(" · ")}`));
+    }
+    if (provider.capability) {
+      card.append(h("span", "provider-model", capabilityShort(provider.capability)));
     }
     card.addEventListener("click", () => {
       if (!provider.active) void savePatch({ providers: { active: provider.id } });
@@ -1126,6 +1150,86 @@ function buildProviderTab(panel: HTMLElement): void {
     }),
     fNumber("Maks. çıktı token", `${base}.maxTokens`, { min: 64, max: 32768, step: 1 }),
     fNumber("Sıcaklık", `${base}.temperature`, { min: 0, max: 2, step: 0.05 }),
+  ]);
+
+  const capGroup = h("section", "settings-group");
+  capGroup.append(h("div", "settings-group-title", "BAĞLANTI VE YETENEK TESTİ"));
+  const cap = active.capability;
+  if (cap) {
+    const tristate = (value: boolean | null, yes: string, no: string): string =>
+      value === true ? yes : value === false ? no : "Bilinmiyor";
+    const rows: Array<[string, string]> = [
+      ["Son test", new Date(cap.checkedAt).toLocaleString("tr-TR")],
+      ["Sonuç", cap.blocked ? "Engelli" : cap.ok ? "Başarılı" : "Başarısız"],
+      ["Erişim", tristate(cap.reachable, "Açık", "Kapalı (ağ hatası)")],
+      ["Kimlik doğrulama", tristate(cap.authOk, "Kabul edildi", "Reddedildi")],
+      ["Metin akışı", cap.textOk ? "Çalışıyor" : "Başarısız"],
+      ["Görüntü (vision)", tristate(cap.visionSupported, "Destekliyor", "Desteklemiyor")],
+      ["Model listede", tristate(cap.modelListed, "Evet", "Hayır")],
+      ["İlk yanıt gecikmesi", cap.latencyMs !== null ? `${cap.latencyMs} ms` : "—"],
+      ["Toplam süre", `${cap.durationMs} ms`],
+    ];
+    for (const [label, value] of rows) {
+      const row = h("div", "field field-wide field-readonly");
+      const info = h("div", "field-info");
+      info.append(h("span", "field-label", label));
+      if (label === "Sonuç" && cap.blockers.length > 0) {
+        info.append(h("span", "field-help", cap.blockers.map((b) => b.message).join(" · ")));
+      }
+      row.append(info, h("span", "readonly-value", value));
+      capGroup.append(row);
+    }
+    if (cap.errors.length > 0) {
+      capGroup.append(h("p", "tab-note cap-note", `Hatalar: ${cap.errors.join(" · ")}`));
+    }
+    if (cap.visionError && cap.visionSupported !== true) {
+      capGroup.append(h("p", "tab-note cap-note", `Görüntü testi: ${cap.visionError}`));
+    }
+  } else {
+    capGroup.append(
+      h(
+        "p",
+        "tab-note cap-note",
+        "Bu profil için henüz test çalıştırılmadı. Test yalnızca sabit bir metin istemi ve sentetik 1×1 PNG gönderir; göreviniz, ekran kareleriniz veya yazdıklarınız gönderilmez. Bulut profilleri için izin, API anahtarı ve ağ listesi kuralları önce yerelde denetlenir.",
+      ),
+    );
+  }
+  const testBtn = h(
+    "button",
+    "btn btn-sm cap-test-btn",
+    cap ? "Yeniden test et" : "Bağlantıyı test et",
+  );
+  testBtn.type = "button";
+  testBtn.addEventListener("click", () => {
+    const providerId = active.id;
+    testBtn.disabled = true;
+    testBtn.textContent = "Test ediliyor…";
+    void skyfall
+      .testProvider(providerId)
+      .then((result) => {
+        if (result.state) {
+          applyState(result.state);
+        } else {
+          testBtn.disabled = false;
+          testBtn.textContent = "Bağlantıyı test et";
+        }
+        if (result.ok) setSaveStatus("Sağlayıcı testi geçti.", "ok");
+        else setSaveStatus(result.errors[0] ?? "Sağlayıcı testi başarısız.", "error");
+      })
+      .catch((error: unknown) => {
+        testBtn.disabled = false;
+        testBtn.textContent = "Bağlantıyı test et";
+        setSaveStatus(error instanceof Error ? error.message : "Test çalıştırılamadı.", "error");
+      });
+  });
+  capGroup.append(testBtn);
+  panel.append(capGroup);
+
+  addGroup(panel, "YEDEKLEME", [
+    fLines("Yedek sağlayıcılar (sırayla)", "providers.fallback", {
+      placeholder: "ollama\ndeepseek",
+      help: "Aktif sağlayıcı ilk yanıt gelmeden başarısız olursa (ağ hatası, HTTP hatası, zaman aşımı) bu profiller sırayla denenir. Yalnızca yalnızca-yerel modunu, izin, API anahtarı ve ağ listesi kurallarını geçen profiller kullanılabilir. Boşsa yedek denenmez.",
+    }),
   ]);
 
   addGroup(panel, "İZİNLER", [

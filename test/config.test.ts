@@ -64,6 +64,29 @@ test("validation rejects telemetry, unsafe secure-field setting and bad shapes",
   assert.equal(validateConfig(badLocalOnly).ok, false);
 });
 
+test("providers.fallback defaults empty and only accepts bounded known profiles", () => {
+  const base = createDefaultConfig();
+  assert.deepEqual(base.providers.fallback, []);
+  const ok = mergeConfig(base, { providers: { fallback: ["ollama", "deepseek"] } });
+  assert.deepEqual(ok.providers.fallback, ["ollama", "deepseek"]);
+
+  assert.throws(
+    () => mergeConfig(base, { providers: { fallback: ["missing"] } }),
+    /unknown provider profile/,
+  );
+  assert.throws(() => mergeConfig(base, { providers: { fallback: [""] } }), /profile id is empty/);
+  assert.throws(() => mergeConfig(base, { providers: { fallback: "ollama" } }), /expected array/);
+  assert.throws(
+    () =>
+      mergeConfig(base, {
+        providers: {
+          fallback: ["ollama", "ollama", "ollama", "ollama", "ollama", "ollama", "ollama", "ollama", "ollama"],
+        },
+      }),
+    /at most 8 fallback profiles/,
+  );
+});
+
 test("mergeConfig applies partial nested updates and validates the result", () => {
   const base = createDefaultConfig();
   const merged = mergeConfig(base, {

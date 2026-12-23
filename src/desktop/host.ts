@@ -18,6 +18,11 @@ import {
   type HelperPing,
 } from "../native/helper-client.ts";
 import { OpenAICompatibleProvider } from "../providers/openai-compatible.ts";
+import {
+  probeProviderCapabilities,
+  type ProviderCapabilityResult,
+} from "../providers/capabilities.ts";
+import { FallbackPlannerProvider, type FallbackEntry } from "../providers/fallback.ts";
 import type { PlannerProvider } from "../providers/types.ts";
 import type { Action } from "../protocol/actions.ts";
 import {
@@ -35,6 +40,7 @@ import type {
   PerceptionSummary,
   ProviderSummary,
   RunAccepted,
+  TestProviderResult,
 } from "./bridge.ts";
 import {
   canSendFramesToProvider,
@@ -60,6 +66,8 @@ export interface AgentHostOptions {
   appVersion?: string;
   now?: () => number;
   perceptionOptions?: PerceptionOverrides;
+  capabilityFetchImpl?: typeof fetch;
+  capabilityTimeoutMs?: number;
 }
 
 interface PendingApproval {
@@ -145,6 +153,10 @@ export class AgentHost {
   private readonly appVersion: string;
   private readonly now: () => number;
   private readonly perceptionOverrides: PerceptionOverrides;
+  private readonly capabilityFetchImpl: typeof fetch | undefined;
+  private readonly capabilityTimeoutMs: number | undefined;
+  private readonly capabilityResults = new Map<string, ProviderCapabilityResult>();
+  private readonly capabilityTests = new Map<string, Promise<TestProviderResult>>();
   private perception: PerceptionWorker | null = null;
   private perceptionStats: PerceptionStats | null = null;
   private running = false;
@@ -162,6 +174,8 @@ export class AgentHost {
     this.emitFn = options.emit ?? (() => {});
     this.now = options.now ?? (() => Date.now());
     this.perceptionOverrides = options.perceptionOptions ?? {};
+    this.capabilityFetchImpl = options.capabilityFetchImpl;
+    this.capabilityTimeoutMs = options.capabilityTimeoutMs;
 
     try {
       this.config = loadConfig(this.configPath);
@@ -212,9 +226,11 @@ export class AgentHost {
 
   updateConfig(patch: unknown): ConfigUpdateResult {
     try {
-      const next = mergeConfig(this.config, patch);
+      const previous = this.config;
+      const next = mergeConfig(previous, patch);
       saveConfig(next, this.configPath);
       this.config = next;
+      this.invalidateChangedCapabilities(previous, next);
       this.configLoadError = undefined;
       const state = this.buildState();
       this.emit("skyfall:state", state);
@@ -257,6 +273,7 @@ export class AgentHost {
       }
     }
     this.apiKeys.set(providerId, trimmed);
+    this.capabilityResults.delete(providerId);
     const state = this.buildState();
     this.emit("skyfall:state", state);
     return { ok: true, state };
@@ -284,9 +301,81 @@ export class AgentHost {
       }
     }
     this.apiKeys.delete(providerId);
+    this.capabilityResults.delete(providerId);
     const state = this.buildState();
     this.emit("skyfall:state", state);
     return { ok: true, state };
+  }
+
+  // Explicit capability probe: never runs automatically. Blocked profiles are
+  // rejected locally without any network request. Concurrent calls for the
+  // same profile share one probe.
+  async testProvider(providerId: unknown): Promise<TestProviderResult> {
+    if (
+      typeof providerId !== "string" ||
+      !Object.hasOwn(this.config.providers.profiles, providerId)
+    ) {
+      return { ok: false, errors: ["Unknown provider profile."] };
+    }
+    const existing = this.capabilityTests.get(providerId);
+    if (existing) return existing;
+    const run = (async (): Promise<TestProviderResult> => {
+      await this.ensureVaultLoaded();
+      const apiKey = this.apiKeys.get(providerId);
+      const profileBefore = JSON.stringify(this.config.providers.profiles[providerId]);
+      const capability = await probeProviderCapabilities({
+        config: this.config,
+        providerId,
+        ...(apiKey === undefined ? {} : { apiKey }),
+        ...(this.capabilityFetchImpl ? { fetchImpl: this.capabilityFetchImpl } : {}),
+        ...(this.capabilityTimeoutMs !== undefined ? { timeoutMs: this.capabilityTimeoutMs } : {}),
+        now: this.now,
+      });
+      if (this.disposed) return { ok: false, errors: ["Host is disposed."] };
+      if (
+        !Object.hasOwn(this.config.providers.profiles, providerId) ||
+        JSON.stringify(this.config.providers.profiles[providerId]) !== profileBefore ||
+        this.apiKeys.get(providerId) !== apiKey
+      ) {
+        return {
+          ok: false,
+          errors: ["Provider settings changed during the test; run the test again."],
+          capability,
+        };
+      }
+      this.capabilityResults.set(providerId, capability);
+      const state = this.buildState();
+      this.emit("skyfall:state", state);
+      if (capability.ok) return { ok: true, capability, state };
+      return {
+        ok: false,
+        errors:
+          capability.errors.length > 0 ? capability.errors : ["Provider capability test failed."],
+        capability,
+        state,
+      };
+    })();
+    this.capabilityTests.set(providerId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.capabilityTests.get(providerId) === run) this.capabilityTests.delete(providerId);
+    }
+  }
+
+  private invalidateChangedCapabilities(previous: SkyfallConfig, next: SkyfallConfig): void {
+    const ids = new Set([
+      ...Object.keys(previous.providers.profiles),
+      ...Object.keys(next.providers.profiles),
+    ]);
+    for (const id of ids) {
+      if (
+        JSON.stringify(previous.providers.profiles[id]) !==
+        JSON.stringify(next.providers.profiles[id])
+      ) {
+        this.capabilityResults.delete(id);
+      }
+    }
   }
 
   private async ensureVaultLoaded(): Promise<void> {
@@ -384,6 +473,9 @@ export class AgentHost {
       };
     }
 
+    // Fallbacks are resolved at admission time and must pass the same policy
+    // gate as the active provider (local-only, consent, key, allowlist).
+    const planner = this.wrapProviderWithFallback(providerId, provider, config);
     const controller = new AbortController();
     const perception = this.createPerception();
     this.running = true;
@@ -396,7 +488,7 @@ export class AgentHost {
 
     const executor = new NativeExecutor(this.helper ?? NO_HELPER);
     const session = new AgentSession({
-      provider,
+      provider: planner,
       executor,
       safetyGate: new SafetyGate(config.safety.rules),
       mode,
@@ -498,6 +590,49 @@ export class AgentHost {
     // finally block clears the worker reference and emits the final state.
     this.perception?.stop();
     for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
+  }
+
+  private wrapProviderWithFallback(
+    primaryId: string,
+    primary: PlannerProvider,
+    config: SkyfallConfig,
+  ): PlannerProvider {
+    const entries: FallbackEntry[] = [{ id: primaryId, model: primary.model, provider: primary }];
+    const seen = new Set<string>([primaryId]);
+    for (const raw of config.providers.fallback) {
+      const id = raw.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const profile = config.providers.profiles[id];
+      if (!profile) continue;
+      if (getProviderBlockers(id, config, this.apiKeys.has(id)).length > 0) continue;
+      const apiKey = this.apiKeys.get(id);
+      entries.push({
+        id,
+        model: profile.model,
+        create: () =>
+          this.providerFactory({
+            id,
+            profile,
+            config,
+            ...(apiKey === undefined ? {} : { apiKey }),
+          }),
+      });
+    }
+    if (entries.length <= 1) return primary;
+    return new FallbackPlannerProvider({
+      entries,
+      onFallback: (notice) => {
+        this.emitAgent({
+          type: "provider_fallback",
+          from: notice.from,
+          to: notice.to,
+          model: notice.model,
+          reason: notice.error,
+          at: this.now(),
+        });
+      },
+    });
   }
 
   private createPerception(): PerceptionWorker | null {
@@ -613,6 +748,7 @@ export class AgentHost {
       ([id, profile]) => {
         const local = isLocalProfile(profile);
         const apiKeyConfigured = this.apiKeys.has(id);
+        const capability = this.capabilityResults.get(id);
         return {
           id,
           preset: profile.preset,
@@ -626,6 +762,7 @@ export class AgentHost {
           framesAllowed: canSendFramesToProvider(id, config),
           blockers: getProviderBlockers(id, config, apiKeyConfigured),
           active: id === config.providers.active,
+          ...(capability === undefined ? {} : { capability }),
         };
       },
     );

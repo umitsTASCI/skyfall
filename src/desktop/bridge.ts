@@ -1,6 +1,7 @@
 import type { AgentMode, SkyfallConfig } from "../config/schema.ts";
 import type { SessionEvent, SessionStatus } from "../core/session.ts";
 import type { Action } from "../protocol/actions.ts";
+import type { ProviderCapabilityResult } from "../providers/capabilities.ts";
 
 export interface ProviderSummary {
   id: string;
@@ -15,6 +16,7 @@ export interface ProviderSummary {
   framesAllowed: boolean;
   blockers: { code: string; message: string }[];
   active: boolean;
+  capability?: ProviderCapabilityResult;
 }
 
 export interface HelperSummary {
@@ -68,8 +70,20 @@ export type RunAccepted =
   | { accepted: true }
   | { accepted: false; code: string; message: string };
 
+export type TestProviderResult =
+  | { ok: true; capability: ProviderCapabilityResult; state: HostState }
+  | { ok: false; errors: string[]; capability?: ProviderCapabilityResult; state?: HostState };
+
 export type AgentEventView =
   | { type: "run_started"; task: string; mode: AgentMode; providerId: string; model: string; at: number }
+  | {
+      type: "provider_fallback";
+      from: string;
+      to: string;
+      model: string;
+      reason: string;
+      at: number;
+    }
   | { type: "session"; event: SessionEvent; at: number }
   | { type: "approval_request"; requestId: string; action: Action; expiresAt: number; at: number }
   | {
@@ -94,6 +108,7 @@ export interface SkyfallBridge {
   updateConfig(patch: unknown): Promise<ConfigUpdateResult>;
   setApiKey(providerId: string, key: string): Promise<ConfigUpdateResult>;
   clearApiKey(providerId: string): Promise<ConfigUpdateResult>;
+  testProvider(providerId: string): Promise<TestProviderResult>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;
   approve(requestId: string, approved: boolean): Promise<void>;

@@ -5,6 +5,7 @@ import type {
   HostState,
   RunAccepted,
   SkyfallBridge,
+  TestProviderResult,
 } from "./bridge.ts";
 
 const invoke = ipcRenderer.invoke.bind(ipcRenderer);
@@ -17,6 +18,8 @@ const api: SkyfallBridge = {
     invoke("skyfall:set-api-key", providerId, key) as Promise<ConfigUpdateResult>,
   clearApiKey: (providerId: string) =>
     invoke("skyfall:clear-api-key", providerId) as Promise<ConfigUpdateResult>,
+  testProvider: (providerId: string) =>
+    invoke("skyfall:test-provider", providerId) as Promise<TestProviderResult>,
   run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
   cancel: () => invoke("skyfall:cancel") as Promise<void>,
   approve: (requestId: string, approved: boolean) =>

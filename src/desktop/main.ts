@@ -130,6 +130,11 @@ function registerIpc(): void {
     if (!host) return { ok: false, errors: ["Host not ready."] };
     return await host.clearApiKey(providerId);
   });
+  ipcMain.handle("skyfall:test-provider", async (event, providerId: unknown) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.testProvider(providerId);
+  });
   ipcMain.handle("skyfall:run", (event, task: unknown) => {
     assertSender(event);
     return host?.run(task) ?? { accepted: false, code: "host_not_ready", message: "Host not ready." };
