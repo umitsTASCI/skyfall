@@ -7,6 +7,7 @@ import type {
   RunAccepted,
   SkyfallBridge,
   TestProviderResult,
+  VoiceActionResult,
 } from "./bridge.ts";
 
 const invoke = ipcRenderer.invoke.bind(ipcRenderer);
@@ -28,6 +29,9 @@ const api: SkyfallBridge = {
   copyText: (text: string) => invoke("skyfall:copy-text", text) as Promise<boolean>,
   run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
   cancel: () => invoke("skyfall:cancel") as Promise<void>,
+  startListening: () => invoke("skyfall:voice-listen") as Promise<VoiceActionResult>,
+  stopListening: () => invoke("skyfall:voice-stop") as Promise<void>,
+  speak: (text: string) => invoke("skyfall:voice-speak", text) as Promise<VoiceActionResult>,
   approve: (requestId: string, approved: boolean) =>
     invoke("skyfall:approve", requestId, approved) as Promise<void>,
   armHelper: () => invoke("skyfall:arm-helper") as Promise<ConfigUpdateResult>,

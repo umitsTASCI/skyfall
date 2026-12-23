@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  globalShortcut,
   ipcMain,
   protocol,
   safeStorage,
@@ -60,7 +61,153 @@ function resolveAppVersion(): string {
   return app.getVersion();
 }
 
+let registeredVoiceHotkey: string | null = null;
+let registeredVoiceHotkeyError: string | undefined;
+
+const ACCELERATOR_MODIFIERS = new Set([
+  "CommandOrControl",
+  "CmdOrCtrl",
+  "Command",
+  "Cmd",
+  "Control",
+  "Ctrl",
+  "Alt",
+  "Option",
+  "AltGr",
+  "Shift",
+  "Super",
+  "Meta",
+]);
+
+const ACCELERATOR_KEYS = new Set<string>([
+  "Space",
+  "Tab",
+  "Capslock",
+  "Numlock",
+  "Scrolllock",
+  "Backspace",
+  "Delete",
+  "Insert",
+  "Return",
+  "Enter",
+  "Up",
+  "Down",
+  "Left",
+  "Right",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Escape",
+  "Esc",
+  "VolumeUp",
+  "VolumeDown",
+  "VolumeMute",
+  "MediaNextTrack",
+  "MediaPreviousTrack",
+  "MediaStop",
+  "MediaPlayPause",
+  "PrintScreen",
+  ...Array.from({ length: 24 }, (_, index) => `F${index + 1}`),
+  ...Array.from({ length: 10 }, (_, index) => String(index)),
+  ...Array.from({ length: 26 }, (_, index) => String.fromCharCode(65 + index)),
+  "!",
+  "@",
+  "#",
+  "$",
+  "%",
+  "^",
+  "&",
+  "*",
+  "(",
+  ")",
+  "-",
+  "_",
+  "=",
+  "+",
+  "[",
+  "]",
+  "{",
+  "}",
+  "\\",
+  "|",
+  ";",
+  ":",
+  "'",
+  "\"",
+  ",",
+  ".",
+  "<",
+  ">",
+  "/",
+  "?",
+  "`",
+  "~",
+]);
+
+// Strict allowlist for Electron accelerators so a bad user string can never
+// register an unintended global shortcut.
+function validateAccelerator(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 80) return null;
+  const parts = trimmed.split("+").map((part) => part.trim());
+  if (parts.length === 0 || parts.length > 6 || parts.some((part) => !part)) return null;
+  const key = parts[parts.length - 1]!;
+  const modifiers = parts.slice(0, -1);
+  if (!ACCELERATOR_KEYS.has(key)) return null;
+  if (new Set(modifiers).size !== modifiers.length) return null;
+  for (const modifier of modifiers) {
+    if (!ACCELERATOR_MODIFIERS.has(modifier)) return null;
+  }
+  return [...modifiers, key].join("+");
+}
+
+function applyVoiceHotkey(state: HostState): void {
+  if (SMOKE) return;
+  const voice = state.config.voice;
+  const shouldListen = voice.enabled && voice.stt !== "off" && voice.stt !== "provider";
+  let desired: string | null = null;
+  let error: string | undefined;
+  if (shouldListen) {
+    desired = validateAccelerator(voice.hotkey);
+    if (!desired) error = "Geçersiz kısayol biçimi (örn. Ctrl+Shift+Space).";
+  }
+  if (registeredVoiceHotkey !== null && registeredVoiceHotkey !== desired) {
+    try {
+      globalShortcut.unregister(registeredVoiceHotkey);
+    } catch {
+      // Ignore teardown races; registration state is tracked below.
+    }
+    registeredVoiceHotkey = null;
+  }
+  if (desired !== null && registeredVoiceHotkey === null) {
+    try {
+      const registered = globalShortcut.register(desired, () => {
+        const current = host;
+        if (!current) return;
+        if (current.getState().voice.listening) current.stopListening();
+        else current.startListening("hotkey");
+      });
+      if (registered) registeredVoiceHotkey = desired;
+      else error = "Kısayol kaydedilemedi; başka bir uygulama kullanıyor olabilir.";
+    } catch {
+      error = "Kısayol kaydedilemedi; geçersiz veya kullanımda.";
+    }
+  }
+  const registered = registeredVoiceHotkey !== null;
+  const finalError = registered ? undefined : error;
+  if (
+    registeredVoiceHotkeyError !== finalError ||
+    state.voice.hotkeyRegistered !== registered ||
+    (state.voice.hotkeyError ?? undefined) !== finalError
+  ) {
+    registeredVoiceHotkeyError = finalError;
+    host?.setVoiceHotkeyStatus(registered, finalError);
+  }
+}
+
 function emitToRenderer(channel: HostChannel, payload: unknown): void {
+  if (channel === "skyfall:state") applyVoiceHotkey(payload as HostState);
   const win = mainWindow;
   if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
   try {
@@ -163,6 +310,28 @@ function registerIpc(): void {
   ipcMain.handle("skyfall:cancel", (event) => {
     assertSender(event);
     host?.cancel();
+  });
+  ipcMain.handle("skyfall:voice-listen", (event) => {
+    assertSender(event);
+    return (
+      host?.startListening("button") ?? {
+        ok: false,
+        code: "host_not_ready",
+        message: "Host not ready.",
+      }
+    );
+  });
+  ipcMain.handle("skyfall:voice-stop", (event) => {
+    assertSender(event);
+    host?.stopListening();
+  });
+  ipcMain.handle("skyfall:voice-speak", async (event, text: unknown) => {
+    assertSender(event);
+    if (!host) return { ok: false, code: "host_not_ready", message: "Host not ready." };
+    if (typeof text !== "string" || text.length > 4000) {
+      return { ok: false, code: "invalid_speech", message: "Seslendirilecek metin geçersiz." };
+    }
+    return await host.speak(text);
   });
   ipcMain.handle("skyfall:approve", (event, requestId: unknown, approved: unknown) => {
     assertSender(event);
@@ -526,6 +695,12 @@ if (!gotLock) {
 
   app.on("before-quit", () => {
     if (smokeTimer) clearTimeout(smokeTimer);
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      // Shortcut teardown is best effort during shutdown.
+    }
+    registeredVoiceHotkey = null;
     host?.dispose();
     host = null;
   });

@@ -46,6 +46,15 @@ import {
 } from "../perception/worker.ts";
 import { createOcrSource } from "../vision/ocr-source.ts";
 import { createOcrEngine, type OcrEngine } from "../vision/ocr.ts";
+import { VoiceError, extractWakeCommand, normalizeSpeechText } from "../voice/common.ts";
+import {
+  PROVIDER_STT_UNAVAILABLE_MESSAGE,
+  createSttEngine,
+  type SttEngine,
+  type SttResult,
+  type SttStopReason,
+} from "../voice/stt.ts";
+import { createTtsEngine, type TtsEngine } from "../voice/tts.ts";
 import type {
   AgentEventView,
   ConfigUpdateResult,
@@ -58,6 +67,8 @@ import type {
   ProviderSummary,
   RunAccepted,
   TestProviderResult,
+  VoiceActionResult,
+  VoiceSummary,
 } from "./bridge.ts";
 import {
   canSendFramesToProvider,
@@ -73,6 +84,11 @@ export interface ProviderFactoryInput {
   apiKey?: string;
 }
 
+export interface AgentHostVoiceFactories {
+  createTts?: (mode: SkyfallConfig["voice"]["tts"]) => TtsEngine | null;
+  createStt?: (mode: SkyfallConfig["voice"]["stt"]) => SttEngine | null;
+}
+
 export interface AgentHostOptions {
   configPath?: string;
   vault?: SecretVault | null;
@@ -85,6 +101,7 @@ export interface AgentHostOptions {
   perceptionOptions?: PerceptionOverrides;
   capabilityFetchImpl?: typeof fetch;
   capabilityTimeoutMs?: number;
+  voice?: AgentHostVoiceFactories;
 }
 
 interface PendingApproval {
@@ -181,6 +198,19 @@ export class AgentHost {
   private readonly perceptionOverrides: PerceptionOverrides;
   private readonly capabilityFetchImpl: typeof fetch | undefined;
   private readonly capabilityTimeoutMs: number | undefined;
+  private readonly createTts: (mode: SkyfallConfig["voice"]["tts"]) => TtsEngine | null;
+  private readonly createStt: (mode: SkyfallConfig["voice"]["stt"]) => SttEngine | null;
+  private ttsEngine: TtsEngine | null = null;
+  private ttsMode: SkyfallConfig["voice"]["tts"] | null = null;
+  private sttEngine: SttEngine | null = null;
+  private sttMode: SkyfallConfig["voice"]["stt"] | null = null;
+  private ttsError: string | undefined;
+  private sttError: string | undefined;
+  private listening = false;
+  private listenToken = 0;
+  private pendingSpeaks = 0;
+  private hotkeyRegistered = false;
+  private hotkeyError: string | undefined;
   private readonly capabilityResults = new Map<string, ProviderCapabilityResult>();
   private readonly capabilityTests = new Map<string, Promise<TestProviderResult>>();
   private perception: PerceptionWorker | null = null;
@@ -220,6 +250,8 @@ export class AgentHost {
     this.perceptionOverrides = options.perceptionOptions ?? {};
     this.capabilityFetchImpl = options.capabilityFetchImpl;
     this.capabilityTimeoutMs = options.capabilityTimeoutMs;
+    this.createTts = options.voice?.createTts ?? ((mode) => createTtsEngine(mode));
+    this.createStt = options.voice?.createStt ?? ((mode) => createSttEngine(mode));
 
     try {
       this.config = loadConfig(this.configPath);
@@ -273,6 +305,7 @@ export class AgentHost {
       saveConfig(next, this.configPath);
       this.config = next;
       this.invalidateChangedCapabilities(previous, next);
+      this.syncVoiceOnConfigChange(previous, next);
       this.configLoadError = undefined;
       // Integration servers start/stop asynchronously; state events report the
       // bound port or a bind error once the transition settles.
@@ -767,6 +800,7 @@ export class AgentHost {
         // The host emits its own approval_request carrying a request id.
         if (event.type === "approval_required") return;
         this.emitAgent({ type: "session", event, at: this.now() });
+        if (event.type === "say") this.speakAutomatically(event.text);
       },
     });
 
@@ -802,6 +836,9 @@ export class AgentHost {
           ...(result.error === undefined ? {} : { error: result.error }),
           at,
         });
+        if (result.status === "done" && result.message !== undefined) {
+          this.speakAutomatically(result.message);
+        }
       })
       .catch((error: unknown) => {
         const at = this.now();
@@ -843,6 +880,7 @@ export class AgentHost {
   }
 
   cancel(): void {
+    this.stopSpeakingInternal();
     this.cancelInternal();
   }
 
@@ -856,12 +894,16 @@ export class AgentHost {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopListeningSilently();
+    this.stopSpeakingInternal();
     this.cancelInternal();
     for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
     this.pendingApprovals.clear();
     this.helperUnsubscribe?.();
     this.helperUnsubscribe = undefined;
     this.disposeOcrEngine();
+    this.disposeSttEngine();
+    this.disposeTtsEngine();
     this.helper?.stop();
     void this.queueIntegrationSync();
   }
@@ -873,6 +915,335 @@ export class AgentHost {
     // finally block clears the worker reference and emits the final state.
     this.perception?.stop();
     for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
+  }
+
+  /* ---------- Local voice pipeline ---------- */
+
+  // Called by the Electron main process when the global push-to-talk shortcut
+  // is (re)registered, so the settings panel can show its real state.
+  setVoiceHotkeyStatus(registered: boolean, error?: string): void {
+    const nextError = registered ? undefined : error;
+    if (this.hotkeyRegistered === registered && this.hotkeyError === nextError) return;
+    this.hotkeyRegistered = registered;
+    this.hotkeyError = nextError;
+    if (!this.disposed) this.emitState();
+  }
+
+  startListening(source: "hotkey" | "button" = "button"): VoiceActionResult {
+    if (this.disposed) return { ok: false, code: "disposed", message: "Skyfall kapanıyor." };
+    if (!this.config.voice.enabled) {
+      return {
+        ok: false,
+        code: "voice_disabled",
+        message: "Sesli komut kapalı (Ayarlar → Ses).",
+      };
+    }
+    const mode = this.config.voice.stt;
+    if (mode === "off") {
+      return { ok: false, code: "stt_off", message: "Konuşma tanıma kapalı (Ayarlar → Ses)." };
+    }
+    if (this.listening) return { ok: true };
+    if (mode === "provider") {
+      this.sttError = PROVIDER_STT_UNAVAILABLE_MESSAGE;
+      this.emitVoiceError("stt", "stt_backend_unavailable", PROVIDER_STT_UNAVAILABLE_MESSAGE);
+      this.emitState();
+      return { ok: false, code: "stt_backend_unavailable", message: PROVIDER_STT_UNAVAILABLE_MESSAGE };
+    }
+    let engine: SttEngine | null;
+    try {
+      engine = this.ensureSttEngine();
+    } catch (error) {
+      const code = error instanceof VoiceError ? error.code : "stt_failed";
+      const message = error instanceof Error ? error.message : "Konuşma tanıma başlatılamadı.";
+      this.sttError = message;
+      this.emitVoiceError("stt", code, message);
+      this.emitState();
+      return { ok: false, code, message };
+    }
+    if (!engine) {
+      return { ok: false, code: "stt_unavailable", message: "Konuşma tanıma motoru kullanılamıyor." };
+    }
+    const token = ++this.listenToken;
+    this.listening = true;
+    this.sttError = undefined;
+    this.emitAgent({ type: "voice", event: { kind: "listening", source }, at: this.now() });
+    this.emitState();
+    void engine
+      .listen()
+      .then((result) => this.onListenResult(token, result))
+      .catch((error: unknown) => this.onListenError(token, error));
+    return { ok: true };
+  }
+
+  stopListening(): void {
+    if (!this.listening) return;
+    this.listenToken++;
+    this.listening = false;
+    const engine = this.sttEngine;
+    if (engine) void engine.stop().catch(() => {});
+    this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "stopped" }, at: this.now() });
+    this.emitState();
+  }
+
+  async speak(textInput: unknown): Promise<VoiceActionResult> {
+    if (this.disposed) return { ok: false, code: "disposed", message: "Skyfall kapanıyor." };
+    if (typeof textInput !== "string") {
+      return { ok: false, code: "invalid_speech", message: "Seslendirilecek metin geçersiz." };
+    }
+    if (!this.config.voice.enabled) {
+      return { ok: false, code: "voice_disabled", message: "Ses kapalı (Ayarlar → Ses)." };
+    }
+    if (this.config.voice.tts === "off") {
+      return { ok: false, code: "tts_off", message: "Seslendirme kapalı (Ayarlar → Ses)." };
+    }
+    const clean = normalizeSpeechText(textInput, 1200);
+    if (!clean) {
+      return { ok: false, code: "empty_speech", message: "Seslendirilecek metin boş." };
+    }
+    let engine: TtsEngine | null;
+    try {
+      engine = this.ensureTtsEngine();
+    } catch (error) {
+      const code = error instanceof VoiceError ? error.code : "tts_failed";
+      const message = error instanceof Error ? error.message : "Seslendirme motoru başlatılamadı.";
+      this.ttsError = message;
+      this.emitVoiceError("tts", code, message);
+      this.emitState();
+      return { ok: false, code, message };
+    }
+    if (!engine) {
+      return { ok: false, code: "tts_unavailable", message: "Seslendirme motoru kullanılamıyor." };
+    }
+    this.pendingSpeaks++;
+    this.ttsError = undefined;
+    this.emitState();
+    try {
+      const result = await engine.speak(clean);
+      this.pendingSpeaks = Math.max(0, this.pendingSpeaks - 1);
+      if (!this.disposed) {
+        this.emitAgent({
+          type: "voice",
+          event: {
+            kind: "speech",
+            chars: clean.length,
+            ...(result.voice ? { voice: result.voice } : {}),
+            elapsedMs: result.elapsedMs,
+          },
+          at: this.now(),
+        });
+        this.emitState();
+      }
+      return { ok: true };
+    } catch (error) {
+      this.pendingSpeaks = Math.max(0, this.pendingSpeaks - 1);
+      const code = error instanceof VoiceError ? error.code : "tts_failed";
+      const message = error instanceof Error ? error.message : "Seslendirme başarısız.";
+      const intentional = code === "tts_stopped" || code === "tts_disposed";
+      if (!intentional) this.ttsError = message;
+      if (!this.disposed && !intentional) this.emitVoiceError("tts", code, message);
+      if (!this.disposed) this.emitState();
+      return { ok: false, code, message };
+    }
+  }
+
+  private speakAutomatically(text: string | undefined): void {
+    if (this.disposed) return;
+    if (!this.config.voice.enabled || this.config.voice.tts === "off") return;
+    const clean = normalizeSpeechText(text ?? "", 1200);
+    if (!clean) return;
+    void this.speak(clean).catch(() => {});
+  }
+
+  private onListenResult(token: number, result: SttResult): void {
+    if (this.disposed || token !== this.listenToken) return;
+    this.listening = false;
+    const config = this.config;
+    if (!config.voice.enabled || config.voice.stt === "off") {
+      this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "disabled" }, at: this.now() });
+      this.emitState();
+      return;
+    }
+    const text = normalizeSpeechText(result.text, 1000);
+    if (!text) {
+      const reason: SttStopReason =
+        result.reason === "no_speech" || result.reason === "timeout" || result.reason === "rejected"
+          ? result.reason
+          : "stopped";
+      this.emitAgent({ type: "voice", event: { kind: "stopped", reason }, at: this.now() });
+      this.emitState();
+      return;
+    }
+    const extracted = extractWakeCommand(text, config.voice.wakeWord);
+    if (
+      !config.voice.pushToTalk &&
+      config.voice.wakeWord.trim().length > 0 &&
+      !extracted.hadWakeWord
+    ) {
+      // Ambient speech without the wake word is dropped and never logged.
+      this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "wake_word" }, at: this.now() });
+      this.emitState();
+      return;
+    }
+    const command = extracted.command;
+    if (!command) {
+      this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "empty" }, at: this.now() });
+      this.emitState();
+      return;
+    }
+    this.sttError = undefined;
+    this.emitAgent({
+      type: "voice",
+      event: {
+        kind: "transcript",
+        text: command,
+        wake: extracted.hadWakeWord,
+        ...(result.confidence === undefined ? {} : { confidence: result.confidence }),
+      },
+      at: this.now(),
+    });
+    const accepted = this.run(command);
+    if (!accepted.accepted) {
+      this.emitVoiceError("stt", accepted.code, accepted.message);
+    }
+    this.emitState();
+  }
+
+  private onListenError(token: number, error: unknown): void {
+    if (this.disposed || token !== this.listenToken) return;
+    this.listening = false;
+    const code = error instanceof VoiceError ? error.code : "stt_failed";
+    const message = error instanceof Error ? error.message : "Konuşma tanıma başarısız.";
+    this.sttError = message;
+    this.emitVoiceError("stt", code, message);
+    this.emitState();
+  }
+
+  private emitVoiceError(scope: "stt" | "tts", code: string, message: string): void {
+    this.emitAgent({ type: "voice", event: { kind: "error", scope, code, message }, at: this.now() });
+  }
+
+  private ensureTtsEngine(): TtsEngine | null {
+    const mode = this.config.voice.tts;
+    if (!this.config.voice.enabled || mode === "off") return null;
+    if (this.ttsEngine && this.ttsMode === mode) return this.ttsEngine;
+    this.disposeTtsEngine();
+    const engine = this.createTts(mode);
+    this.ttsEngine = engine;
+    this.ttsMode = engine ? mode : null;
+    return engine;
+  }
+
+  private ensureSttEngine(): SttEngine | null {
+    const mode = this.config.voice.stt;
+    if (!this.config.voice.enabled || mode === "off" || mode === "provider") return null;
+    if (this.sttEngine && this.sttMode === mode) return this.sttEngine;
+    this.disposeSttEngine();
+    const engine = this.createStt(mode);
+    this.sttEngine = engine;
+    this.sttMode = engine ? mode : null;
+    return engine;
+  }
+
+  private disposeTtsEngine(): void {
+    const engine = this.ttsEngine;
+    this.ttsEngine = null;
+    this.ttsMode = null;
+    if (engine) {
+      try {
+        engine.dispose();
+      } catch {
+        // Disposal must never break shutdown or config updates.
+      }
+    }
+  }
+
+  private disposeSttEngine(): void {
+    const engine = this.sttEngine;
+    this.sttEngine = null;
+    this.sttMode = null;
+    if (engine) {
+      try {
+        engine.dispose();
+      } catch {
+        // Disposal must never break shutdown or config updates.
+      }
+    }
+  }
+
+  private stopSpeakingInternal(): void {
+    const engine = this.ttsEngine;
+    this.pendingSpeaks = 0;
+    if (!engine) return;
+    try {
+      engine.stop();
+    } catch {
+      // Best effort: interruption must not throw.
+    }
+  }
+
+  // Invalidates the active listen and asks the engine to stop; the late
+  // result/error callback is ignored because the token no longer matches.
+  private stopListeningSilently(): void {
+    this.listenToken++;
+    this.listening = false;
+    const engine = this.sttEngine;
+    if (!engine) return;
+    void engine.stop().catch(() => {});
+  }
+
+  private syncVoiceOnConfigChange(previous: SkyfallConfig, next: SkyfallConfig): void {
+    const disabledNow = previous.voice.enabled && !next.voice.enabled;
+    if (previous.voice.tts !== next.voice.tts || disabledNow) {
+      this.stopSpeakingInternal();
+      this.disposeTtsEngine();
+      this.ttsError = undefined;
+    }
+    if (previous.voice.stt !== next.voice.stt || disabledNow) {
+      const wasListening = this.listening;
+      this.stopListeningSilently();
+      if (wasListening) {
+        this.emitAgent({
+          type: "voice",
+          event: { kind: "stopped", reason: disabledNow ? "disabled" : "stopped" },
+          at: this.now(),
+        });
+      }
+      this.disposeSttEngine();
+      this.sttError = undefined;
+    }
+  }
+
+  private buildVoiceSummary(): VoiceSummary {
+    const voice = this.config.voice;
+    const sttBackend =
+      this.sttEngine?.backend ??
+      (voice.stt === "off" ? "off" : voice.stt === "provider" ? "provider" : "windows-speech");
+    const ttsBackend =
+      this.ttsEngine?.backend ?? (voice.tts === "off" ? "off" : "sapi");
+    const sttError =
+      voice.stt === "provider" ? PROVIDER_STT_UNAVAILABLE_MESSAGE : this.sttError;
+    return {
+      enabled: voice.enabled,
+      listening: this.listening,
+      speaking: this.pendingSpeaks > 0,
+      hotkey: voice.hotkey,
+      pushToTalk: voice.pushToTalk,
+      wakeWord: voice.wakeWord,
+      hotkeyRegistered: this.hotkeyRegistered,
+      ...(this.hotkeyError === undefined ? {} : { hotkeyError: this.hotkeyError }),
+      stt: {
+        mode: voice.stt,
+        backend: sttBackend,
+        available: voice.enabled && voice.stt !== "off" && voice.stt !== "provider",
+        ...(sttError === undefined ? {} : { error: sttError }),
+      },
+      tts: {
+        mode: voice.tts,
+        backend: ttsBackend,
+        available: voice.enabled && voice.tts !== "off",
+        ...(this.ttsError === undefined ? {} : { error: this.ttsError }),
+      },
+    };
   }
 
   private wrapProviderWithFallback(
@@ -1028,6 +1399,8 @@ export class AgentHost {
   private handleKillSwitch(ts: number): void {
     this.lastKillAt = ts;
     this.helperInfo = { ...this.helperInfo, armed: false };
+    this.stopListeningSilently();
+    this.stopSpeakingInternal();
     this.cancelInternal();
     this.emit("skyfall:kill-switch", { ts });
     this.emitState();
@@ -1090,6 +1463,7 @@ export class AgentHost {
       },
       perception: summarizePerception(this.perceptionStats, config),
       integrations: this.buildIntegrationsSummary(),
+      voice: this.buildVoiceSummary(),
       ...(this.configLoadError === undefined ? {} : { configLoadError: this.configLoadError }),
     };
   }

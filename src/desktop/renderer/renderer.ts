@@ -1,5 +1,6 @@
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
+type VoiceEvent = Extract<AgentEventView, { type: "voice" }>["event"];
 type HelperSummary = import("../bridge.ts").HelperSummary;
 type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
 type ProviderCapabilityResult = import("../../providers/capabilities.ts").ProviderCapabilityResult;
@@ -46,6 +47,7 @@ const taskInput = byId<HTMLTextAreaElement>("task-input");
 const runBlockers = byId<HTMLDivElement>("run-blockers");
 const composerError = byId<HTMLDivElement>("composer-error");
 const runButton = byId<HTMLButtonElement>("run-button");
+const micButton = byId<HTMLButtonElement>("mic-button");
 const sessionStatus = byId<HTMLSpanElement>("session-status");
 const clearLogButton = byId<HTMLButtonElement>("clear-log-button");
 const activity = byId<HTMLDivElement>("activity");
@@ -407,8 +409,24 @@ function renderComposer(): void {
   runButton.disabled = busy || blockers.length > 0;
   runButton.textContent = busy ? "Durdur" : "Çalıştır";
   runButton.className = busy ? "btn btn-danger" : "btn btn-primary";
+
+  const voice = state.voice;
+  micButton.disabled = !voice.enabled || voice.stt.mode === "off";
+  micButton.className = voice.listening ? "btn btn-ghost btn-listening" : "btn btn-ghost";
+  micButton.setAttribute("aria-pressed", String(voice.listening));
+  micButton.textContent = voice.listening ? "Dinliyorum…" : "Sesli komut";
+  micButton.title = !voice.enabled
+    ? "Sesli komut kapalı (Ayarlar → Ses)"
+    : voice.stt.mode === "off"
+      ? "Konuşma tanıma kapalı (Ayarlar → Ses)"
+      : voice.stt.mode === "provider"
+        ? "Sağlayıcı konuşma tanıma bağlı değil; yerel Windows tanımayı seçin"
+        : voice.listening
+          ? "Dinlemeyi durdur"
+          : `Sesli komut başlat · ${voice.hotkey}`;
+
   taskInput.disabled = busy;
-  sessionStatus.textContent = busy ? "ÇALIŞIYOR" : "HAZIR";
+  sessionStatus.textContent = busy ? "ÇALIŞIYOR" : voice.listening ? "DİNLİYOR" : "HAZIR";
 }
 
 async function runTask(): Promise<void> {
@@ -626,6 +644,63 @@ function renderAll(): void {
 
 /* ---------- Agent events ---------- */
 
+function voiceStopReasonLabel(reason: Extract<VoiceEvent, { kind: "stopped" }>["reason"]): string {
+  switch (reason) {
+    case "no_speech":
+      return "Konuşma algılanmadı.";
+    case "timeout":
+      return "Zaman aşımı.";
+    case "rejected":
+      return "Konuşma anlaşılamadı.";
+    case "wake_word":
+      return "Uyandırma kelimesi duyulmadı; komut yok sayıldı.";
+    case "empty":
+      return "Komut boş.";
+    case "disabled":
+      return "Ses kapalı.";
+    default:
+      return "Dinleme durduruldu.";
+  }
+}
+
+function handleVoiceEvent(event: VoiceEvent, at: number): void {
+  switch (event.kind) {
+    case "listening":
+      appendActivity(
+        "info",
+        "Dinleniyor…",
+        event.source === "hotkey"
+          ? `Kısayol: ${state?.config.voice.hotkey ?? ""}`
+          : "Mikrofon düğmesi",
+        at,
+      );
+      renderComposer();
+      return;
+    case "stopped":
+      appendActivity("info", "Dinleme bitti.", voiceStopReasonLabel(event.reason), at);
+      renderComposer();
+      return;
+    case "transcript":
+      appendActivity(
+        "info",
+        "Sesli komut",
+        `${event.wake ? "uyandırma kelimesiyle · " : ""}${truncate(event.text, 160)}`,
+        at,
+      );
+      return;
+    case "speech":
+      return;
+    case "error":
+      appendActivity(
+        "warn",
+        event.scope === "stt" ? "Ses tanıma hatası" : "Seslendirme hatası",
+        `${event.code}: ${event.message}`,
+        at,
+      );
+      return;
+  }
+}
+
 function handleAgentEvent(event: AgentEventView): void {
   switch (event.type) {
     case "run_started":
@@ -739,6 +814,9 @@ function handleAgentEvent(event: AgentEventView): void {
           return;
       }
     }
+    case "voice":
+      handleVoiceEvent(event.event, event.at);
+      return;
   }
 }
 
@@ -1545,27 +1623,69 @@ function buildVisionTab(panel: HTMLElement): void {
 }
 
 function buildVoiceTab(panel: HTMLElement): void {
-  addIntro(panel, "Ses giriş/çıkış ayarları. Ses hattı P1'de bağlanır; tüm seçimler şimdiden kaydedilir.");
+  if (!state) return;
+  const voice = state.voice;
+  const sttStatus = `${voice.stt.backend} · ${voice.stt.mode}${voice.stt.available ? "" : " · kullanılamıyor"}`;
+  const ttsStatus = `${voice.tts.backend} · ${voice.tts.mode}${voice.tts.available ? "" : " · kapalı"}`;
+  addIntro(
+    panel,
+    "Sesli komut ve seslendirme tamamen yerel Windows System.Speech (SAPI) hattıyla çalışır; mikrofon sesi ve metin bu bilgisayardan çıkmaz.",
+  );
+  const statusFields: FieldDef[] = [
+    fInfo("Dinleme", voice.listening ? "dinliyor" : voice.enabled ? "bekliyor" : "kapalı"),
+    fInfo("Konuşma tanıma motoru", sttStatus),
+    fInfo("Seslendirme motoru", voice.speaking ? `${ttsStatus} · konuşuyor` : ttsStatus),
+    fInfo(
+      "Bas-konuş kısayolu",
+      `${voice.hotkey} · ${voice.hotkeyRegistered ? "kayıtlı" : "kayıtlı değil"}${
+        voice.hotkeyError ? ` · ${voice.hotkeyError}` : ""
+      }`,
+    ),
+  ];
+  if (voice.stt.error) statusFields.push(fInfo("STT hatası", voice.stt.error));
+  if (voice.tts.error) statusFields.push(fInfo("TTS hatası", voice.tts.error));
+  addGroup(panel, "CANLI DURUM", statusFields);
   addGroup(panel, "GİRİŞ", [
     fToggle("Sesli komut etkin", "voice.enabled"),
-    fToggle("Bas-konuş", "voice.pushToTalk", { help: "Bas-konuş kapalıyken uyandırma kelimesi dinlenir." }),
-    fText("Bas-konuş kısayolu", "voice.hotkey", { help: "Örn. Ctrl+Shift+Space" }),
+    fToggle("Bas-konuş", "voice.pushToTalk", {
+      help: "Bas-konuş kapalıyken her komut uyandırma kelimesiyle başlamalıdır.",
+    }),
+    fText("Bas-konuş kısayolu", "voice.hotkey", {
+      help: "Örn. Ctrl+Shift+Space (Electron hızlandırıcı biçimi).",
+    }),
     fText("Uyandırma kelimesi", "voice.wakeWord"),
-    fSelect("Konuşma tanıma", "voice.stt", [
-      { value: "local_whisper", label: "Yerel Whisper (önerilir)" },
-      { value: "provider", label: "Sağlayıcı (bulut)" },
-      { value: "off", label: "Kapalı" },
-    ]),
-    fText("Yerel Whisper modeli", "voice.localWhisperModel", { help: "Örn. base, small, medium" }),
+    fSelect(
+      "Konuşma tanıma",
+      "voice.stt",
+      [
+        { value: "local_whisper", label: "Yerel Windows tanıma (System.Speech)" },
+        { value: "provider", label: "Sağlayıcı (bulut) — bağlı değil" },
+        { value: "off", label: "Kapalı" },
+      ],
+      {
+        help: "Yerel seçenek Windows'un kendi System.Speech tanıyıcısını kullanır; ses buluta gönderilmez.",
+      },
+    ),
+    fText("Yerel Whisper modeli", "voice.localWhisperModel", {
+      help: "Ayrılmış ayar: yerel Whisper motoru eklendiğinde kullanılır (şu an System.Speech).",
+    }),
   ]);
   addGroup(panel, "ÇIKIŞ", [
-    fSelect("Seslendirme", "voice.tts", [
-      { value: "system", label: "Sistem sesi (SAPI)" },
-      { value: "local", label: "Yerel model (P1)" },
-      { value: "off", label: "Kapalı" },
-    ]),
+    fSelect(
+      "Seslendirme",
+      "voice.tts",
+      [
+        { value: "system", label: "Sistem sesi (SAPI)" },
+        { value: "local", label: "Yerel System.Speech (SAPI)" },
+        { value: "off", label: "Kapalı" },
+      ],
+      { help: "Skyfall yanıtları ve 'say' mesajları yerel SAPI sesiyle okunur." },
+    ),
   ]);
-  addNote(panel, "Ses bulutla paylaşılacaksa Gizlilik sekmesindeki 'Bulutla ses paylaş' ayrıca açık olmalıdır. Varsayılan kapalıdır.");
+  addNote(
+    panel,
+    "Uyandırma kelimesi yalnızca bas-konuş kapalıyken zorunludur. Ses bulutla paylaşılmaz; 'Sağlayıcı (bulut)' seçeneği bu sürümde bilinçli olarak kullanılamaz durumdadır.",
+  );
 }
 
 function buildAgentTab(panel: HTMLElement): void {
@@ -2539,6 +2659,29 @@ function wireEvents(): void {
 
   runButton.addEventListener("click", () => {
     void runTask();
+  });
+  micButton.addEventListener("click", () => {
+    if (!state) return;
+    if (state.voice.listening) {
+      void skyfall.stopListening();
+      return;
+    }
+    showComposerError(null);
+    void skyfall
+      .startListening()
+      .then((result) => {
+        if (!result.ok) {
+          showComposerError(result.message);
+          appendActivity("warn", "Sesli komut başlatılamadı.", `${result.code}: ${result.message}`);
+        }
+      })
+      .catch((error: unknown) => {
+        appendActivity(
+          "warn",
+          "Sesli komut başlatılamadı.",
+          error instanceof Error ? error.message : String(error),
+        );
+      });
   });
   taskInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {

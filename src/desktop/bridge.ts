@@ -67,6 +67,38 @@ export interface IntegrationsSummary {
   error?: string;
 }
 
+export interface VoiceEngineSummary {
+  mode: string;
+  backend: string;
+  available: boolean;
+  error?: string;
+}
+
+export interface VoiceSummary {
+  enabled: boolean;
+  listening: boolean;
+  speaking: boolean;
+  hotkey: string;
+  pushToTalk: boolean;
+  wakeWord: string;
+  hotkeyRegistered: boolean;
+  hotkeyError?: string;
+  stt: VoiceEngineSummary;
+  tts: VoiceEngineSummary;
+}
+
+export type VoiceEvent =
+  | { kind: "listening"; source: "hotkey" | "button" }
+  | {
+      kind: "stopped";
+      reason: "no_speech" | "stopped" | "timeout" | "rejected" | "wake_word" | "empty" | "disabled";
+    }
+  | { kind: "transcript"; text: string; wake: boolean; confidence?: number }
+  | { kind: "speech"; chars: number; voice?: string; elapsedMs?: number }
+  | { kind: "error"; scope: "stt" | "tts"; code: string; message: string };
+
+export type VoiceActionResult = { ok: true } | { ok: false; code: string; message: string };
+
 export interface HostState {
   appVersion: string;
   configPath: string;
@@ -79,6 +111,7 @@ export interface HostState {
   vault: { persistent: boolean; error?: string };
   perception: PerceptionSummary;
   integrations: IntegrationsSummary;
+  voice: VoiceSummary;
   configLoadError?: string;
 }
 
@@ -129,7 +162,8 @@ export type AgentEventView =
       executed: number;
       turns: number;
       at: number;
-    };
+    }
+  | { type: "voice"; event: VoiceEvent; at: number };
 
 export interface SkyfallBridge {
   getState(): Promise<HostState>;
@@ -142,6 +176,9 @@ export interface SkyfallBridge {
   copyText(text: string): Promise<boolean>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;
+  startListening(): Promise<VoiceActionResult>;
+  stopListening(): Promise<void>;
+  speak(text: string): Promise<VoiceActionResult>;
   approve(requestId: string, approved: boolean): Promise<void>;
   armHelper(): Promise<ConfigUpdateResult>;
   minimize(): Promise<void>;

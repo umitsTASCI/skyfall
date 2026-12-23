@@ -25,6 +25,8 @@ import type {
 } from "../src/native/helper-client.ts";
 import type { PlannerProvider } from "../src/providers/types.ts";
 import type { SkyfallConfig } from "../src/config/schema.ts";
+import type { SttEngine } from "../src/voice/stt.ts";
+import type { TtsEngine } from "../src/voice/tts.ts";
 import { createTestCipher } from "./support.ts";
 
 function testConfigPath(): string {
@@ -999,4 +1001,275 @@ test("host: perception stops capturing on cancel and stays stopped", async () =>
   assert.equal(fake.captureCalls(), capturesAtStop);
   assert.equal(host.getState().perception.frames, after.frames);
   host.dispose();
+});
+
+function fakeVoiceEngines(initialTranscript = "skyfall not defterini aç"): {
+  transcript: { text: string; reason: "recognized" | "no_speech" | "stopped" };
+  sttCalls: () => number;
+  sttDisposed: () => number;
+  spoken: string[];
+  ttsCalls: () => number;
+  ttsStops: () => number;
+  ttsDisposed: () => number;
+  tts: TtsEngine;
+  stt: SttEngine;
+} {
+  let sttCalls = 0;
+  let sttDisposed = 0;
+  let ttsCalls = 0;
+  let ttsStops = 0;
+  let ttsDisposed = 0;
+  const spoken: string[] = [];
+  const transcript = { text: initialTranscript, reason: "recognized" as "recognized" | "no_speech" | "stopped" };
+  const tts: TtsEngine = {
+    backend: "fake-tts",
+    async speak(text) {
+      ttsCalls++;
+      spoken.push(text);
+      return {
+        backend: "fake-tts",
+        voice: "Fake Voice",
+        elapsedMs: 1,
+        skipped: false,
+        textLength: text.length,
+      };
+    },
+    stop() {
+      ttsStops++;
+    },
+    dispose() {
+      ttsDisposed++;
+    },
+  };
+  const stt: SttEngine = {
+    backend: "fake-stt",
+    async listen() {
+      sttCalls++;
+      return {
+        backend: "fake-stt",
+        text: transcript.text,
+        reason: transcript.reason,
+        confidence: 0.91,
+        elapsedMs: 1,
+      };
+    },
+    async stop() {},
+    dispose() {
+      sttDisposed++;
+    },
+  };
+  return {
+    transcript,
+    sttCalls: () => sttCalls,
+    sttDisposed: () => sttDisposed,
+    spoken,
+    ttsCalls: () => ttsCalls,
+    ttsStops: () => ttsStops,
+    ttsDisposed: () => ttsDisposed,
+    tts,
+    stt,
+  };
+}
+
+test("host: voice transcript triggers a run and local TTS speaks say/done output", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const voice = fakeVoiceEngines();
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory(
+      '{"action":"say","text":"Merhaba efendim"}\n{"action":"done","message":"Görev tamamlandı"}\n',
+    ),
+    voice: { createTts: () => voice.tts, createStt: () => voice.stt },
+  });
+  try {
+    host.updateConfig({
+      agent: { reflexEnabled: false },
+      privacy: { providerConsent: { "opencode-zen": true } },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    assert.equal(host.getState().voice.listening, true);
+    await waitFor(() => events.some((event) => event.type === "finished"));
+    await waitFor(() => voice.spoken.length === 2);
+    await waitFor(() => host.getState().voice.listening === false);
+
+    assert.equal(voice.sttCalls(), 1);
+    assert.deepEqual(voice.spoken, ["Merhaba efendim", "Görev tamamlandı"]);
+    assert.equal(voice.ttsCalls(), 2);
+
+    const transcript = events.find(
+      (event) => event.type === "voice" && event.event.kind === "transcript",
+    );
+    assert.ok(transcript && transcript.type === "voice" && transcript.event.kind === "transcript");
+    assert.equal(transcript.event.text, "not defterini aç");
+    assert.equal(transcript.event.wake, true);
+    assert.equal(transcript.event.confidence, 0.91);
+    const started = events.find((event) => event.type === "run_started");
+    assert.ok(started && started.type === "run_started");
+    assert.equal(started.task, "not defterini aç");
+    assert.ok(events.some((event) => event.type === "voice" && event.event.kind === "listening"));
+
+    const state = host.getState();
+    assert.equal(state.voice.enabled, true);
+    assert.equal(state.voice.listening, false);
+    assert.equal(state.voice.stt.backend, "fake-stt");
+    assert.equal(state.voice.tts.backend, "fake-tts");
+    assert.equal(JSON.stringify(state).includes("not defterini"), false);
+    assert.equal(JSON.stringify(state).includes("Merhaba efendim"), false);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: wake-word gating drops ambient speech without logging it", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const voice = fakeVoiceEngines("hava güzel");
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"done","message":"tamam"}\n'),
+    voice: { createTts: () => voice.tts, createStt: () => voice.stt },
+  });
+  try {
+    host.updateConfig({
+      agent: { reflexEnabled: false },
+      voice: { pushToTalk: false, wakeWord: "skyfall" },
+      privacy: { providerConsent: { "opencode-zen": true } },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    await waitFor(() =>
+      events.some((event) => event.type === "voice" && event.event.kind === "stopped"),
+    );
+    await waitFor(() => host.getState().voice.listening === false);
+    const stopped = events.find(
+      (event) => event.type === "voice" && event.event.kind === "stopped",
+    );
+    assert.ok(stopped && stopped.type === "voice" && stopped.event.kind === "stopped");
+    assert.equal(stopped.event.reason, "wake_word");
+    assert.equal(events.some((event) => event.type === "run_started"), false);
+    assert.equal(JSON.stringify(events).includes("hava güzel"), false);
+    assert.equal(voice.ttsCalls(), 0);
+
+    // With the wake word at the start, the command runs and wake word is stripped.
+    voice.transcript.text = "SKYFALL, kaydet";
+    assert.deepEqual(host.startListening("hotkey"), { ok: true });
+    await waitFor(() => events.some((event) => event.type === "finished"));
+    const started = events.find((event) => event.type === "run_started");
+    assert.ok(started && started.type === "run_started");
+    assert.equal(started.task, "kaydet");
+    await waitFor(() => voice.spoken.length === 1);
+    assert.deepEqual(voice.spoken, ["tamam"]);
+    await waitFor(() => host.getState().voice.listening === false);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: voice modes fail closed, provider STT is unavailable and config changes dispose engines", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const voice = fakeVoiceEngines("merhaba");
+  let sttFactoryCalls = 0;
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"done"}\n'),
+    voice: {
+      createTts: () => voice.tts,
+      createStt: () => {
+        sttFactoryCalls++;
+        return voice.stt;
+      },
+    },
+  });
+  try {
+    assert.deepEqual(await host.speak(42), {
+      ok: false,
+      code: "invalid_speech",
+      message: "Seslendirilecek metin geçersiz.",
+    });
+    const empty = await host.speak("   ");
+    assert.equal(empty.ok, false);
+    assert.equal(empty.ok === false && empty.code, "empty_speech");
+    assert.equal(voice.ttsCalls(), 0);
+
+    host.setVoiceHotkeyStatus(true);
+    assert.equal(host.getState().voice.hotkeyRegistered, true);
+    host.setVoiceHotkeyStatus(false, "Kısayol kaydedilemedi.");
+    assert.equal(host.getState().voice.hotkeyRegistered, false);
+    assert.equal(host.getState().voice.hotkeyError, "Kısayol kaydedilemedi.");
+
+    // Local STT works; the transcript reaches run(), which rejects without consent.
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    await waitFor(() => voice.sttCalls() === 1 && host.getState().voice.listening === false);
+    assert.ok(
+      events.some(
+        (event) =>
+          event.type === "voice" &&
+          event.event.kind === "error" &&
+          event.event.code === "consent_required",
+      ),
+    );
+
+    // Turning STT off disposes the local engine and refuses to listen.
+    host.updateConfig({ voice: { stt: "off" } });
+    assert.equal(voice.sttDisposed(), 1);
+    const off = host.startListening("hotkey");
+    assert.equal(off.ok, false);
+    assert.equal(off.ok === false && off.code, "stt_off");
+
+    // Provider STT is explicitly unavailable and never calls the engine factory.
+    host.updateConfig({ voice: { stt: "provider" } });
+    const providerState = host.getState().voice;
+    assert.equal(providerState.stt.available, false);
+    assert.match(providerState.stt.error ?? "", /Sağlayıcı/);
+    const callsBefore = sttFactoryCalls;
+    const provider = host.startListening("button");
+    assert.equal(provider.ok, false);
+    assert.equal(provider.ok === false && provider.code, "stt_backend_unavailable");
+    assert.equal(sttFactoryCalls, callsBefore);
+
+    // Spoken output uses the fake TTS, and switching TTS off disposes it.
+    const spoken = await host.speak("Merhaba dünya");
+    assert.deepEqual(spoken, { ok: true });
+    assert.equal(voice.ttsCalls(), 1);
+    assert.deepEqual(voice.spoken, ["Merhaba dünya"]);
+    await waitFor(() =>
+      events.some(
+        (event) => event.type === "voice" && event.event.kind === "speech" && event.event.chars === 13,
+      ),
+    );
+    host.updateConfig({ voice: { tts: "off" } });
+    assert.equal(voice.ttsDisposed(), 1);
+    const ttsOff = await host.speak("x");
+    assert.equal(ttsOff.ok, false);
+    assert.equal(ttsOff.ok === false && ttsOff.code, "tts_off");
+
+    // Disabling voice altogether refuses speech and listening.
+    host.updateConfig({ voice: { enabled: false, stt: "local_whisper", tts: "system" } });
+    assert.equal(host.getState().voice.enabled, false);
+    assert.equal(host.getState().voice.stt.available, false);
+    assert.equal(host.getState().voice.tts.available, false);
+    const disabledListen = host.startListening();
+    assert.equal(disabledListen.ok, false);
+    assert.equal(disabledListen.ok === false && disabledListen.code, "voice_disabled");
+    const disabledSpeak = await host.speak("merhaba");
+    assert.equal(disabledSpeak.ok, false);
+    assert.equal(disabledSpeak.ok === false && disabledSpeak.code, "voice_disabled");
+  } finally {
+    host.dispose();
+  }
 });

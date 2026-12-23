@@ -17,12 +17,15 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > synthetic-image vision check) and ordered per-model fallback that only switches
 > before the first streamed chunk. On top of that, a loopback-only local
 > integration bridge (bearer-authenticated MCP endpoint at `/mcp` plus a small
-> CLI client for `/v1/status|run|cancel`, both off by default) and a five-step
-> first-run onboarding wizard are implemented. The Electron shell (floating
+> CLI client for `/v1/status|run|cancel`, both off by default), a five-step
+> first-run onboarding wizard, and a fully local voice pipeline (Windows SAPI
+> text-to-speech plus System.Speech dictation over warm PowerShell bridges,
+> push-to-talk mic button and global shortcut, optional wake-word gating, and
+> automatic spoken replies) are implemented. The Electron shell (floating
 > console plus a 12-tab settings drawer), `AgentHost` runtime, policy/safety
 > gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
 > the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 142 passing tests; the Electron smoke test passes. The eval harness
+> covered by 152 passing tests; the Electron smoke test passes. The eval harness
 > covers 40 tile clicks, 22 reflex commands (each verified provider-free with
 > p95 well under 50 ms), multi-step fallback cases and 4 safety scenarios. Live perception
 > measured ~58 FPS (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a
@@ -60,7 +63,7 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (142 tests) |
+| `npm test` | Runs all Node tests (152 tests) |
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
@@ -87,7 +90,9 @@ steps, skips the wizard and requires `general.onboardingComplete === true`.
   While a run is active the capture rail shows a live perception readout:
   CANLI badge, achieved FPS, average frame ms, ring size/capacity, scanned
   targets, scan count/latency, over-budget frames and capture/scan errors.
-  Entering a non-dry mode asks for confirmation first.
+  Entering a non-dry mode asks for confirmation first. The composer also has a
+  **Sesli komut** microphone button (pulsing **Dinliyorum…** while listening);
+  the voice pipeline is described under Local voice pipeline.
 - **Settings drawer:** 12 tabs — General, Providers & Model, Capture, Vision &
   Targets, Voice, Agent Behavior, Safety & Approval, Privacy & Data, Network &
   Proxy, Integrations, Performance, Developer. Changes are validated and saved
@@ -207,6 +212,7 @@ src/
   native/helper-client.ts      Stdio JSON-lines helper client
   native/executor.ts           Native action executor over the helper
   native/bench-capture.ts      Capture benchmark CLI
+  voice/                       Local SAPI TTS + Windows System.Speech STT bridges
   integrations/server.ts       Loopback HTTP bridge, bearer auth, route gating
   integrations/mcp.ts          Stateless MCP JSON-RPC handler (3 tools)
   integrations/cli-client.ts   Local CLI parser/runner (status/run/cancel)
@@ -221,7 +227,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (142)
+test/                          Node test runner tests (152)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -341,6 +347,39 @@ finish, cancel or kill switch:
   renderer rail: running state, achieved FPS, frame latency, ring usage,
   targets/scans, frame-budget overruns and capture/scan errors.
 
+## Local voice pipeline
+
+Voice stays on the machine end to end; microphone audio and transcripts never
+leave it (`privacy.shareAudioWithCloud` is off and not bypassed).
+
+- **Speech output (`src/voice/tts.ts`, `tts-bridge.ps1`):** `system` and
+  `local` both map to Windows SAPI through a warm headless PowerShell 5.1 child
+  (spawned lazily on first speech, minimal environment allowlist). Requests are
+  serialized; `stop()` interrupts speech immediately, timeouts kill the child,
+  and failures surface typed codes (`tts_unavailable`, `tts_timeout`,
+  `tts_stopped`, `tts_disposed`). The host speaks `say` actions and the final
+  `done` message automatically when `voice.enabled` and `voice.tts !== "off"`.
+- **Speech input (`src/voice/stt.ts`, `stt-bridge.ps1`):** `local_whisper`
+  currently maps to the built-in Windows `System.Speech` recognizer (no audio
+  leaves the process); `provider` is explicitly unavailable
+  (`stt_backend_unavailable`) instead of silently uploading audio; `off`
+  disables input. Recognition runs over a warm stdio bridge with start/total
+  timeouts, a hard `stop()` path and sanitized results.
+- **Push-to-talk and wake word:** the **Sesli komut** button in the composer or
+  the configurable global shortcut (`voice.hotkey`, default
+  `Ctrl+Shift+Space`) toggles listening. With `voice.pushToTalk: false`, the
+  transcript must start with `voice.wakeWord` (Turkish diacritics/case folded,
+  word-boundary checked); the wake word is stripped and ambient speech is
+  dropped without being logged.
+- **Agent flow:** an accepted transcript is emitted as a `voice` event and
+  submitted through the normal `AgentHost.run` path, so policy, reflex, safety
+  approvals, fresh-target revalidation and redaction all apply unchanged. The
+  kill switch and Cancel stop speech; the kill switch also stops listening.
+  Transcripts and spoken text never appear in `HostState` or logs.
+- **Voice tab:** read-only **CANLI DURUM** group (listening, STT/TTS backend and
+  availability, shortcut registration state/errors, last error) above the input
+  and output settings.
+
 ## Local reflex fast path
 
 `src/reflex/reflex.ts` parses a direct imperative (Turkish or English, diacritic-
@@ -419,8 +458,9 @@ test exercises the overlay before capturing the main window.
 
 ## Not yet implemented (next milestones)
 
-- Voice input/output wired into the session loop, tray/start-on-login, per-app
-  profiles and config UX levels.
+- Local Whisper model backend for STT (current local option is Windows
+  System.Speech), provider STT, tray/start-on-login, per-app profiles and
+  config UX levels (Basic/Advanced/Expert, search, import/export).
 - Installer/signing, CI egress tests and additional usability polish.
 
 ## Attribution
