@@ -182,7 +182,7 @@ export function createDefaultConfig(): SkyfallConfig {
       somEnabled: true,
       somMaxTargets: 64,
       ocrEnabled: false,
-      ocrBackend: "off",
+      ocrBackend: "windows",
       analyzeHz: 2,
     },
     voice: {

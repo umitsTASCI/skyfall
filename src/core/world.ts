@@ -5,6 +5,8 @@ export interface Target {
   label?: string;
   // UI Automation control role when the target came from the native scan.
   role?: string;
+  // Where the target came from: native UIA scan or local OCR text line.
+  source?: "uia" | "ocr";
   // Normalized 0-1000 rectangle, matching action coordinates.
   x: number;
   y: number;
@@ -18,6 +20,8 @@ export interface WorldState {
   displayVersion: number;
   targets: Target[];
   activeWindow?: string;
+  // Local OCR text snapshot (never sent to cloud providers without consent).
+  ocrText?: string;
   secureField?: boolean;
 }
 

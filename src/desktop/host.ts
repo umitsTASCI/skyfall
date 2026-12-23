@@ -41,8 +41,11 @@ import {
   PerceptionWorker,
   perceptionOptionsFromConfig,
   type PerceptionOverrides,
+  type PerceptionSource,
   type PerceptionStats,
 } from "../perception/worker.ts";
+import { createOcrSource } from "../vision/ocr-source.ts";
+import { createOcrEngine, type OcrEngine } from "../vision/ocr.ts";
 import type {
   AgentEventView,
   ConfigUpdateResult,
@@ -127,6 +130,9 @@ function summarizePerception(
       ringCapacity: config.capture.ringBufferFrames,
       targets: 0,
       scans: 0,
+      ocrActive: false,
+      ocrRuns: 0,
+      ocrLines: 0,
     };
   }
   return {
@@ -143,6 +149,12 @@ function summarizePerception(
     scans: stats.scan.scans,
     ...(stats.scan.lastScanMs === undefined ? {} : { lastScanMs: stats.scan.lastScanMs }),
     ...(stats.scan.error === undefined ? {} : { scanError: stats.scan.error }),
+    ocrActive: stats.ocr.runs > 0 && stats.ocr.error === undefined,
+    ocrRuns: stats.ocr.runs,
+    ocrLines: stats.ocr.lines,
+    ...(stats.ocr.lastMs === undefined ? {} : { ocrMs: stats.ocr.lastMs }),
+    ...(stats.ocr.backend === undefined ? {} : { ocrBackend: stats.ocr.backend }),
+    ...(stats.ocr.error === undefined ? {} : { ocrError: stats.ocr.error }),
     ...(stats.captureError === undefined ? {} : { captureError: stats.captureError }),
   };
 }
@@ -173,6 +185,7 @@ export class AgentHost {
   private readonly capabilityTests = new Map<string, Promise<TestProviderResult>>();
   private perception: PerceptionWorker | null = null;
   private perceptionStats: PerceptionStats | null = null;
+  private ocrEngine: OcrEngine | null = null;
   private running = false;
   private currentTask: string | undefined;
   private currentAbort: AbortController | null = null;
@@ -810,6 +823,7 @@ export class AgentHost {
       })
       .finally(() => {
         perception?.stop();
+        this.disposeOcrEngine();
         if (this.perception === perception) {
           this.perceptionStats = perception?.getStats() ?? this.perceptionStats;
           this.perception = null;
@@ -846,6 +860,7 @@ export class AgentHost {
     this.pendingApprovals.clear();
     this.helperUnsubscribe?.();
     this.helperUnsubscribe = undefined;
+    this.disposeOcrEngine();
     this.helper?.stop();
     void this.queueIntegrationSync();
   }
@@ -904,15 +919,34 @@ export class AgentHost {
 
   private createPerception(): PerceptionWorker | null {
     if (!this.helper || !this.helperInfo.running) return null;
-    const worker = new PerceptionWorker(
-      this.helper,
-      perceptionOptionsFromConfig(this.config, this.perceptionOverrides),
-    );
+    const helper = this.helper;
+    const options = perceptionOptionsFromConfig(this.config, this.perceptionOverrides);
+    let source: PerceptionSource = helper;
+    this.disposeOcrEngine();
+    if (options.ocrEnabled) {
+      const engine = createOcrEngine(this.config.vision.ocrBackend);
+      if (engine) {
+        this.ocrEngine = engine;
+        const ocr = createOcrSource(helper, engine);
+        source = {
+          capture: (captureOptions) => helper.capture(captureOptions),
+          scanTargets: (scanOptions) => helper.scanTargets(scanOptions),
+          recognizeText: (request) => ocr.recognizeText(request),
+        };
+      }
+    }
+    const worker = new PerceptionWorker(source, options);
     worker.onUpdate((stats) => {
       this.perceptionStats = stats;
       if (this.perception === worker) this.emitState();
     });
     return worker;
+  }
+
+  private disposeOcrEngine(): void {
+    if (!this.ocrEngine) return;
+    this.ocrEngine.dispose();
+    this.ocrEngine = null;
   }
 
   private requestApproval(action: Action, signal: AbortSignal): Promise<boolean> {

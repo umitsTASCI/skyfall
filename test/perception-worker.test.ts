@@ -399,6 +399,7 @@ test("perception: fresh worlds wait for an in-flight scan and stale worlds refre
       id: "e1",
       label: "Open",
       role: "Button",
+      source: "uia",
       x: 10,
       y: 20,
       width: 100,
@@ -614,6 +615,7 @@ test("perception: scanned targets are sanitized, clamped and capped", async () =
       id: "e1",
       label: "OK Button",
       role: "Button",
+      source: "uia",
       x: 0,
       y: 100,
       width: 100,
@@ -623,6 +625,7 @@ test("perception: scanned targets are sanitized, clamped and capped", async () =
       id: "e2",
       label: "Clamp",
       role: "Button",
+      source: "uia",
       x: 950,
       y: 900,
       width: 50,
@@ -714,6 +717,151 @@ test("perception: restart resets state and drops stale scan results from the pre
     assert.ok(latest);
     assert.equal(latest.activeWindow, "Run 2");
     assert.deepEqual(latest.targets.map((target) => target.label), ["Second"]);
+  } finally {
+    worker.stop();
+  }
+});
+
+test("perception: local OCR text and lines join the world without blocking the capture loop", async () => {
+  let ocrCalls = 0;
+  let failNext = false;
+  let releaseOcr: (() => void) | null = null;
+  const source: PerceptionSource = {
+    async capture(options = {}) {
+      return virtualFrame(options.scale ?? 0.05, 0);
+    },
+    async recognizeText() {
+      ocrCalls += 1;
+      if (releaseOcr) {
+        await new Promise<void>((resolve) => {
+          const previous = releaseOcr;
+          releaseOcr = () => {
+            previous?.();
+            resolve();
+          };
+        });
+      }
+      if (failNext) {
+        failNext = false;
+        throw new Error("ocr bridge offline");
+      }
+      return {
+        backend: "windows-ocr",
+        language: "tr",
+        width: 640,
+        height: 320,
+        text: "Kaydet\n  İptal  ",
+        lines: [
+          { text: " Kaydet ", x: 64, y: 32, width: 128, height: 32 },
+          { text: "İptal", x: 480, y: 160, width: 120, height: 30 },
+          { text: "", x: 0, y: 0, width: 10, height: 10 },
+        ],
+        elapsedMs: 12,
+      };
+    },
+  };
+  const options = perceptionOptionsFromConfig(createDefaultConfig(), {
+    targetFps: 60,
+    analyzeHz: 2,
+    somEnabled: true,
+    somMaxTargets: 8,
+    ocrEnabled: true,
+    ocrIntervalMs: 30,
+    staleOcrMs: 0,
+    previewLongSide: 96,
+    firstFrameWaitMs: 500,
+    scanWaitMs: 500,
+    updateIntervalMs: 0,
+  });
+  const worker = new PerceptionWorker(source, options);
+  try {
+    worker.start();
+    await waitFor(() => worker.getStats().ocr.runs >= 1);
+    const world = await worker.getWorld({ fresh: false });
+    assert.ok(world);
+    assert.equal(world.ocrText, "Kaydet\nİptal");
+    assert.deepEqual(
+      world.targets.map((target) => ({
+        label: target.label,
+        role: target.role,
+        source: target.source,
+        x: target.x,
+        y: target.y,
+        width: target.width,
+        height: target.height,
+      })),
+      [
+        { label: "Kaydet", role: "OcrText", source: "ocr", x: 100, y: 100, width: 200, height: 100 },
+        { label: "İptal", role: "OcrText", source: "ocr", x: 750, y: 500, width: 187.5, height: 93.75 },
+      ],
+    );
+    let stats = worker.getStats();
+    assert.equal(stats.ocr.enabled, true);
+    assert.equal(stats.ocr.runs >= 1, true);
+    assert.equal(stats.ocr.lines, 2);
+    assert.equal(stats.ocr.textChars, "Kaydet\nİptal".length);
+    assert.equal(stats.ocr.backend, "windows-ocr");
+    assert.equal(stats.ocr.error, undefined);
+    assert.equal(stats.world?.targets, 2);
+    await waitFor(() => worker.getStats().frames >= 2);
+    assert.ok(worker.getStats().frames >= 2, "capture loop keeps running during OCR");
+
+    // A failed OCR pass keeps the previous text/targets and reports the error.
+    failNext = true;
+    await waitFor(() => worker.getStats().ocr.error === "ocr bridge offline");
+    const kept = await worker.getWorld({ fresh: false });
+    assert.ok(kept);
+    assert.equal(kept.ocrText, "Kaydet\nİptal");
+    assert.equal(kept.targets.length, 2);
+
+    // A stale world asks the worker for a fresh OCR pass before returning.
+    const runsBefore = worker.getStats().ocr.runs;
+    const fresh = await worker.getWorld({ fresh: true });
+    assert.ok(fresh);
+    assert.equal(fresh.ocrText, "Kaydet\nİptal");
+    stats = worker.getStats();
+    assert.ok(stats.ocr.runs > runsBefore, "fresh world should wait for a completed OCR pass");
+    assert.equal(stats.ocr.error, undefined);
+
+    // OCR is serialized: a slow recognition never overlaps a second one.
+    let active = 0;
+    let maxActive = 0;
+    const slowSource: PerceptionSource = {
+      capture: source.capture,
+      async recognizeText() {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await sleep(60);
+        active -= 1;
+        return {
+          backend: "windows-ocr",
+          width: 100,
+          height: 100,
+          text: "yavaş",
+          lines: [{ text: "yavaş", x: 10, y: 10, width: 40, height: 20 }],
+          elapsedMs: 60,
+        };
+      },
+    };
+    const slow = new PerceptionWorker(
+      slowSource,
+      perceptionOptionsFromConfig(createDefaultConfig(), {
+        targetFps: 60,
+        analyzeHz: 10,
+        ocrEnabled: true,
+        ocrIntervalMs: 10,
+        previewLongSide: 96,
+        updateIntervalMs: 0,
+        firstFrameWaitMs: 500,
+      }),
+    );
+    try {
+      slow.start();
+      await waitFor(() => slow.getStats().ocr.runs >= 2, 2000);
+      assert.equal(maxActive, 1);
+    } finally {
+      slow.stop();
+    }
   } finally {
     worker.stop();
   }

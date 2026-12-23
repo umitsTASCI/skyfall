@@ -538,11 +538,23 @@ function renderRail(): void {
           ? `SoM · ${cfg.vision.somMaxTargets}`
           : "kapalı",
     ),
-    kv("OCR", cfg.vision.ocrEnabled ? cfg.vision.ocrBackend : "kapalı"),
+    kv(
+      "OCR",
+      !cfg.vision.ocrEnabled || cfg.vision.ocrBackend === "off"
+        ? "kapalı"
+        : perception.ocrRuns > 0
+          ? `${perception.ocrBackend ?? cfg.vision.ocrBackend} · ${perception.ocrRuns} tur · ${perception.ocrLines} satır${
+              perception.ocrMs !== undefined ? ` · ${perception.ocrMs}ms` : ""
+            }`
+          : live && perception.active
+            ? `${cfg.vision.ocrBackend} · ilk tur bekleniyor`
+            : `${cfg.vision.ocrBackend} · hazır`,
+    ),
   ];
   if (perception.captureError) captureRows.push(kv("Yakalama hatası", perception.captureError));
   else if (live) captureRows.push(kv("Kare bütçesi", `${perception.overBudgetFrames} aşım`));
   if (perception.scanError) captureRows.push(kv("Tarama hatası", perception.scanError));
+  if (perception.ocrError) captureRows.push(kv("OCR hatası", perception.ocrError));
   railCapture.replaceChildren(...captureRows);
 
   const ks = cfg.safety.killSwitch;
@@ -1505,11 +1517,13 @@ function buildVisionTab(panel: HTMLElement): void {
     fNumber("Azami hedef sayısı", "vision.somMaxTargets", { min: 1, max: 500, step: 1 }),
   ]);
   addGroup(panel, "YEREL METİN TANIMA", [
-    fToggle("OCR etkin", "vision.ocrEnabled", { help: "P1'de Windows OCR / Tesseract ile yerel çalışır." }),
+    fToggle("OCR etkin", "vision.ocrEnabled", {
+      help: "Windows OCR yerel çalışır; ekran görüntüsü diskine yazılmaz ve buluta gönderilmez.",
+    }),
     fSelect("OCR arka ucu", "vision.ocrBackend", [
       { value: "off", label: "Kapalı" },
       { value: "windows", label: "Windows OCR (yerel)" },
-      { value: "tesseract", label: "Tesseract (yerel)" },
+      { value: "tesseract", label: "Tesseract (yerel · bağlı değil)" },
     ]),
     fNumber("Analiz sıklığı", "vision.analyzeHz", {
       min: 0.1,
@@ -1519,7 +1533,7 @@ function buildVisionTab(panel: HTMLElement): void {
       help: "Bulut planlayıcı sıklığından bağımsız yerel görü analizi.",
     }),
   ]);
-  addNote(panel, "Güvenli alan (şifre) tespiti OCR'dan bağımsızdır; güvenli alan işaretlendiğinde yazma eylemleri yerel politikayla engellenir.");
+  addNote(panel, "Güvenli alan (şifre) tespiti OCR'dan bağımsızdır; güvenli alan işaretlendiğinde yazma eylemleri yerel politikayla engellenir. OCR metni yalnızca hedef listesi ve ekran metnine eklenir; bulut sağlayıcıya çerçeve gönderilmez.");
 }
 
 function buildVoiceTab(panel: HTMLElement): void {

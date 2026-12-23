@@ -43,6 +43,12 @@ export interface PerceptionSummary {
   scans: number;
   lastScanMs?: number;
   scanError?: string;
+  ocrActive: boolean;
+  ocrRuns: number;
+  ocrLines: number;
+  ocrMs?: number;
+  ocrBackend?: string;
+  ocrError?: string;
   captureError?: string;
 }
 

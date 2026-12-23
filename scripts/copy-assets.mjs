@@ -3,9 +3,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const srcDir = join(root, "src", "desktop", "renderer");
-const outDir = join(root, "dist", "desktop", "renderer");
-const assets = ["index.html", "styles.css"];
+const copies = [
+  ["src/desktop/renderer/index.html", "dist/desktop/renderer/index.html"],
+  ["src/desktop/renderer/styles.css", "dist/desktop/renderer/styles.css"],
+  ["src/vision/ocr-bridge.ps1", "dist/vision/ocr-bridge.ps1"],
+];
 
-await mkdir(outDir, { recursive: true });
-await Promise.all(assets.map((name) => copyFile(join(srcDir, name), join(outDir, name))));
+for (const [from, to] of copies) {
+  const target = join(root, to);
+  await mkdir(dirname(target), { recursive: true });
+  await copyFile(join(root, from), target);
+}

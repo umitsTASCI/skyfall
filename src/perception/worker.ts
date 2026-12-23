@@ -8,6 +8,7 @@ import {
 } from "../core/state.ts";
 import type { Target, WorldState } from "../core/world.ts";
 import type { CaptureResult, TargetScanResult } from "../native/helper-client.ts";
+import type { OcrResult } from "../vision/ocr.ts";
 
 // The perception loop only needs a downscaled frame to detect changes and keep
 // the RAM ring buffer warm. Full-resolution frames are captured on demand.
@@ -18,6 +19,8 @@ export interface PerceptionSource {
     maxNodes?: number;
     timeoutMs?: number;
   }): Promise<TargetScanResult>;
+  // Optional local OCR pass (worker triggers it at the analyze cadence).
+  recognizeText?(options?: { timeoutMs?: number }): Promise<OcrResult>;
 }
 
 export interface PerceptionOptions {
@@ -30,6 +33,11 @@ export interface PerceptionOptions {
   somMaxTargets: number;
   scanMaxNodes: number;
   scanTimeoutMs: number;
+  ocrEnabled: boolean;
+  ocrIntervalMs: number;
+  ocrTimeoutMs: number;
+  ocrWaitMs: number;
+  staleOcrMs: number;
   previewLongSide: number;
   firstFrameWaitMs: number;
   scanWaitMs: number;
@@ -77,6 +85,16 @@ export interface PerceptionStats {
     lastScanMs?: number;
     error?: string;
   };
+  ocr: {
+    enabled: boolean;
+    runs: number;
+    lines: number;
+    textChars: number;
+    lastAt?: number;
+    lastMs?: number;
+    backend?: string;
+    error?: string;
+  };
   captureError?: string;
   world?: {
     frameHash: string;
@@ -101,6 +119,11 @@ export function perceptionOptionsFromConfig(
     somMaxTargets: config.vision.somMaxTargets,
     scanMaxNodes: 350,
     scanTimeoutMs: 4000,
+    ocrEnabled: config.vision.ocrEnabled && config.vision.ocrBackend !== "off",
+    ocrIntervalMs: Math.max(250, Math.round(1000 / analyzeHz)),
+    ocrTimeoutMs: 8000,
+    ocrWaitMs: 2500,
+    staleOcrMs: Math.max(1500, Math.round(2000 / Math.max(0.1, analyzeHz))),
     previewLongSide: DEFAULT_PREVIEW_LONG_SIDE,
     firstFrameWaitMs: 1500,
     scanWaitMs: 1500,
@@ -172,11 +195,63 @@ function sanitizeTargets(raw: unknown, maxTargets: number): RawTarget[] {
     out.push({
       label,
       ...(role ? { role } : {}),
+      source: "uia",
       x: left,
       y: top,
       width: w,
       height: h,
     });
+  }
+  return out;
+}
+
+function sanitizeOcrText(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const lines: string[] = [];
+  let total = 0;
+  for (const rawLine of value.split(/\r?\n/)) {
+    const line = normalizeText(rawLine, MAX_LABEL_LENGTH);
+    if (!line) continue;
+    if (total + line.length > 4000) break;
+    lines.push(line);
+    total += line.length + 1;
+  }
+  return lines.join("\n");
+}
+
+function ocrTargetsFromResult(result: OcrResult, maxLines: number): RawTarget[] {
+  if (
+    !result ||
+    !Array.isArray(result.lines) ||
+    !isFiniteNumber(result.width) ||
+    !isFiniteNumber(result.height) ||
+    !(result.width > 0) ||
+    !(result.height > 0)
+  ) {
+    return [];
+  }
+  const out: RawTarget[] = [];
+  for (const line of result.lines) {
+    if (out.length >= maxLines) break;
+    if (!line || typeof line !== "object") continue;
+    const label = normalizeText(line.text, MAX_LABEL_LENGTH);
+    if (!label) continue;
+    if (
+      !isFiniteNumber(line.x) ||
+      !isFiniteNumber(line.y) ||
+      !isFiniteNumber(line.width) ||
+      !isFiniteNumber(line.height)
+    ) {
+      continue;
+    }
+    const left = clamp((line.x / result.width) * 1000, 0, 1000);
+    const top = clamp((line.y / result.height) * 1000, 0, 1000);
+    const right = clamp(((line.x + line.width) / result.width) * 1000, 0, 1000);
+    const bottom = clamp(((line.y + line.height) / result.height) * 1000, 0, 1000);
+    const w = right - left;
+    const h = bottom - top;
+    if (w < 2 || h < 2) continue;
+    out.push({ label, role: "OcrText", source: "ocr", x: left, y: top, width: w, height: h });
   }
   return out;
 }
@@ -230,6 +305,10 @@ export class PerceptionWorker {
   private frameShape: { width: number; height: number } | null = null;
   private world: WorldState | null = null;
   private targets: Target[] = [];
+  private uiaRaw: RawTarget[] = [];
+  private ocrRaw: RawTarget[] = [];
+  private ocrText: string | undefined;
+  private ocrBackend: string | undefined;
   private activeWindow: string | undefined;
   private displayVersion = 0;
   private frames = 0;
@@ -243,6 +322,13 @@ export class PerceptionWorker {
   private lastScanAt: number | undefined;
   private lastScanMs: number | undefined;
   private scanError: string | undefined;
+  private nextOcrAt = 0;
+  private ocrInFlight: Promise<void> | null = null;
+  private ocrRuns = 0;
+  private ocrLines = 0;
+  private lastOcrAt: number | undefined;
+  private lastOcrMs: number | undefined;
+  private ocrError: string | undefined;
 
   constructor(source: PerceptionSource, options: PerceptionOptions) {
     this.source = source;
@@ -272,6 +358,7 @@ export class PerceptionWorker {
     this.startedAt = this.options.now();
     this.nextFrameAt = this.startedAt;
     this.nextScanAt = this.startedAt;
+    this.nextOcrAt = this.startedAt;
     this.lastEmitAt = this.startedAt;
     this.emitUpdate();
     this.scheduleNext(runId, 0);
@@ -286,6 +373,7 @@ export class PerceptionWorker {
       this.timer = null;
     }
     this.scanInFlight = null;
+    this.ocrInFlight = null;
     this.resolveFrameWaiters();
     for (const wake of [...this.stopWaiters]) wake();
     this.stopWaiters.clear();
@@ -303,6 +391,7 @@ export class PerceptionWorker {
     }
     if (!this.running || runId !== this.runId || !this.latest) return null;
     if (options.fresh) await this.ensureFreshScan(runId);
+    if (options.fresh) await this.ensureFreshOcr(runId);
     if (!this.running || runId !== this.runId) return null;
     return this.world;
   }
@@ -351,6 +440,16 @@ export class PerceptionWorker {
         ...(this.lastScanMs === undefined ? {} : { lastScanMs: this.lastScanMs }),
         ...(this.scanError === undefined ? {} : { error: this.scanError }),
       },
+      ocr: {
+        enabled: this.canOcr(),
+        runs: this.ocrRuns,
+        lines: this.ocrRaw.length,
+        textChars: this.ocrText?.length ?? 0,
+        ...(this.lastOcrAt === undefined ? {} : { lastAt: this.lastOcrAt }),
+        ...(this.lastOcrMs === undefined ? {} : { lastMs: this.lastOcrMs }),
+        ...(this.ocrBackend === undefined ? {} : { backend: this.ocrBackend }),
+        ...(this.ocrError === undefined ? {} : { error: this.ocrError }),
+      },
       ...(this.captureError === undefined ? {} : { captureError: this.captureError }),
       ...(this.world
         ? {
@@ -379,6 +478,10 @@ export class PerceptionWorker {
     this.frameShape = null;
     this.world = null;
     this.targets = [];
+    this.uiaRaw = [];
+    this.ocrRaw = [];
+    this.ocrText = undefined;
+    this.ocrBackend = undefined;
     this.activeWindow = undefined;
     this.displayVersion = 0;
     this.frames = 0;
@@ -397,6 +500,13 @@ export class PerceptionWorker {
     this.lastScanAt = undefined;
     this.lastScanMs = undefined;
     this.scanError = undefined;
+    this.nextOcrAt = 0;
+    this.ocrInFlight = null;
+    this.ocrRuns = 0;
+    this.ocrLines = 0;
+    this.lastOcrAt = undefined;
+    this.lastOcrMs = undefined;
+    this.ocrError = undefined;
   }
 
   private scheduleNext(runId: number, delayMs: number): void {
@@ -438,6 +548,7 @@ export class PerceptionWorker {
     const elapsed = performance.now() - frameStart;
     this.ingestFrame(frame, elapsed);
     this.maybeStartScheduledScan(runId);
+    this.maybeStartScheduledOcr(runId);
     this.emitUpdateIfDue();
     this.pace(runId);
   }
@@ -530,7 +641,17 @@ export class PerceptionWorker {
       displayVersion: this.displayVersion,
       targets: this.targets,
       ...(this.activeWindow === undefined ? {} : { activeWindow: this.activeWindow }),
+      ...(this.ocrText === undefined ? {} : { ocrText: this.ocrText }),
     };
+  }
+
+  private recomputeTargets(): boolean {
+    const cap = Math.max(1, Math.round(this.options.somMaxTargets));
+    const combined = [...this.uiaRaw, ...this.ocrRaw].slice(0, cap);
+    const next = this.targetTracker.update(combined);
+    const changed = !sameTargets(this.targets, next);
+    this.targets = next;
+    return changed;
   }
 
   private canScan(): boolean {
@@ -581,13 +702,11 @@ export class PerceptionWorker {
 
   private applyScan(result: TargetScanResult, startedAt: number): void {
     const finishedAt = this.options.now();
-    const raw = sanitizeTargets(result?.targets, this.options.somMaxTargets);
-    const next = this.targetTracker.update(raw);
+    this.uiaRaw = sanitizeTargets(result?.targets, this.options.somMaxTargets);
+    const targetsChanged = this.recomputeTargets();
     const windowTitle = normalizeText(result?.activeWindow, MAX_WINDOW_TITLE_LENGTH);
     const nextWindow = windowTitle.length > 0 ? windowTitle : undefined;
-    const targetsChanged = !sameTargets(this.targets, next);
     const windowChanged = this.activeWindow !== nextWindow;
-    this.targets = next;
     this.activeWindow = nextWindow;
     this.scans += 1;
     this.lastScanAt = finishedAt;
@@ -596,6 +715,76 @@ export class PerceptionWorker {
     this.scanError = undefined;
     if (targetsChanged || windowChanged) this.displayVersion += 1;
     this.rebuildWorld();
+  }
+
+  private canOcr(): boolean {
+    return this.options.ocrEnabled && typeof this.source.recognizeText === "function";
+  }
+
+  private maybeStartScheduledOcr(runId: number): void {
+    if (!this.canOcr() || this.ocrInFlight !== null) return;
+    if (this.options.now() < this.nextOcrAt) return;
+    this.launchOcr(runId);
+  }
+
+  private launchOcr(runId: number): Promise<void> | null {
+    if (!this.canOcr() || !this.running || runId !== this.runId) return null;
+    if (this.ocrInFlight) return this.ocrInFlight;
+    const recognize = this.source.recognizeText;
+    if (!recognize) return null;
+    const startedAt = this.options.now();
+    this.nextOcrAt = startedAt + this.options.ocrIntervalMs;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    this.ocrInFlight = done;
+    void (async () => {
+      try {
+        const result = await recognize.call(this.source, { timeoutMs: this.options.ocrTimeoutMs });
+        if (!this.running || runId !== this.runId) return;
+        this.applyOcr(result, startedAt);
+      } catch (error) {
+        if (!this.running || runId !== this.runId) return;
+        this.ocrError = errorMessage(error, "Local OCR failed.");
+        // Keep the previous OCR text/targets and retry at the normal cadence.
+        this.lastOcrAt = this.options.now();
+      } finally {
+        if (this.ocrInFlight === done) this.ocrInFlight = null;
+        resolveDone();
+        if (this.running && runId === this.runId) this.emitUpdate();
+      }
+    })();
+    return done;
+  }
+
+  private applyOcr(result: OcrResult, startedAt: number): void {
+    const finishedAt = this.options.now();
+    const cap = Math.max(1, Math.round(this.options.somMaxTargets));
+    this.ocrRaw = ocrTargetsFromResult(result, cap);
+    const nextText = sanitizeOcrText(result?.text ?? result?.lines?.map((line) => line.text).join("\n"));
+    this.ocrText = nextText.length > 0 ? nextText : undefined;
+    if (typeof result?.backend === "string" && result.backend.length > 0) {
+      this.ocrBackend = result.backend.slice(0, 40);
+    }
+    const targetsChanged = this.recomputeTargets();
+    this.ocrRuns += 1;
+    this.ocrLines = this.ocrRaw.length;
+    this.lastOcrAt = finishedAt;
+    this.lastOcrMs = Math.max(0, Math.round(finishedAt - startedAt));
+    this.ocrError = undefined;
+    if (targetsChanged) this.displayVersion += 1;
+    this.rebuildWorld();
+  }
+
+  private async ensureFreshOcr(runId: number): Promise<void> {
+    if (!this.canOcr()) return;
+    const now = this.options.now();
+    const fresh =
+      this.lastOcrAt !== undefined && now - this.lastOcrAt <= this.options.staleOcrMs;
+    if (fresh) return;
+    const run = this.ocrInFlight ?? this.launchOcr(runId);
+    if (run) await this.waitForScan(run, this.options.ocrWaitMs, runId);
   }
 
   private async ensureFreshScan(runId: number): Promise<void> {

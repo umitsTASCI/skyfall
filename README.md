@@ -6,8 +6,10 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > plus the encrypted DPAPI credential vault (`vault.bin`), local-only mode,
 > live secure-field probing before text/key input, and the first live perception
 > slice: a 45–60 FPS capture loop with a RAM ring buffer, read-only UI Automation
-> target scans (Set-of-Mark ids with roles), and fresh `WorldState` snapshots fed
-> into the session loop. Provider reliability is covered too: an explicit
+> target scans (Set-of-Mark ids with roles), local Windows OCR (`vision.ocrEnabled`
+> + `windows` backend, warm in-memory PowerShell bridge, OCR text lines as
+> `OcrText` targets and `ocrText` in the world snapshot), and fresh `WorldState`
+> snapshots fed into the session loop. Provider reliability is covered too: an explicit
 > policy-gated connection/capability probe (text streaming, model listing,
 > synthetic-image vision check) and ordered per-model fallback that only switches
 > before the first streamed chunk. On top of that, a loopback-only local
@@ -17,7 +19,7 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > console plus a 12-tab settings drawer), `AgentHost` runtime, policy/safety
 > gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
 > the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 127 passing tests; the Electron smoke test passes. Live perception
+> covered by 133 passing tests; the Electron smoke test passes. Live perception
 > measured ~58 FPS (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a
 > 1920×1080 source while scanning UIA targets every 500 ms.
 
@@ -53,7 +55,7 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (127 tests) |
+| `npm test` | Runs all Node tests (133 tests) |
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
@@ -214,7 +216,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (127)
+test/                          Node test runner tests (133)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -393,8 +395,8 @@ test exercises the overlay before capturing the main window.
 
 ## Not yet implemented (next milestones)
 
-- OCR and local reflex/decision heuristics on the preview stream, and voice
-  input wired into the session loop.
+- Reflex/decision heuristics on the preview stream, voice input wired into the
+  session loop, tray/start-on-login, per-app profiles and config UX levels.
 - Installer/signing, CI egress tests and additional usability polish.
 
 ## Attribution
