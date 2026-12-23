@@ -7,6 +7,7 @@ import {
   type SkyfallConfig,
 } from "../config/schema.ts";
 import { defaultConfigPath, loadConfig, saveConfig } from "../config/store.ts";
+import type { SecretVault } from "../config/vault.ts";
 import { SafetyGate } from "../core/safety.ts";
 import { AgentSession } from "../core/session.ts";
 import { NativeExecutor, type InputSink } from "../native/executor.ts";
@@ -44,6 +45,7 @@ export interface ProviderFactoryInput {
 
 export interface AgentHostOptions {
   configPath?: string;
+  vault?: SecretVault | null;
   helper?: NativeHelperClient | null;
   helperOptions?: HelperOptions;
   providerFactory?: (input: ProviderFactoryInput) => PlannerProvider;
@@ -79,11 +81,16 @@ const NO_HELPER: InputSink = {
 };
 
 // Process-level agent service shared by IPC and tests. It owns configuration,
-// session-only API keys, the native helper, approvals and kill-switch state.
+// the encrypted API-key vault (when available), the native helper, approvals
+// and kill-switch state.
 export class AgentHost {
   private config: SkyfallConfig;
   private configLoadError: string | undefined;
   private readonly configPath: string;
+  private readonly vault: SecretVault | null;
+  private vaultError: string | undefined;
+  private vaultLoaded = false;
+  private vaultLoading: Promise<void> | null = null;
   private readonly apiKeys = new Map<string, string>();
   private readonly helper: NativeHelperClient | null;
   private helperUnsubscribe: (() => void) | undefined;
@@ -115,6 +122,8 @@ export class AgentHost {
         error instanceof Error ? error.message : "Could not load config; using defaults.";
     }
 
+    this.vault = options.vault ?? null;
+
     if (options.helper === null) {
       this.helper = null;
     } else {
@@ -129,6 +138,7 @@ export class AgentHost {
   }
 
   async start(): Promise<void> {
+    await this.ensureVaultLoaded();
     if (!this.helper) {
       this.emitState();
       return;
@@ -169,9 +179,10 @@ export class AgentHost {
     }
   }
 
-  // Keys live in memory for this session only and are never echoed back,
-  // persisted to config, or written to logs/events.
-  setApiKey(providerId: unknown, key: unknown): ConfigUpdateResult {
+  // Keys live in memory while the host runs. When an encrypted vault is
+  // configured they are also persisted there; they are never put into
+  // config, state, events or logs.
+  async setApiKey(providerId: unknown, key: unknown): Promise<ConfigUpdateResult> {
     if (
       typeof providerId !== "string" ||
       !Object.hasOwn(this.config.providers.profiles, providerId)
@@ -182,23 +193,79 @@ export class AgentHost {
     const trimmed = key.trim();
     if (!trimmed) return { ok: false, errors: ["API key is empty."] };
     if (trimmed.length > 4096) return { ok: false, errors: ["API key is too long."] };
+    await this.ensureVaultLoaded();
+    if (this.vault) {
+      try {
+        await this.vault.set(providerId, trimmed);
+        this.vaultError = undefined;
+      } catch (error) {
+        return {
+          ok: false,
+          errors: [
+            error instanceof Error ? error.message : "API key could not be saved to the vault.",
+          ],
+        };
+      }
+    }
     this.apiKeys.set(providerId, trimmed);
     const state = this.buildState();
     this.emit("skyfall:state", state);
     return { ok: true, state };
   }
 
-  clearApiKey(providerId: unknown): ConfigUpdateResult {
+  async clearApiKey(providerId: unknown): Promise<ConfigUpdateResult> {
     if (
       typeof providerId !== "string" ||
       !Object.hasOwn(this.config.providers.profiles, providerId)
     ) {
       return { ok: false, errors: ["Unknown provider profile."] };
     }
+    await this.ensureVaultLoaded();
+    if (this.vault) {
+      try {
+        await this.vault.clear(providerId);
+        this.vaultError = undefined;
+      } catch (error) {
+        return {
+          ok: false,
+          errors: [
+            error instanceof Error ? error.message : "API key could not be removed from the vault.",
+          ],
+        };
+      }
+    }
     this.apiKeys.delete(providerId);
     const state = this.buildState();
     this.emit("skyfall:state", state);
     return { ok: true, state };
+  }
+
+  private async ensureVaultLoaded(): Promise<void> {
+    if (!this.vault || this.vaultLoaded) return;
+    if (!this.vaultLoading) {
+      this.vaultLoading = (async () => {
+        try {
+          const stored = await this.vault!.load();
+          for (const [id, key] of Object.entries(stored)) {
+            if (
+              Object.hasOwn(this.config.providers.profiles, id) &&
+              typeof key === "string" &&
+              key.trim().length > 0
+            ) {
+              this.apiKeys.set(id, key.trim());
+            }
+          }
+          this.vaultError = undefined;
+          this.vaultLoaded = true;
+        } catch (error) {
+          this.vaultError =
+            error instanceof Error ? error.message : "Encrypted vault could not be loaded.";
+        } finally {
+          this.vaultLoading = null;
+        }
+      })();
+    }
+    await this.vaultLoading;
   }
 
   async armHelper(): Promise<ConfigUpdateResult> {
@@ -284,6 +351,9 @@ export class AgentHost {
       maxSteps: config.agent.maxStepsPerTask,
       signal: controller.signal,
       getWorld: () => null,
+      probeSecureField: this.helper
+        ? async () => (await this.helper!.probeSecureField()).secure === true
+        : undefined,
       approve: (action) => this.requestApproval(action, controller.signal),
       onEvent: (event) => {
         // The host emits its own approval_request carrying a request id.
@@ -497,6 +567,10 @@ export class AgentHost {
       killSwitch: {
         ...(this.lastKillAt === undefined ? {} : { lastTriggeredAt: this.lastKillAt }),
         armed: this.helperInfo.running && this.helperInfo.armed !== false,
+      },
+      vault: {
+        persistent: this.vault !== null,
+        ...(this.vaultError === undefined ? {} : { error: this.vaultError }),
       },
       ...(this.configLoadError === undefined ? {} : { configLoadError: this.configLoadError }),
     };

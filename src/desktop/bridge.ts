@@ -36,6 +36,7 @@ export interface HostState {
   modes: readonly AgentMode[];
   agent: { running: boolean; currentTask?: string };
   killSwitch: { lastTriggeredAt?: number; armed: boolean };
+  vault: { persistent: boolean; error?: string };
   configLoadError?: string;
 }
 

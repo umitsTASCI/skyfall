@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createDefaultConfig, mergeConfig } from "../src/config/schema.ts";
+import { FileSecretVault, type VaultCipher } from "../src/config/vault.ts";
 import { AgentHost, type ProviderFactoryInput } from "../src/desktop/host.ts";
 import {
   canSendFramesToProvider,
@@ -18,6 +19,7 @@ import type { AgentEventView, HostChannel, HostState } from "../src/desktop/brid
 import type { NativeHelperClient, HelperEvent, HelperPing } from "../src/native/helper-client.ts";
 import type { PlannerProvider } from "../src/providers/types.ts";
 import type { SkyfallConfig } from "../src/config/schema.ts";
+import { createTestCipher } from "./support.ts";
 
 function testConfigPath(): string {
   const dir = join(tmpdir(), "opencode", "skyfall-tests", randomUUID());
@@ -31,16 +33,18 @@ function cloudReady(config: SkyfallConfig): SkyfallConfig {
   });
 }
 
-function fakeHelper(): {
+function fakeHelper(options: { secure?: boolean } = {}): {
   helper: NativeHelperClient;
   fire: (event: HelperEvent) => void;
   armCalls: () => number;
   inputCalls: () => number;
+  probeCalls: () => number;
 } {
   const listeners = new Set<(event: HelperEvent) => void>();
   let armed = true;
   let armCalls = 0;
   let inputCalls = 0;
+  let probeCalls = 0;
   let started = false;
   const ping = (): HelperPing => ({
     pong: true,
@@ -70,6 +74,15 @@ function fakeHelper(): {
     input: async () => {
       inputCalls++;
     },
+    probeSecureField: async () => {
+      probeCalls++;
+      return {
+        secure: options.secure === true,
+        method: "win32",
+        className: options.secure === true ? "Edit" : "",
+        hwnd: "0x1",
+      };
+    },
   } as unknown as NativeHelperClient;
   return {
     helper,
@@ -79,6 +92,7 @@ function fakeHelper(): {
     },
     armCalls: () => armCalls,
     inputCalls: () => inputCalls,
+    probeCalls: () => probeCalls,
   };
 }
 
@@ -192,7 +206,37 @@ test("policy: frame sharing needs every consent layer", () => {
   assert.equal(canSendFramesToProvider("opencode-zen", noProfile), false);
 });
 
-test("host: session API keys are never persisted, echoed in state, or logged", async () => {
+test("policy: local-only mode blocks cloud providers and frame egress but allows loopback", () => {
+  const config = createDefaultConfig();
+  assert.equal(config.privacy.localOnly, false);
+
+  const cloudReady = mergeConfig(config, {
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  assert.deepEqual(getProviderBlockers("opencode-zen", cloudReady, true), []);
+  const frames = mergeConfig(cloudReady, {
+    privacy: { shareFramesWithCloud: true },
+    providers: { profiles: { "opencode-zen": { consentToSendFrames: true } } },
+  });
+  assert.equal(canSendFramesToProvider("opencode-zen", frames), true);
+  assert.equal(canSendFramesToProvider("ollama", frames), true);
+
+  const localOnly = mergeConfig(frames, { privacy: { localOnly: true } });
+  assert.deepEqual(
+    getProviderBlockers("opencode-zen", localOnly, true).map((item) => item.code),
+    ["local_only"],
+  );
+  assert.equal(canSendFramesToProvider("opencode-zen", localOnly), false);
+  assert.equal(canSendFramesToProvider("ollama", localOnly), true);
+  assert.deepEqual(getProviderBlockers("ollama", localOnly, false), []);
+  const blockers = getRunBlockers(
+    mergeConfig(localOnly, { providers: { active: "opencode-zen" } }),
+    { apiKeyConfigured: true, helperReady: true },
+  );
+  assert.equal(blockers[0]?.code, "local_only");
+});
+
+test("host: without a vault, API keys stay in memory and are never echoed or logged", async () => {
   const configPath = testConfigPath();
   const emitted: unknown[] = [];
   const host = new AgentHost({
@@ -201,7 +245,7 @@ test("host: session API keys are never persisted, echoed in state, or logged", a
     emit: (_channel: HostChannel, payload) => emitted.push(payload),
   });
   const secret = "sk-session-only-secret-123";
-  const setResult = host.setApiKey("opencode-zen", secret);
+  const setResult = await host.setApiKey("opencode-zen", secret);
   assert.equal(setResult.ok, true);
   const provider = host.getState().providers.find((item) => item.id === "opencode-zen");
   assert.equal(provider?.apiKeyConfigured, true);
@@ -213,11 +257,11 @@ test("host: session API keys are never persisted, echoed in state, or logged", a
   assert.equal(existsSync(configPath), true);
   assert.equal(readFileSync(configPath, "utf8").includes(secret), false);
 
-  assert.equal(host.setApiKey("unknown-profile", "x").ok, false);
-  assert.equal(host.setApiKey("opencode-zen", "   ").ok, false);
-  assert.equal(host.setApiKey("opencode-zen", 42).ok, false);
+  assert.equal((await host.setApiKey("unknown-profile", "x")).ok, false);
+  assert.equal((await host.setApiKey("opencode-zen", "   ")).ok, false);
+  assert.equal((await host.setApiKey("opencode-zen", 42)).ok, false);
 
-  const cleared = host.clearApiKey("opencode-zen");
+  const cleared = await host.clearApiKey("opencode-zen");
   assert.equal(cleared.ok, true);
   assert.equal(
     host.getState().providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
@@ -264,7 +308,7 @@ test("host: cloud run is blocked until consent and key are present", async () =>
   assert.equal(noKey.accepted, false);
   assert.equal(noKey.accepted === false && noKey.code, "missing_api_key");
 
-  host.setApiKey("opencode-zen", "sk-test-key");
+  await host.setApiKey("opencode-zen", "sk-test-key");
   assert.equal(host.run("   ").accepted, false);
   assert.equal(host.run("x".repeat(4001)).accepted === false, true);
   host.dispose();
@@ -290,7 +334,7 @@ test("host: dry-run session streams events, redacts typed text, executes zero re
     ),
   });
   host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
-  host.setApiKey("opencode-zen", "sk-test-key");
+  await host.setApiKey("opencode-zen", "sk-test-key");
   const accepted = host.run("type hello");
   assert.deepEqual(accepted, { accepted: true });
   await waitFor(() => events.some((event) => event.type === "finished"));
@@ -327,7 +371,7 @@ test("host: approval-required actions halt until approved, and denial blocks", a
     providerFactory: scriptedFactory('{"action":"launch_app","name":"notepad"}\n{"action":"done","message":"opened"}\n'),
   });
   host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
-  host.setApiKey("opencode-zen", "sk-test-key");
+  await host.setApiKey("opencode-zen", "sk-test-key");
   assert.deepEqual(host.run("open notepad"), { accepted: true });
   await waitFor(() => events.some((event) => event.type === "approval_request"));
   const request = events.find((event) => event.type === "approval_request");
@@ -390,7 +434,7 @@ test("host: kill switch aborts an active run and can be re-armed", async () => {
   assert.equal(host.getState().killSwitch.armed, true);
 
   host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
-  host.setApiKey("opencode-zen", "sk-test-key");
+  await host.setApiKey("opencode-zen", "sk-test-key");
   assert.deepEqual(host.run("wait forever"), { accepted: true });
   await waitFor(() => events.some((event) => event.type === "session"));
   fake.fire({ type: "kill_switch", ts: 123456 });
@@ -432,7 +476,7 @@ test("host: config safety rule overrides reach the session safety gate", async (
     privacy: { providerConsent: { "opencode-zen": true } },
     safety: { rules: { launch_app: "allow" } },
   });
-  host.setApiKey("opencode-zen", "sk-test-key");
+  await host.setApiKey("opencode-zen", "sk-test-key");
   assert.deepEqual(host.run("open notepad"), { accepted: true });
   await waitFor(() => events.some((event) => event.type === "finished"));
   let finished = events.find((event) => event.type === "finished");
@@ -479,7 +523,7 @@ test("host: input modes require an armed helper and execute through it once arme
     agent: { mode: "drive" },
     privacy: { providerConsent: { "opencode-zen": true } },
   });
-  host.setApiKey("opencode-zen", "sk-test-key");
+  await host.setApiKey("opencode-zen", "sk-test-key");
   fake.fire({ type: "kill_switch", ts: 777 });
   assert.equal(host.getState().killSwitch.armed, false);
   const blocked = host.run("click");
@@ -496,5 +540,199 @@ test("host: input modes require an armed helper and execute through it once arme
   assert.equal(finished.status, "done");
   assert.equal(finished.executed, 2);
   await waitFor(() => fake.inputCalls() === 1 && host.getState().agent.running === false);
+  host.dispose();
+});
+
+test("host: secure-field probe blocks typing in drive mode and never leaks the text", async () => {
+  const configPath = testConfigPath();
+  const fake = fakeHelper({ secure: true });
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory(
+      '{"action":"type","text":"super-secret-password"}\n{"action":"done"}\n',
+    ),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("type the password"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "blocked");
+  assert.equal(finished.executed, 0);
+  const blocked = events.find(
+    (event) => event.type === "session" && event.event.type === "blocked",
+  );
+  assert.ok(blocked && blocked.type === "session" && blocked.event.type === "blocked");
+  assert.equal(blocked.event.reason, "safety_denied");
+  assert.equal(fake.probeCalls(), 1);
+  assert.equal(fake.inputCalls(), 0);
+  assert.equal(JSON.stringify(events).includes("super-secret-password"), false);
+  await waitFor(() => host.getState().agent.running === false);
+  host.dispose();
+});
+
+test("host: API keys persist only through the encrypted vault and reload on restart", async () => {
+  const configPath = testConfigPath();
+  const vaultPath = join(dirname(configPath), "vault.bin");
+  const cipher = createTestCipher();
+  const emitted: unknown[] = [];
+  const secret = "sk-vaulted-secret-456";
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    vault: new FileSecretVault(vaultPath, cipher),
+    emit: (_channel: HostChannel, payload: unknown) => emitted.push(payload),
+  });
+  await host.start();
+  assert.equal(host.getState().vault.persistent, true);
+  assert.equal(host.getState().vault.error, undefined);
+  assert.equal((await host.setApiKey("opencode-zen", secret)).ok, true);
+  assert.equal(
+    host.getState().providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
+    true,
+  );
+  assert.equal(JSON.stringify(host.getState()).includes(secret), false);
+  assert.equal(JSON.stringify(emitted).includes(secret), false);
+  assert.equal(existsSync(configPath), false);
+  const raw = readFileSync(vaultPath, "utf8");
+  assert.equal(raw.includes(secret), false);
+  assert.equal(raw.includes("opencode-zen"), false);
+  host.dispose();
+
+  const events: AgentEventView[] = [];
+  let sawKey: string | undefined;
+  const reopened = new AgentHost({
+    configPath,
+    helper: null,
+    vault: new FileSecretVault(vaultPath, cipher),
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"done","message":"ok"}\n', (input) => {
+      sawKey = input.apiKey;
+    }),
+  });
+  await reopened.start();
+  assert.equal(
+    reopened.getState().providers.find((item) => item.id === "opencode-zen")
+      ?.apiKeyConfigured,
+    true,
+  );
+  assert.equal(reopened.getState().vault.error, undefined);
+  reopened.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  assert.deepEqual(reopened.run("say ok"), { accepted: true });
+  assert.equal(sawKey, secret);
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  await waitFor(() => reopened.getState().agent.running === false);
+
+  assert.equal((await reopened.clearApiKey("opencode-zen")).ok, true);
+  assert.equal(readFileSync(vaultPath, "utf8").includes(secret), false);
+  reopened.dispose();
+
+  const third = new AgentHost({
+    configPath,
+    helper: null,
+    vault: new FileSecretVault(vaultPath, cipher),
+  });
+  await third.start();
+  assert.equal(
+    third.getState().providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
+    false,
+  );
+  third.dispose();
+});
+
+test("host: vault failures surface an error and never fall back to plaintext", async () => {
+  const configPath = testConfigPath();
+  const vaultPath = join(dirname(configPath), "vault.bin");
+  writeFileSync(vaultPath, "{corrupt vault", "utf8");
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    vault: new FileSecretVault(vaultPath, createTestCipher()),
+  });
+  await host.start();
+  const state = host.getState();
+  assert.equal(state.vault.persistent, true);
+  assert.ok(state.vault.error && state.vault.error.length > 0);
+  const secret = "sk-must-not-land-on-disk";
+  const result = await host.setApiKey("opencode-zen", secret);
+  assert.equal(result.ok, false);
+  assert.equal(
+    host.getState().providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
+    false,
+  );
+  assert.equal(readFileSync(vaultPath, "utf8").includes(secret), false);
+  assert.equal(JSON.stringify(host.getState()).includes(secret), false);
+  host.dispose();
+
+  // A cipher that cannot encrypt fails closed on save.
+  const failConfig = testConfigPath();
+  const failVault = join(dirname(failConfig), "vault.bin");
+  const failing: VaultCipher = {
+    encrypt: () => {
+      throw new Error("DPAPI unavailable");
+    },
+    decrypt: () => {
+      throw new Error("unused");
+    },
+  };
+  const blocked = new AgentHost({
+    configPath: failConfig,
+    helper: null,
+    vault: new FileSecretVault(failVault, failing),
+  });
+  await blocked.start();
+  const failedSet = await blocked.setApiKey("opencode-zen", "sk-fail-closed");
+  assert.equal(failedSet.ok, false);
+  assert.equal(
+    blocked.getState().providers.find((item) => item.id === "opencode-zen")
+      ?.apiKeyConfigured,
+    false,
+  );
+  assert.equal(existsSync(failVault), false);
+  assert.equal(JSON.stringify(blocked.getState()).includes("sk-fail-closed"), false);
+  blocked.dispose();
+});
+
+test("host: local-only mode blocks cloud runs but allows the loopback profile", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  let factoryCalls = 0;
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"done","message":"local"}\n', () => factoryCalls++),
+  });
+  host.updateConfig({
+    privacy: { localOnly: true, providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  const blocked = host.run("open notepad");
+  assert.equal(blocked.accepted, false);
+  assert.equal(blocked.accepted === false && blocked.code, "local_only");
+  assert.equal(factoryCalls, 0);
+
+  host.updateConfig({ providers: { active: "ollama" } });
+  assert.deepEqual(host.run("hello locally"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  assert.equal(factoryCalls, 1);
+  await waitFor(() => host.getState().agent.running === false);
   host.dispose();
 });

@@ -186,6 +186,8 @@ internal static class Program
                 return FocusWindow(payload);
             case "launch_app":
                 return LaunchApp(payload);
+            case "probe_secure_field":
+                return ProbeSecureField();
             default:
                 throw new HelperException("unknown_command", $"Unknown command: {command}");
         }
@@ -981,6 +983,147 @@ internal static class Program
         return new { launched = process != null, pid = process?.Id };
     }
 
+    // ---------- Secure-field probe ----------
+
+    private const int GWL_STYLE = -16;
+    private const long ES_PASSWORD = 0x0020L;
+    private const int UIA_IsPasswordPropertyId = 30019;
+    private const string UiaClsid = "ff48dba4-60ef-4201-aa87-54103eef594e";
+    private static readonly object UiaGate = new();
+    private static IUIAutomation? _uia;
+
+    private readonly record struct UiaProbe(bool Available, bool IsPassword, bool TimedOut);
+
+    // Read-only probe of the currently focused control. Win32 Edit/RichEdit
+    // controls are checked via ES_PASSWORD; everything else (browsers,
+    // Electron, WinUI) falls back to UI Automation's IsPassword property.
+    private static object ProbeSecureField()
+    {
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero)
+            return new { secure = false, method = "none", className = string.Empty, hwnd = "0" };
+
+        IntPtr focused = GetFocusedControl(foreground);
+        IntPtr target = focused != IntPtr.Zero ? focused : foreground;
+        string className = GetWindowClassName(target);
+        string handle = "0x" + target.ToInt64().ToString("X");
+
+        if (IsWin32PasswordControl(target, className))
+            return new { secure = true, method = "win32", className, hwnd = handle };
+
+        UiaProbe uia = QueryUiaPassword();
+        if (uia.TimedOut)
+            return new { secure = true, method = "uia_timeout", className, hwnd = handle };
+        if (uia.IsPassword)
+            return new { secure = true, method = "uia", className, hwnd = handle };
+        return new
+        {
+            secure = false,
+            method = uia.Available ? "win32+uia" : "win32",
+            className,
+            hwnd = handle,
+        };
+    }
+
+    private static IntPtr GetFocusedControl(IntPtr foreground)
+    {
+        uint threadId = GetWindowThreadProcessId(foreground, out _);
+        if (threadId == 0) return IntPtr.Zero;
+        GUITHREADINFO info = new() { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        if (!GetGUIThreadInfo(threadId, ref info)) return IntPtr.Zero;
+        return info.hwndFocus != IntPtr.Zero ? info.hwndFocus : IntPtr.Zero;
+    }
+
+    private static string GetWindowClassName(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return string.Empty;
+        StringBuilder builder = new(256);
+        int length = GetClassNameW(hwnd, builder, builder.Capacity);
+        return length > 0 ? builder.ToString(0, length) : string.Empty;
+    }
+
+    private static bool IsWin32PasswordControl(IntPtr hwnd, string className)
+    {
+        if (hwnd == IntPtr.Zero || className.Length == 0) return false;
+        bool editLike = className.Equals("Edit", StringComparison.OrdinalIgnoreCase) ||
+            className.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase);
+        if (!editLike) return false;
+        long style = unchecked((uint)GetWindowLongW(hwnd, GWL_STYLE));
+        return (style & ES_PASSWORD) != 0;
+    }
+
+    private static UiaProbe QueryUiaPassword()
+    {
+        try
+        {
+            Task<UiaProbe> task = Task.Run(() =>
+            {
+                lock (UiaGate)
+                {
+                    try
+                    {
+                        IUIAutomation? uia = GetUia();
+                        if (uia is null) return new UiaProbe(false, false, false);
+                        int hr = uia.GetFocusedElement(out IUIAutomationElement? focused);
+                        if (hr < 0 || focused is null) return new UiaProbe(true, false, false);
+                        try
+                        {
+                            hr = focused.GetCurrentPropertyValue(UIA_IsPasswordPropertyId, out object? value);
+                            if (hr < 0) return new UiaProbe(true, false, false);
+                            return new UiaProbe(true, IsTrueVariant(value), false);
+                        }
+                        finally
+                        {
+                            if (Marshal.IsComObject(focused)) Marshal.ReleaseComObject(focused);
+                        }
+                    }
+                    catch
+                    {
+                        return new UiaProbe(false, false, false);
+                    }
+                }
+            });
+            if (!task.Wait(400)) return new UiaProbe(true, false, true);
+            return task.Result;
+        }
+        catch
+        {
+            return new UiaProbe(false, false, false);
+        }
+    }
+
+    private static IUIAutomation? GetUia()
+    {
+        if (_uia is not null) return _uia;
+        try
+        {
+            Type? type = Type.GetTypeFromCLSID(new Guid(UiaClsid));
+            if (type is null) return null;
+            _uia = Activator.CreateInstance(type) as IUIAutomation;
+        }
+        catch
+        {
+            _uia = null;
+        }
+        return _uia;
+    }
+
+    private static bool IsTrueVariant(object? value)
+    {
+        return value switch
+        {
+            bool flag => flag,
+            short s => s != 0,
+            int i => i != 0,
+            long l => l != 0,
+            sbyte sb => sb != 0,
+            byte b => b != 0,
+            ushort us => us != 0,
+            uint ui => ui != 0,
+            _ => false,
+        };
+    }
+
     // ---------- JSON helpers ----------
 
     private static string RequiredString(JsonElement obj, string name, bool allowEmpty = false)
@@ -1125,6 +1268,53 @@ internal static class Program
         public uint[] bmiColors;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int left;
+        public int top;
+        public int right;
+        public int bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GUITHREADINFO
+    {
+        public uint cbSize;
+        public uint flags;
+        public IntPtr hwndActive;
+        public IntPtr hwndFocus;
+        public IntPtr hwndCapture;
+        public IntPtr hwndMenuOwner;
+        public IntPtr hwndMoveSize;
+        public IntPtr hwndCaret;
+        public RECT rcCaret;
+    }
+
+    [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomation
+    {
+        [PreserveSig] int CompareElements(IntPtr first, IntPtr second, out int areSame);
+        [PreserveSig] int CompareRuntimeIds(IntPtr first, IntPtr second, out int areSame);
+        [PreserveSig] int GetRootElement(out IUIAutomationElement? root);
+        [PreserveSig] int ElementFromHandle(IntPtr hwnd, out IUIAutomationElement? element);
+        [PreserveSig] int ElementFromPoint(POINT pt, out IUIAutomationElement? element);
+        [PreserveSig] int GetFocusedElement(out IUIAutomationElement? element);
+    }
+
+    [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationElement
+    {
+        [PreserveSig] int SetFocus();
+        [PreserveSig] int GetRuntimeId(out IntPtr runtimeId);
+        [PreserveSig] int FindFirst(int scope, IntPtr condition, out IUIAutomationElement? found);
+        [PreserveSig] int FindAll(int scope, IntPtr condition, out IntPtr found);
+        [PreserveSig] int FindFirstBuildCache(int scope, IntPtr condition, IntPtr cacheRequest, out IUIAutomationElement? found);
+        [PreserveSig] int FindAllBuildCache(int scope, IntPtr condition, IntPtr cacheRequest, out IntPtr found);
+        [PreserveSig] int BuildUpdatedCache(IntPtr cacheRequest, out IUIAutomationElement? updated);
+        [PreserveSig] int GetCurrentPropertyValue(int propertyId, [MarshalAs(UnmanagedType.Struct)] out object? retVal);
+    }
+
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -1186,6 +1376,21 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
     [DllImport("gdi32.dll")]
     private static extern IntPtr CreateCompatibleDC(IntPtr hdc);

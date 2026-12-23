@@ -106,6 +106,23 @@ test("helper falls back to GDI capture when DXGI is disabled", { skip: !hasHelpe
   }
 });
 
+test("helper probe_secure_field reports a structured read-only result", { skip: !hasHelper }, async () => {
+  const client = new NativeHelperClient({ dryRun: true, noHook: true });
+  try {
+    await client.start();
+    const probe = await client.probeSecureField();
+    assert.equal(typeof probe.secure, "boolean");
+    assert.equal(typeof probe.className, "string");
+    assert.equal(typeof probe.hwnd, "string");
+    assert.ok(
+      ["win32", "win32+uia", "uia", "uia_timeout", "none"].includes(probe.method),
+      `unexpected method ${probe.method}`,
+    );
+  } finally {
+    client.stop();
+  }
+});
+
 test("helper rejects requests with the wrong token", { skip: !hasHelper }, async () => {
   const child = spawn(helperPath, ["--dry-run", "--no-hook"], {
     env: { ...process.env, SKYFALL_HELPER_TOKEN: "correct-token" },

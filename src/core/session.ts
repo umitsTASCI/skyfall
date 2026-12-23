@@ -48,6 +48,9 @@ export interface SessionOptions {
   maxSteps?: number;
   maxTurns?: number;
   approve?: (action: Action) => Promise<boolean>;
+  // Re-checks the focused control right before typing, key presses or
+  // hotkeys so a password field focused mid-task still blocks input.
+  probeSecureField?: () => Promise<boolean> | boolean;
   onEvent?: (event: SessionEvent) => void;
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -212,9 +215,19 @@ export class AgentSession {
   private async handleAction(action: Action, context: HandlerContext): Promise<Outcome> {
     context.nextStep();
     const world = context.getWorld();
-    const decision = this.safety.evaluate(action, {
-      secureField: world?.secureField === true,
-    });
+    let secureField = world?.secureField === true;
+    if (
+      this.options.probeSecureField &&
+      (action.action === "type" || action.action === "press" || action.action === "hotkey")
+    ) {
+      try {
+        if ((await this.options.probeSecureField()) === true) secureField = true;
+      } catch {
+        // Fail closed for input-injecting modes; dry-run never touches the desktop.
+        if (!this.dryRun) secureField = true;
+      }
+    }
+    const decision = this.safety.evaluate(action, { secureField });
     const record: ActionRecord = { action: redactAction(action), decision, executed: false };
 
     if (decision === "deny") {

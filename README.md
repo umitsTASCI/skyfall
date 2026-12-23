@@ -2,12 +2,14 @@
 
 Local-first, model-agnostic voice and screen desktop agent for Windows.
 
-> Status: **P0 foundation complete.** The Electron shell (floating console plus a
-> 12-tab settings drawer), `AgentHost` runtime, policy/safety gate, session-only
-> credentials, OpenAI-compatible provider adapter, core protocol/state/session
-> loop and the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill
-> switch) are implemented and verified. 68 tests pass, the electron smoke test
-> passes, and DXGI capture sustains ~60 FPS at 960×540.
+> Status: **P1 in progress.** Everything from P0 is implemented and verified,
+> plus the encrypted DPAPI credential vault (`vault.bin`), local-only mode and
+> live secure-field probing before text/key input. The Electron shell (floating
+> console plus a 12-tab settings drawer), `AgentHost` runtime, policy/safety
+> gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
+> the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
+> covered by 80 passing tests; the Electron smoke test passes and DXGI capture
+> sustains ~60 FPS at 960×540.
 
 ## Requirements
 
@@ -30,7 +32,9 @@ npm start
 
 `npm start` opens the Skyfall window in **Dry run** mode. Cloud providers stay
 blocked until their per-provider consent is enabled, an allowlisted endpoint is
-configured, and a session API key is entered for that provider.
+configured, and an API key is entered for that provider. When Windows DPAPI is
+available the key is stored in the encrypted vault (`vault.bin`); otherwise it
+stays in memory for the session and the UI says so.
 
 ## Commands
 
@@ -39,7 +43,7 @@ configured, and a session API key is entered for that provider.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (68 tests) |
+| `npm test` | Runs all Node tests (80 tests) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
 | `node src/native/bench-capture.ts 0.5 120` | Benchmarks capture at 0.5 scale (960×540 from 1920×1080) |
@@ -73,8 +77,11 @@ user's `%LOCALAPPDATA%\Skyfall\config.json`.
 Run admission is decided locally in `src/desktop/policy.ts`, before any model
 call:
 
+- With `privacy.localOnly` enabled, every non-loopback provider is blocked with
+  code `local_only` and frame egress is denied regardless of consent; loopback
+  profiles such as Ollama (`127.0.0.1:11434`) still work.
 - Cloud providers require `privacy.providerConsent[id] === true`; `opencode-zen`
-  and `deepseek` presets also require a session API key.
+  and `deepseek` presets also require an API key.
 - A profile counts as local only when `local === true` **and** its URL host is
   loopback (`localhost`, `127.0.0.1`, `::1`, `*.localhost`). A local profile
   pointed at a remote host is treated as cloud.
@@ -85,12 +92,19 @@ call:
 - Frames may only be sent to a provider when the profile's
   `consentToSendFrames` is true and, for cloud providers, both
   `privacy.shareFramesWithCloud` and provider consent are true.
-- API keys live in memory for the session only; they are never persisted,
-  returned in state, or logged. Typed text is redacted in logs and in approval
-  prompts.
+- API keys are stored in an encrypted vault at `<config dir>/vault.bin` using
+  Electron `safeStorage` async API (Windows DPAPI), written atomically with
+  `0o600` permissions and an envelope (`format: "skyfall-vault"`, `alg:
+  "safeStorage"`). If OS encryption is unavailable or the vault cannot be
+  read/written, the failure is surfaced and the host fails closed; there is no
+  plaintext fallback. Without a vault, keys stay in memory for the session.
+  Keys are never returned in state, events, config exports or logs. Typed text
+  is redacted in logs and in approval prompts.
 - Every action passes `SafetyGate` with per-action rules (`allow`/`ask`/`deny`);
   protected system shortcuts are always forced to `ask`. `state.secureField`
-  blocks `type`/`press`/`hotkey`.
+  blocks `type`/`press`/`hotkey`, and the host also queries the native
+  `probe_secure_field` command right before text/key input, failing closed in
+  input modes if the probe is unavailable.
 - After a kill-switch event the active run is aborted, pending approvals are
   cancelled, and the UI shows the disarmed state.
 - Telemetry is hard-locked off in config (`privacy.telemetry === false`).
@@ -108,7 +122,10 @@ environment variables are restricted to an allowlist.
 - **Input:** `SendInput` mouse/keyboard/Unicode; `dry-run` never injects input;
   `no-hook` disables the Esc×2 keyboard kill switch for smoke/tests.
 - **Control commands:** `ping`, `arm`, `status`, `input`, `capture`,
-  `bench_capture`, `focus_window`, `launch_app`.
+  `bench_capture`, `focus_window`, `launch_app`, `probe_secure_field`.
+- **Secure-field probe:** read-only check of the focused control — Win32
+  `Edit`/`RichEdit` via `ES_PASSWORD`, otherwise UI Automation `IsPassword`
+  with a bounded timeout that fails secure.
 - **Kill switch:** global low-level keyboard hook; double Esc emits
   `kill_switch` and disarms until `arm`.
 - **Measured capture throughput:** `bench-capture.ts 0.5 120` recorded
@@ -131,6 +148,7 @@ src/
   capture/ring-buffer.ts       In-memory frame ring buffer
   config/schema.ts             Typed settings schema, defaults, validation
   config/store.ts              Atomic JSON config load/save (user profile dir)
+  config/vault.ts              Encrypted per-provider API key vault (DPAPI)
   providers/                   OpenAI-compatible streaming adapter + prompt
   native/helper-client.ts      Stdio JSON-lines helper client
   native/executor.ts           Native action executor over the helper
@@ -145,7 +163,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (68)
+test/                          Node test runner tests (80)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -189,8 +207,10 @@ are passed at runtime and never written into config exports or logs.
 ## Privacy defaults
 
 - Zero telemetry; crash reports off; both hard-locked in the schema.
-- Config and future local data live under `%LOCALAPPDATA%\Skyfall`
-  (`config.json` today).
+- Config and local data live under `%LOCALAPPDATA%\Skyfall` (`config.json`,
+  encrypted `vault.bin` today).
+- Local-only mode (`privacy.localOnly`) blocks all cloud providers and frame
+  egress; loopback profiles still work.
 - Frames stay in a memory ring buffer; persistent frame storage is opt-in and
   off by default.
 - Typed text is not logged; only length/kind.
@@ -199,11 +219,9 @@ are passed at runtime and never written into config exports or logs.
 
 ## Not yet implemented (next milestones)
 
-- Encrypted SQLite/vault (SQLCipher/DPAPI) and Windows Credential Manager for
-  keys, plus real secure-field detection.
 - Live perception worker wiring capture, OCR/SoM and voice into the session loop
-  at 45–60 FPS, with local-only mode.
-- Provider capability tests, automatic fallback, MCP/CLI with bearer auth and
+  at 45–60 FPS.
+- Provider capability tests and automatic fallback, MCP/CLI with bearer auth and
   localhost binding, onboarding, installer/signing and CI egress tests.
 
 ## Attribution

@@ -78,6 +78,7 @@ export interface SkyfallConfig {
     approvalTimeoutMs: number;
   };
   privacy: {
+    localOnly: boolean;
     telemetry: boolean;
     crashReports: boolean;
     providerConsent: Record<string, boolean>;
@@ -205,6 +206,7 @@ export function createDefaultConfig(): SkyfallConfig {
       approvalTimeoutMs: 60000,
     },
     privacy: {
+      localOnly: false,
       telemetry: false,
       crashReports: false,
       providerConsent: {
@@ -342,6 +344,7 @@ const CONFIG_SPEC = obj({
     approvalTimeoutMs: num(1000, 600000, true),
   }),
   privacy: obj({
+    localOnly: bool(),
     telemetry: bool(),
     crashReports: bool(),
     providerConsent: { kind: "record", values: bool() },
@@ -549,7 +552,7 @@ export function stripUrlCredentials(raw: string): string {
   }
 }
 
-// API keys are never part of config (they live in Windows Credential Manager).
+// API keys are never part of config (they live in the DPAPI-encrypted vault).
 // Exported config still strips credentials embedded in proxy URLs.
 export function exportConfig(config: SkyfallConfig): SkyfallConfig {
   const copy = mergeClone(config) as SkyfallConfig;

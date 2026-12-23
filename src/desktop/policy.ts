@@ -63,6 +63,12 @@ export function getProviderBlockers(
     return blockers;
   }
   const local = isLocalProfile(profile);
+  if (!local && config.privacy.localOnly) {
+    blockers.push({
+      code: "local_only",
+      message: "Local-only mode is enabled; cloud providers are disabled.",
+    });
+  }
   if (!local && config.privacy.providerConsent[id] !== true) {
     blockers.push({
       code: "consent_required",
@@ -72,7 +78,7 @@ export function getProviderBlockers(
   if (providerRequiresKey(profile, local) && !apiKeyConfigured) {
     blockers.push({
       code: "missing_api_key",
-      message: "Add a session API key for this provider.",
+      message: "Add an API key for this provider.",
     });
   }
   if (config.network.allowlistOnly && !hostAllowed(url.hostname, config.network.allowedHosts)) {
@@ -109,6 +115,7 @@ export function canSendFramesToProvider(id: string, config: SkyfallConfig): bool
   if (!profile) return false;
   if (profile.consentToSendFrames !== true) return false;
   if (isLocalProfile(profile)) return true;
+  if (config.privacy.localOnly) return false;
   if (config.privacy.shareFramesWithCloud !== true) return false;
   return config.privacy.providerConsent[id] === true;
 }

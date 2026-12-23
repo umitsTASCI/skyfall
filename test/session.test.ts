@@ -143,6 +143,77 @@ test("custom safety gate rules deny clicks", async () => {
   assert.equal(executor.executed.length, 0);
 });
 
+test("probeSecureField blocks input right before execution even when the world looks safe", async () => {
+  const provider = new ScriptedProvider(
+    '{"action":"type","text":"hunter2-secret"}\n{"action":"press","key":"enter"}\n{"action":"hotkey","keys":["ctrl","v"]}\n{"action":"move","x":1,"y":2}\n',
+  );
+  const executor = new DryRunExecutor();
+  const events: SessionEvent[] = [];
+  let probes = 0;
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "drive",
+    getWorld: () => world(),
+    probeSecureField: async () => {
+      probes++;
+      return true;
+    },
+    onEvent: (event) => events.push(event),
+  }).run("type");
+  assert.equal(result.status, "blocked");
+  assert.equal(probes, 1);
+  assert.equal(result.records[0]?.decision, "deny");
+  assert.equal(result.records[0]?.note, "safety_denied");
+  assert.equal(executor.executed.length, 0);
+  assert.equal(JSON.stringify(events).includes("hunter2-secret"), false);
+});
+
+test("probeSecureField failures fail closed for input modes but not dry-run", async () => {
+  const executor = new DryRunExecutor();
+  const live = await new AgentSession({
+    provider: new ScriptedProvider('{"action":"type","text":"secret-value"}\n{"action":"done"}\n'),
+    executor,
+    mode: "drive",
+    probeSecureField: async () => {
+      throw new Error("helper unavailable");
+    },
+  }).run("type");
+  assert.equal(live.status, "blocked");
+  assert.equal(executor.executed.length, 0);
+
+  const dry = await new AgentSession({
+    provider: new ScriptedProvider('{"action":"type","text":"secret-value"}\n{"action":"done"}\n'),
+    executor,
+    mode: "dry_run",
+    probeSecureField: async () => {
+      throw new Error("helper unavailable");
+    },
+  }).run("type");
+  assert.equal(dry.status, "done");
+  assert.equal(executor.executed.length, 1);
+});
+
+test("probeSecureField is only consulted for text and key input", async () => {
+  const provider = new ScriptedProvider(
+    '{"action":"move","x":1,"y":2}\n{"action":"click","x":3,"y":4}\n{"action":"scroll","direction":"down","amount":1,"at":{"x":1,"y":1}}\n{"action":"type","text":"ok"}\n{"action":"done"}\n',
+  );
+  const executor = new DryRunExecutor();
+  let probes = 0;
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "drive",
+    probeSecureField: async () => {
+      probes++;
+      return false;
+    },
+  }).run("act");
+  assert.equal(result.status, "done");
+  assert.equal(probes, 1);
+  assert.equal(executor.executed.length, 4);
+});
+
 test("unknown target ids fail safely without executing a click", async () => {
   const provider = new ScriptedProvider('{"action":"click","id":"e9"}\n');
   const executor = new DryRunExecutor();

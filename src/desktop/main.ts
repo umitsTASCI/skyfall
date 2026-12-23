@@ -1,11 +1,19 @@
-import { app, BrowserWindow, ipcMain, protocol, type IpcMainInvokeEvent } from "electron";
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  protocol,
+  safeStorage,
+  type IpcMainInvokeEvent,
+} from "electron";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultConfigPath } from "../config/store.ts";
+import { FileSecretVault, type VaultCipher } from "../config/vault.ts";
 import type { AgentEventView, HostChannel, HostState } from "./bridge.ts";
 import { AgentHost } from "./host.ts";
 
@@ -112,15 +120,15 @@ function registerIpc(): void {
     assertSender(event);
     return host?.updateConfig(patch) ?? { ok: false, errors: ["Host not ready."] };
   });
-  ipcMain.handle("skyfall:set-api-key", (event, providerId: unknown, key: unknown) => {
+  ipcMain.handle("skyfall:set-api-key", async (event, providerId: unknown, key: unknown) => {
     assertSender(event);
-    return (
-      host?.setApiKey(providerId, key) ?? { ok: false, errors: ["Host not ready."] }
-    );
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.setApiKey(providerId, key);
   });
-  ipcMain.handle("skyfall:clear-api-key", (event, providerId: unknown) => {
+  ipcMain.handle("skyfall:clear-api-key", async (event, providerId: unknown) => {
     assertSender(event);
-    return host?.clearApiKey(providerId) ?? { ok: false, errors: ["Host not ready."] };
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.clearApiKey(providerId);
   });
   ipcMain.handle("skyfall:run", (event, task: unknown) => {
     assertSender(event);
@@ -308,12 +316,14 @@ async function finishSmoke(): Promise<void> {
   } catch (error) {
     rendererErrors.push(error instanceof Error ? error.message : "Smoke script failed.");
   }
+  const vaultOk = host ? await verifySmokeVault(host) : false;
   const base = smokeSummary();
   const summary = {
     ...base,
     bridgeOk,
     tabCount,
     title,
+    vaultOk,
   };
   const helperOk =
     base.helperRunning === true && base.helperDryRun === true && base.helperHookActive === false;
@@ -324,18 +334,71 @@ async function finishSmoke(): Promise<void> {
     base.configLoadError === null &&
     base.mode === "dry_run" &&
     base.telemetry === false &&
-    helperOk;
+    helperOk &&
+    vaultOk;
   const line = `${ok ? "SKYFALL_SMOKE_OK" : "SKYFALL_SMOKE_FAIL"} ${JSON.stringify(summary)}\n`;
   process.stdout.write(line, () => app.exit(ok ? 0 : 1));
   setTimeout(() => app.exit(ok ? 0 : 1), 1500).unref();
 }
 
-function startHost(): AgentHost {
+async function createVault(configPath: string): Promise<FileSecretVault | null> {
+  try {
+    if (!(await safeStorage.isAsyncEncryptionAvailable())) return null;
+    const cipher: VaultCipher = {
+      encrypt: async (plaintext) =>
+        (await safeStorage.encryptStringAsync(plaintext)).toString("base64"),
+      decrypt: async (encoded) => {
+        const decrypted = await safeStorage.decryptStringAsync(
+          Buffer.from(encoded, "base64"),
+        );
+        return decrypted.result;
+      },
+    };
+    return new FileSecretVault(join(dirname(configPath), "vault.bin"), cipher);
+  } catch {
+    // No weak fallback: without OS-backed encryption keys stay session-only.
+    return null;
+  }
+}
+
+async function verifySmokeVault(smokeHost: AgentHost): Promise<boolean> {
+  const state = smokeHost.getState();
+  if (state.vault.persistent !== true) return false;
+  const providerId = "opencode-zen";
+  const dummy = "skyfall-smoke-dummy-key-not-a-secret";
+  const saved = await smokeHost.setApiKey(providerId, dummy);
+  if (!saved.ok) return false;
+  let atRestOk = false;
+  try {
+    const vaultPath = join(dirname(state.configPath), "vault.bin");
+    if (existsSync(vaultPath)) {
+      const raw = readFileSync(vaultPath, "utf8");
+      const configured =
+        smokeHost.getState().providers.find((item) => item.id === providerId)
+          ?.apiKeyConfigured === true;
+      atRestOk =
+        raw.length > 0 &&
+        !raw.includes(dummy) &&
+        !raw.includes(providerId) &&
+        configured;
+    }
+  } catch {
+    atRestOk = false;
+  }
+  const cleared = await smokeHost.clearApiKey(providerId);
+  const clearedState =
+    smokeHost.getState().providers.find((item) => item.id === providerId)
+      ?.apiKeyConfigured === false;
+  return atRestOk && cleared.ok && clearedState;
+}
+
+async function startHost(): Promise<AgentHost> {
   const configPath = SMOKE
     ? join(tmpdir(), "skyfall-smoke", randomUUID(), "config.json")
     : defaultConfigPath();
   const instance = new AgentHost({
     configPath,
+    vault: await createVault(configPath),
     appVersion: resolveAppVersion(),
     helperOptions: SMOKE ? { dryRun: true, noHook: true } : undefined,
     emit: emitToRenderer,
@@ -356,11 +419,11 @@ if (!gotLock) {
     win.focus();
   });
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
     app.setAppUserModelId("com.skyfall.desktop");
     registerProtocol();
     registerIpc();
-    host = startHost();
+    host = await startHost();
     mainWindow = createWindow();
 
     if (SMOKE) {

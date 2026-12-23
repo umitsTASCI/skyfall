@@ -62,6 +62,7 @@ const settingsTabs = byId<HTMLElement>("settings-tabs");
 const settingsPanel = byId<HTMLDivElement>("settings-panel");
 const configPath = byId<HTMLParagraphElement>("config-path");
 const saveStatus = byId<HTMLSpanElement>("save-status");
+const keyStorageNote = byId<HTMLSpanElement>("key-storage-note");
 const confirmModal = byId<HTMLDivElement>("confirm-modal");
 const confirmTitle = byId<HTMLHeadingElement>("confirm-title");
 const confirmText = byId<HTMLParagraphElement>("confirm-text");
@@ -424,7 +425,14 @@ function renderRail(): void {
       h("div", "rail-main", `${active.id} · ${active.model}`),
       h("div", "rail-sub mono", active.baseUrl),
       kv("İzin", active.consentRequired ? (active.consentGiven ? "verildi" : "gerekli") : "yerel (gerekmez)"),
-      kv("API anahtarı", active.apiKeyConfigured ? "oturumda tanımlı" : "tanımsız"),
+      kv(
+        "API anahtarı",
+        active.apiKeyConfigured
+          ? state.vault.persistent
+            ? "şifreli kasada"
+            : "oturumda"
+          : "tanımsız",
+      ),
       kv("Kare paylaşımı", active.framesAllowed ? "izinli" : "kapalı"),
     );
     if (active.blockers.length > 0) {
@@ -445,6 +453,7 @@ function renderRail(): void {
     kv("Yazılan metin", cfg.privacy.storeTypedText ? "depolanır" : "maskeli"),
     kv("Ekran görüntüsü", cfg.privacy.storeScreenshots ? "kaydedilir" : "RAM'de"),
     kv("Bulut ses", cfg.privacy.shareAudioWithCloud ? "açık" : "kapalı"),
+    kv("Yerel mod", cfg.privacy.localOnly ? "açık · yalnız loopback" : "kapalı"),
     kv("Sağlayıcı izni", `${consentCount}/${consentValues.length} açık`),
   );
 
@@ -503,6 +512,10 @@ function applyState(next: HostState): void {
     appendActivity("warn", "Ayar dosyası okunamadı; varsayılanlar kullanılıyor.", next.configLoadError);
   }
   configPath.textContent = next.configPath;
+  keyStorageNote.textContent = next.vault.persistent
+    ? "API anahtarları DPAPI ile şifrelenmiş yerel kasada tutulur."
+    : "Kasa kullanılamıyor: API anahtarları yalnızca oturum belleğinde tutulur.";
+  keyStorageNote.title = next.vault.error ?? "";
   renderAll();
   if (
     !next.killSwitch.armed &&
@@ -1105,7 +1118,8 @@ function buildProviderTab(panel: HTMLElement): void {
   ]);
 
   const keyGroup = h("section", "settings-group");
-  keyGroup.append(h("div", "settings-group-title", "OTURUM API ANAHTARI"));
+  keyGroup.append(h("div", "settings-group-title", "API ANAHTARI · DPAPI KASASI"));
+  const keyVaultAvailable = state?.vault.persistent === true;
   const keyField = h("div", "field field-wide");
   const keyInfo = h("div", "field-info");
   const keyLabel = h("span", "field-label", `${active.id} için API anahtarı`);
@@ -1114,7 +1128,9 @@ function buildProviderTab(panel: HTMLElement): void {
     h(
       "span",
       "field-help",
-      "Anahtar yalnızca bu oturumun belleğinde tutulur; diske, ayar dosyasına veya günlüklere yazılmaz. Uygulama kapanınca silinir.",
+      keyVaultAvailable
+        ? "Anahtar Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz, ayar dosyasına veya günlüklere girmez."
+        : "Şifreli kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.",
     ),
   );
   const keyRow = h("div", "key-row");
@@ -1125,7 +1141,9 @@ function buildProviderTab(panel: HTMLElement): void {
   keyInput.setAttribute("aria-label", `${active.id} API anahtarı`);
   keyInput.placeholder = active.apiKeyConfigured
     ? "Yeni anahtar gir (mevcut anahtar gizli)"
-    : "Oturumluk anahtar (kaydedilmez)";
+    : keyVaultAvailable
+      ? "API anahtarı (DPAPI kasasına şifreli kaydedilir)"
+      : "Oturumluk anahtar (kaydedilmez)";
   const saveKeyButton = h("button", "btn btn-sm", active.apiKeyConfigured ? "Değiştir" : "Kaydet");
   saveKeyButton.type = "button";
   const clearKeyButton = h("button", "btn btn-ghost btn-sm", "Sil");
@@ -1146,7 +1164,12 @@ function buildProviderTab(panel: HTMLElement): void {
       return;
     }
     applyState(result.state);
-    setSaveStatus("Anahtar oturum belleğine alındı.", "ok");
+    setSaveStatus(
+      result.state.vault.persistent
+        ? "Anahtar DPAPI kasasına kaydedildi."
+        : "Anahtar oturum belleğine alındı.",
+      "ok",
+    );
   };
   saveKeyButton.addEventListener("click", () => {
     void saveKey();
@@ -1165,7 +1188,10 @@ function buildProviderTab(panel: HTMLElement): void {
         return;
       }
       applyState(result.state);
-      setSaveStatus("Anahtar bellekten silindi.", "ok");
+      setSaveStatus(
+        result.state.vault.persistent ? "Anahtar kasadan silindi." : "Anahtar bellekten silindi.",
+        "ok",
+      );
     });
   });
   keyRow.append(keyInput, saveKeyButton, clearKeyButton);
@@ -1178,7 +1204,13 @@ function buildProviderTab(panel: HTMLElement): void {
     h(
       "span",
       "field-help",
-      active.apiKeyConfigured ? "Anahtar oturumda tanımlı." : "Anahtar tanımlı değil.",
+      active.apiKeyConfigured
+        ? state?.vault.persistent
+          ? "Anahtar şifreli kasada tanımlı."
+          : "Anahtar oturumda tanımlı."
+        : state?.vault.error
+          ? `Kasa hatası: ${state.vault.error}`
+          : "Anahtar tanımlı değil.",
     ),
   );
   statusField.append(statusInfo);
@@ -1383,6 +1415,11 @@ function buildSafetyTab(panel: HTMLElement): void {
 
 function buildPrivacyTab(panel: HTMLElement): void {
   addIntro(panel, "Veri akışı haritası: kareler RAM'de, yazılan metin maskeli, telemetri ve çökme raporları kilitli olarak kapalı.");
+  addGroup(panel, "YEREL MOD", [
+    fToggle("Yalnızca yerel mod", "privacy.localOnly", {
+      help: "Açıkken bulut sağlayıcılara hiçbir istek veya kare gönderilmez. Sağlayıcı izni ve anahtar olsa bile bulut profilleri engellenir; yalnızca loopback (127.0.0.1 / localhost) profilleri çalışır.",
+    }),
+  ]);
   addGroup(panel, "TELEMETRİ (KİLİTLİ)", [
     fToggle("Telemetri", "privacy.telemetry", {
       locked: true,

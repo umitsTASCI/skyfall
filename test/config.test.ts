@@ -17,6 +17,7 @@ test("default config is valid and privacy-safe", () => {
   assert.equal(validateConfig(config).ok, true);
   assert.equal(config.privacy.telemetry, false);
   assert.equal(config.privacy.crashReports, false);
+  assert.equal(config.privacy.localOnly, false);
   assert.equal(config.privacy.shareFramesWithCloud, false);
   assert.equal(config.privacy.shareAudioWithCloud, false);
   assert.equal(config.privacy.storeTypedText, false);
@@ -55,6 +56,12 @@ test("validation rejects telemetry, unsafe secure-field setting and bad shapes",
   const badType = structuredClone(createDefaultConfig()) as unknown as { capture: Record<string, unknown> };
   badType.capture.targetFps = "60";
   assert.equal(validateConfig(badType).ok, false);
+
+  const badLocalOnly = structuredClone(createDefaultConfig()) as unknown as {
+    privacy: Record<string, unknown>;
+  };
+  badLocalOnly.privacy.localOnly = "yes";
+  assert.equal(validateConfig(badLocalOnly).ok, false);
 });
 
 test("mergeConfig applies partial nested updates and validates the result", () => {

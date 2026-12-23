@@ -65,6 +65,15 @@ export interface CaptureBenchResult {
   hash: string;
 }
 
+export type SecureFieldMethod = "win32" | "win32+uia" | "uia" | "uia_timeout" | "none";
+
+export interface SecureFieldResult {
+  secure: boolean;
+  method: SecureFieldMethod;
+  className: string;
+  hwnd: string;
+}
+
 export type HelperEvent =
   | { type: "hello"; version: string; pid: number; dryRun: boolean; hook: boolean }
   | { type: "kill_switch"; ts: number }
@@ -274,6 +283,10 @@ export class NativeHelperClient {
 
   async launchApp(name: string): Promise<{ launched: boolean; pid?: number; dryRun?: boolean }> {
     return this.request("launch_app", { name });
+  }
+
+  async probeSecureField(): Promise<SecureFieldResult> {
+    return this.request<SecureFieldResult>("probe_secure_field", undefined, 2000);
   }
 
   private currentStartError(): Error | null {
