@@ -45,6 +45,7 @@ function describeWorld(world: WorldState | null): unknown {
     targets: world.targets.map((target) => ({
       id: target.id,
       label: target.label ?? null,
+      role: target.role ?? null,
       x: target.x,
       y: target.y,
       width: target.width,

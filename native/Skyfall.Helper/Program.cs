@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Windows.Automation;
 
 namespace Skyfall.Helper;
 
@@ -133,7 +134,34 @@ internal static class Program
 
                 try
                 {
-                    object result = await HandleAsync(cmdElement.GetString()!, root);
+                    string command = cmdElement.GetString()!;
+                    if (command == "uia_targets")
+                    {
+                        // UIA tree walks can take tens of milliseconds; run them off
+                        // the request loop so 60 FPS capture keeps its cadence.
+                        JsonElement scanId = id.ValueKind == JsonValueKind.Undefined ? id : id.Clone();
+                        JsonElement scanPayload = root.TryGetProperty("payload", out JsonElement scanEl) &&
+                            scanEl.ValueKind == JsonValueKind.Object
+                            ? scanEl.Clone()
+                            : default;
+                        _ = Task.Run(() =>
+                        {
+                            try
+                            {
+                                WriteOk(ToIdObject(scanId), ScanTargets(scanPayload));
+                            }
+                            catch (HelperException ex)
+                            {
+                                WriteError(ToIdObject(scanId), ex.Code, ex.Message);
+                            }
+                            catch (Exception ex)
+                            {
+                                WriteError(ToIdObject(scanId), "uia_failed", ex.Message);
+                            }
+                        });
+                        continue;
+                    }
+                    object result = await HandleAsync(command, root);
                     WriteOk(ToIdObject(id), result);
                 }
                 catch (HelperException ex)
@@ -188,6 +216,8 @@ internal static class Program
                 return LaunchApp(payload);
             case "probe_secure_field":
                 return ProbeSecureField();
+            case "uia_targets":
+                return ScanTargets(payload);
             default:
                 throw new HelperException("unknown_command", $"Unknown command: {command}");
         }
@@ -1122,6 +1152,222 @@ internal static class Program
             uint ui => ui != 0,
             _ => false,
         };
+    }
+
+    // ---------- Read-only UI Automation target scan ----------
+
+    private static readonly object UiaScanGate = new();
+    private static readonly HashSet<string> ActionableRoles = new(StringComparer.Ordinal)
+    {
+        "Button", "Hyperlink", "Edit", "ComboBox", "CheckBox", "RadioButton",
+        "MenuItem", "TabItem", "ListItem", "TreeItem", "Slider", "Spinner",
+        "SplitButton", "DataItem",
+    };
+
+    private static string CollapseWhitespace(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+        StringBuilder builder = new(value.Length);
+        bool pendingSpace = false;
+        foreach (char ch in value.Trim())
+        {
+            if (char.IsWhiteSpace(ch) || char.IsControl(ch))
+            {
+                pendingSpace = builder.Length > 0;
+                continue;
+            }
+            if (pendingSpace)
+            {
+                builder.Append(' ');
+                pendingSpace = false;
+            }
+            builder.Append(ch);
+        }
+        return builder.ToString();
+    }
+
+    private static string ForegroundTitle(IntPtr hwnd)
+    {
+        StringBuilder builder = new(256);
+        int length = GetWindowTextW(hwnd, builder, builder.Capacity);
+        return length > 0 ? builder.ToString(0, length) : string.Empty;
+    }
+
+    private static AutomationElement? SafeFirstChild(
+        TreeWalker walker,
+        AutomationElement node,
+        CacheRequest cache)
+    {
+        try
+        {
+            return walker.GetFirstChild(node, cache);
+        }
+        catch (ElementNotAvailableException)
+        {
+            return null;
+        }
+        catch (COMException)
+        {
+            return null;
+        }
+    }
+
+    private static AutomationElement? SafeNextSibling(
+        TreeWalker walker,
+        AutomationElement node,
+        CacheRequest cache)
+    {
+        try
+        {
+            return walker.GetNextSibling(node, cache);
+        }
+        catch (ElementNotAvailableException)
+        {
+            return null;
+        }
+        catch (COMException)
+        {
+            return null;
+        }
+    }
+
+    // Enumerates actionable controls of the foreground window through cached
+    // UI Automation properties and returns normalized 0-1000 rectangles. Only
+    // control names/roles/geometry leave this method - never typed text.
+    private static object ScanTargets(JsonElement payload)
+    {
+        bool hasPayload = payload.ValueKind == JsonValueKind.Object;
+        int maxTargets = (int)Math.Clamp(
+            hasPayload ? OptionalNumber(payload, "maxTargets", 64) : 64, 1, 128);
+        int maxNodes = (int)Math.Clamp(
+            hasPayload ? OptionalNumber(payload, "maxNodes", 350) : 350, 1, 1500);
+
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        lock (UiaScanGate)
+        {
+            int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+            int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+            IntPtr foreground = GetForegroundWindow();
+            if (foreground == IntPtr.Zero || screenWidth <= 0 || screenHeight <= 0)
+            {
+                return new
+                {
+                    targets = Array.Empty<object>(),
+                    activeWindow = string.Empty,
+                    truncated = false,
+                    elapsedMs = 0.0,
+                };
+            }
+
+            string activeWindow = ForegroundTitle(foreground);
+            List<object> targets = new();
+            HashSet<string> seen = new(StringComparer.Ordinal);
+            bool truncated = false;
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(foreground);
+                CacheRequest cache = new();
+                cache.Add(AutomationElement.NameProperty);
+                cache.Add(AutomationElement.ControlTypeProperty);
+                cache.Add(AutomationElement.BoundingRectangleProperty);
+                cache.Add(AutomationElement.IsOffscreenProperty);
+                cache.Add(AutomationElement.IsEnabledProperty);
+
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                int visited = 0;
+                Stack<AutomationElement> pending = new();
+                AutomationElement? first = SafeFirstChild(walker, root, cache);
+                if (first is not null) pending.Push(first);
+
+                while (pending.Count > 0)
+                {
+                    AutomationElement node = pending.Pop();
+                    visited++;
+                    if (visited > maxNodes)
+                    {
+                        truncated = true;
+                        break;
+                    }
+
+                    AutomationElement? sibling = SafeNextSibling(walker, node, cache);
+                    AutomationElement? child = SafeFirstChild(walker, node, cache);
+                    if (sibling is not null) pending.Push(sibling);
+                    if (child is not null) pending.Push(child);
+
+                    string programmatic = string.Empty;
+                    string role = string.Empty;
+                    string label;
+                    System.Windows.Rect rect;
+                    bool offscreen;
+                    bool enabled;
+                    try
+                    {
+                        programmatic = node.Cached.ControlType?.ProgrammaticName ?? string.Empty;
+                        if (!programmatic.StartsWith("ControlType.", StringComparison.Ordinal))
+                            continue;
+                        role = programmatic["ControlType.".Length..];
+                        if (!ActionableRoles.Contains(role)) continue;
+                        offscreen = node.Cached.IsOffscreen;
+                        if (offscreen) continue;
+                        enabled = node.Cached.IsEnabled;
+                        if (!enabled) continue;
+                        rect = node.Cached.BoundingRectangle;
+                        label = CollapseWhitespace(node.Cached.Name);
+                    }
+                    catch (ElementNotAvailableException)
+                    {
+                        continue;
+                    }
+                    catch (COMException)
+                    {
+                        continue;
+                    }
+
+                    if (label.Length == 0 || rect.IsEmpty) continue;
+                    if (label.Length > 80) label = label[..80];
+                    if (rect.Width < 4 || rect.Height < 4) continue;
+
+                    double nx = Math.Clamp(rect.Left * 1000.0 / screenWidth, 0.0, 1000.0);
+                    double ny = Math.Clamp(rect.Top * 1000.0 / screenHeight, 0.0, 1000.0);
+                    double nr = Math.Clamp(rect.Right * 1000.0 / screenWidth, 0.0, 1000.0);
+                    double nb = Math.Clamp(rect.Bottom * 1000.0 / screenHeight, 0.0, 1000.0);
+                    double nw = nr - nx;
+                    double nh = nb - ny;
+                    if (nw < 2 || nh < 2) continue;
+
+                    string key = string.Create(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        $"{label}|{Math.Round(nx)}|{Math.Round(ny)}|{Math.Round(nw)}|{Math.Round(nh)}");
+                    if (!seen.Add(key)) continue;
+                    if (targets.Count >= maxTargets)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    targets.Add(new
+                    {
+                        label,
+                        role,
+                        x = Math.Round(nx, 1),
+                        y = Math.Round(ny, 1),
+                        width = Math.Round(nw, 1),
+                        height = Math.Round(nh, 1),
+                    });
+                }
+            }
+            catch (Exception ex) when (ex is not HelperException)
+            {
+                throw new HelperException("uia_failed", $"UI Automation scan failed: {ex.Message}");
+            }
+
+            return new
+            {
+                targets,
+                activeWindow,
+                truncated,
+                elapsedMs = Math.Round(stopwatch.Elapsed.TotalMilliseconds, 2),
+            };
+        }
     }
 
     // ---------- JSON helpers ----------

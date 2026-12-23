@@ -7,6 +7,11 @@ import {
   HelperError,
   NativeHelperClient,
 } from "../src/native/helper-client.ts";
+import { createDefaultConfig } from "../src/config/schema.ts";
+import {
+  PerceptionWorker,
+  perceptionOptionsFromConfig,
+} from "../src/perception/worker.ts";
 
 const helperPath = defaultHelperPath();
 const hasHelper = existsSync(helperPath);
@@ -118,6 +123,86 @@ test("helper probe_secure_field reports a structured read-only result", { skip: 
       ["win32", "win32+uia", "uia", "uia_timeout", "none"].includes(probe.method),
       `unexpected method ${probe.method}`,
     );
+  } finally {
+    client.stop();
+  }
+});
+
+test("helper scanTargets returns normalized UI Automation targets", { skip: !hasHelper }, async () => {
+  const client = new NativeHelperClient({ dryRun: true, noHook: true });
+  try {
+    await client.start();
+    const scan = await client.scanTargets({ maxTargets: 12, maxNodes: 160 });
+    assert.ok(Array.isArray(scan.targets));
+    assert.ok(scan.targets.length <= 12);
+    assert.equal(typeof scan.activeWindow, "string");
+    assert.equal(typeof scan.truncated, "boolean");
+    assert.equal(typeof scan.elapsedMs, "number");
+    assert.ok(scan.elapsedMs >= 0);
+    for (const target of scan.targets) {
+      assert.equal(typeof target.label, "string");
+      assert.ok(target.label.length > 0 && target.label.length <= 80);
+      assert.equal(typeof target.role, "string");
+      assert.ok(target.role.length > 0);
+      for (const value of [target.x, target.y, target.width, target.height]) {
+        assert.equal(typeof value, "number");
+        assert.ok(Number.isFinite(value));
+      }
+      assert.ok(target.x >= 0 && target.x <= 1000 && target.y >= 0 && target.y <= 1000);
+      assert.ok(target.width >= 2 && target.height >= 2);
+      assert.ok(target.x + target.width <= 1000.1 && target.y + target.height <= 1000.1);
+    }
+    const capped = await client.scanTargets({ maxTargets: 1, maxNodes: 80 });
+    assert.ok(capped.targets.length <= 1);
+  } finally {
+    client.stop();
+  }
+});
+
+test("perception worker sustains the preview loop with the real helper", { skip: !hasHelper }, async () => {
+  const client = new NativeHelperClient({ dryRun: true, noHook: true });
+  try {
+    await client.start();
+    const worker = new PerceptionWorker(
+      client,
+      perceptionOptionsFromConfig(createDefaultConfig(), {
+        targetFps: 60,
+        previewLongSide: 320,
+        analyzeHz: 2,
+        scanMaxNodes: 120,
+        scanTimeoutMs: 3000,
+        scanWaitMs: 1500,
+        updateIntervalMs: 0,
+      }),
+    );
+    try {
+      worker.start();
+      await new Promise((resolve) => setTimeout(resolve, 1300));
+      const stats = worker.getStats();
+      assert.equal(stats.running, true);
+      assert.ok(stats.frames >= 30, `frames ${stats.frames}`);
+      assert.ok(stats.achievedFps >= 45, `fps ${stats.achievedFps.toFixed(1)}`);
+      assert.ok(stats.previewScale !== null && stats.previewScale > 0.05 && stats.previewScale < 0.5);
+      assert.equal(stats.ring.size, stats.ring.capacity);
+      assert.ok(stats.scan.scans >= 1, `scans ${stats.scan.scans}`);
+      assert.equal(stats.scan.error, undefined);
+      assert.ok(stats.frameMs.p95 <= 25, `p95 ${stats.frameMs.p95.toFixed(1)}ms`);
+
+      const world = await worker.getWorld({ fresh: true });
+      assert.ok(world);
+      assert.equal(world.frameHash.length, 16);
+      assert.ok(world.timestamp > 0);
+      assert.ok(world.targets.length <= 64);
+      for (const target of world.targets) {
+        assert.ok(target.id.startsWith("e"));
+        assert.equal(typeof target.x, "number");
+        assert.ok(target.x >= 0 && target.x <= 1000);
+      }
+      const latest = worker.latestFrame();
+      assert.ok(latest && latest.data.length === latest.width * latest.height * 4);
+    } finally {
+      worker.stop();
+    }
   } finally {
     client.stop();
   }

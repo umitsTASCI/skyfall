@@ -3,13 +3,17 @@
 Local-first, model-agnostic voice and screen desktop agent for Windows.
 
 > Status: **P1 in progress.** Everything from P0 is implemented and verified,
-> plus the encrypted DPAPI credential vault (`vault.bin`), local-only mode and
-> live secure-field probing before text/key input. The Electron shell (floating
-> console plus a 12-tab settings drawer), `AgentHost` runtime, policy/safety
-> gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
-> the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 80 passing tests; the Electron smoke test passes and DXGI capture
-> sustains ~60 FPS at 960×540.
+> plus the encrypted DPAPI credential vault (`vault.bin`), local-only mode,
+> live secure-field probing before text/key input, and the first live perception
+> slice: a 45–60 FPS capture loop with a RAM ring buffer, read-only UI Automation
+> target scans (Set-of-Mark ids with roles), and fresh `WorldState` snapshots fed
+> into the session loop. The Electron shell (floating console plus a 12-tab
+> settings drawer), `AgentHost` runtime, policy/safety gate, OpenAI-compatible
+> provider adapter, core protocol/state/session loop and the native Windows
+> helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are covered by 93
+> passing tests; the Electron smoke test passes. Live perception measured
+> ~58 FPS (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a 1920×1080
+> source while scanning UIA targets every 500 ms.
 
 ## Requirements
 
@@ -43,7 +47,7 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (80 tests) |
+| `npm test` | Runs all Node tests (93 tests) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
 | `node src/native/bench-capture.ts 0.5 120` | Benchmarks capture at 0.5 scale (960×540 from 1920×1080) |
@@ -64,6 +68,9 @@ user's `%LOCALAPPDATA%\Skyfall\config.json`.
   `background`, `drive`, `live`), task input (`Ctrl+Enter` to run), activity
   timeline, approval card with countdown (Approve/Deny), kill-switch banner
   with Re-arm, and a live status rail for provider, privacy, capture and safety.
+  While a run is active the capture rail shows a live perception readout:
+  CANLI badge, achieved FPS, average frame ms, ring size/capacity, scanned
+  targets, scan count/latency, over-budget frames and capture/scan errors.
   Entering a non-dry mode asks for confirmation first.
 - **Settings drawer:** 12 tabs — General, Providers & Model, Capture, Vision &
   Targets, Voice, Agent Behavior, Safety & Approval, Privacy & Data, Network &
@@ -122,16 +129,27 @@ environment variables are restricted to an allowlist.
 - **Input:** `SendInput` mouse/keyboard/Unicode; `dry-run` never injects input;
   `no-hook` disables the Esc×2 keyboard kill switch for smoke/tests.
 - **Control commands:** `ping`, `arm`, `status`, `input`, `capture`,
-  `bench_capture`, `focus_window`, `launch_app`, `probe_secure_field`.
+  `bench_capture`, `focus_window`, `launch_app`, `probe_secure_field`,
+  `uia_targets`.
 - **Secure-field probe:** read-only check of the focused control — Win32
   `Edit`/`RichEdit` via `ES_PASSWORD`, otherwise UI Automation `IsPassword`
   with a bounded timeout that fails secure.
+- **Target scan (`uia_targets`):** read-only UI Automation walk returning
+  actionable controls as `{label, role, x, y, width, height}` in normalized
+  0–1000 space, plus the active window title, truncation flag and elapsed ms.
+  Only names, roles and geometry are read; typed text is never returned. Runs
+  off the capture loop (bounded by `maxTargets`, `maxNodes`, `timeoutMs`) and
+  skips offscreen, disabled, unlabeled and tiny elements.
 - **Kill switch:** global low-level keyboard hook; double Esc emits
   `kill_switch` and disarms until `arm`.
-- **Measured capture throughput:** `bench-capture.ts 0.5 120` recorded
-  59.55 FPS average, 13.26 ms average and 16.11 ms p95 for 960×540 frames from
-  a 1920×1080 source (60 FPS target, DXGI backend). This is a raw capture
-  benchmark, not yet the full perception pipeline.
+- **Measured capture throughput:** `bench-capture.ts` at 0.5 scale recorded
+  59.55 FPS average (960×540 from 1920×1080, DXGI backend).
+- **Measured live perception:** `PerceptionWorker` against the real helper at
+  a 60 FPS target with a 320×180 preview (preview scale ≈0.1667 for 1920×1080)
+  and a UIA scan every 500 ms sustained ~58 FPS over 3 s: ~9–10 ms average
+  frame round-trip, ~12 ms p95, 8-frame ring full, only the one-time resolution
+  probe outside the frame budget. Scale switches reuse the last DXGI frame
+  from the staging texture instead of waiting on the compositor.
 
 Helper flags: `--dry-run`, `--no-hook`, `--no-dxgi`, `--kill-window-ms <ms>`.
 
@@ -146,6 +164,7 @@ src/
   core/session.ts              Observe -> decide -> act -> verify loop
   core/executor.ts             Executor interface (dry-run native execution)
   capture/ring-buffer.ts       In-memory frame ring buffer
+  perception/worker.ts         Live capture loop, change tracking and target scans
   config/schema.ts             Typed settings schema, defaults, validation
   config/store.ts              Atomic JSON config load/save (user profile dir)
   config/vault.ts              Encrypted per-provider API key vault (DPAPI)
@@ -163,7 +182,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (80)
+test/                          Node test runner tests (93)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -217,10 +236,34 @@ are passed at runtime and never written into config exports or logs.
 - Network allowlist and per-provider consent are enforced before any provider
   call; integrations and localhost API expose are disabled by default.
 
+## Live perception
+
+`PerceptionWorker` (`src/perception/worker.ts`) is started by `AgentHost` for the
+duration of each run when an armed native helper is available, and stopped on
+finish, cancel or kill switch:
+
+- Probes the source once (5% scale) to derive a preview scale for a fixed
+  long side (`previewLongSide`, default 320 px) clamped to 0.05–0.5, so 1080p,
+  1440p and 4K displays all stay near 60 FPS.
+- Captures preview frames on a paced clock (`capture.targetFps`) into a bounded
+  in-memory ring (`capture.ringBufferFrames`); frames are hashed and diffed
+  locally (`capture.diffThreshold`) and never leave RAM.
+- Runs read-only `uia_targets` scans asynchronously at `vision.analyzeHz` when
+  Set-of-Mark is enabled, serialized with a single in-flight guard; labels,
+  roles and rects are sanitized and capped by `vision.somMaxTargets`, and target
+  ids stay stable across scans via `TargetTracker`.
+- Builds `WorldState` snapshots (frame hash, timestamp, display version,
+  targets, active window) for the session. `getWorld({fresh:true})` waits for
+  the first frame and for a scan no older than `staleScanMs`, both bounded, so a
+  slow or failing scan never blocks the agent loop.
+- Surfaces live stats through `HostState.perception` (`skyfall:state`) into the
+  renderer rail: running state, achieved FPS, frame latency, ring usage,
+  targets/scans, frame-budget overruns and capture/scan errors.
+
 ## Not yet implemented (next milestones)
 
-- Live perception worker wiring capture, OCR/SoM and voice into the session loop
-  at 45–60 FPS.
+- OCR and local reflex/decision heuristics on the preview stream, and voice
+  input wired into the session loop.
 - Provider capability tests and automatic fallback, MCP/CLI with bearer auth and
   localhost binding, onboarding, installer/signing and CI egress tests.
 

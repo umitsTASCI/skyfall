@@ -161,8 +161,6 @@ internal sealed class DxgiCapture : IDisposable
             throw new DxgiLostException("DXGI capture is not initialized.");
 
         uint waitMs = (uint)Math.Max(0, timeoutMs);
-        if (_hasFrame && (_scaled is null || Math.Abs(_scaledScale - scale) > 0.0000001))
-            waitMs = Math.Max(waitMs, 100u);
 
         IDXGIResource? resource = null;
         bool acquired = false;
@@ -180,8 +178,33 @@ internal sealed class DxgiCapture : IDisposable
 
             if (result.Code == DxgiResultCode.WaitTimeout.Code)
             {
+                // No new desktop frame arrived. Reuse the cached scaled buffer
+                // when it matches the requested scale; otherwise re-scale from
+                // the staging texture that still holds the last desktop frame.
+                // This keeps scale switches (e.g. a preview probe followed by
+                // the preview loop) from stalling on the compositor or falling
+                // back to GDI on a static desktop.
                 if (_hasFrame && _scaled is not null && Math.Abs(_scaledScale - scale) <= 0.0000001)
                     return _scaled;
+                if (_hasFrame && _staging is not null && _frameW > 0 && _frameH > 0)
+                {
+                    Result cachedMap = _context.Map(
+                        _staging,
+                        0,
+                        MapMode.Read,
+                        D3D11MapFlags.None,
+                        out MappedSubresource cached);
+                    if (cachedMap.Failure)
+                        throw new DxgiLostException($"ID3D11DeviceContext.Map (cached) failed: 0x{cachedMap.Code:X8}");
+                    try
+                    {
+                        return CopyScaled(cached.DataPointer, (long)cached.RowPitch, _frameW, _frameH, scale);
+                    }
+                    finally
+                    {
+                        _context.Unmap(_staging, 0);
+                    }
+                }
                 return null;
             }
             if (result.Failure)
@@ -227,25 +250,10 @@ internal sealed class DxgiCapture : IDisposable
             if (mapResult.Failure)
                 throw new DxgiLostException($"ID3D11DeviceContext.Map failed: 0x{mapResult.Code:X8}");
 
+            byte[] scaled;
             try
             {
-                int targetW = Math.Max(1, Math.Min(width, (int)Math.Round(width * scale)));
-                int targetH = Math.Max(1, Math.Min(height, (int)Math.Round(height * scale)));
-                if (_scaled is null || _scaledW != targetW || _scaledH != targetH)
-                {
-                    _scaled = new byte[targetW * targetH * 4];
-                    _scaledW = targetW;
-                    _scaledH = targetH;
-                }
-                _scaledScale = scale;
-                CopyScaledFromMapped(
-                    mapped.DataPointer,
-                    (long)mapped.RowPitch,
-                    width,
-                    height,
-                    _scaled,
-                    targetW,
-                    targetH);
+                scaled = CopyScaled(mapped.DataPointer, (long)mapped.RowPitch, width, height, scale);
             }
             finally
             {
@@ -254,7 +262,7 @@ internal sealed class DxgiCapture : IDisposable
 
             _hasFrame = true;
             fresh = true;
-            return _scaled;
+            return scaled;
         }
         finally
         {
@@ -271,6 +279,28 @@ internal sealed class DxgiCapture : IDisposable
                 }
             }
         }
+    }
+
+    private byte[] CopyScaled(IntPtr source, long rowPitch, int sourceWidth, int sourceHeight, double scale)
+    {
+        int targetW = Math.Max(1, Math.Min(sourceWidth, (int)Math.Round(sourceWidth * scale)));
+        int targetH = Math.Max(1, Math.Min(sourceHeight, (int)Math.Round(sourceHeight * scale)));
+        if (_scaled is null || _scaledW != targetW || _scaledH != targetH)
+        {
+            _scaled = new byte[targetW * targetH * 4];
+            _scaledW = targetW;
+            _scaledH = targetH;
+        }
+        _scaledScale = scale;
+        CopyScaledFromMapped(
+            source,
+            rowPitch,
+            sourceWidth,
+            sourceHeight,
+            _scaled,
+            targetW,
+            targetH);
+        return _scaled;
     }
 
     private unsafe void CopyScaledFromMapped(

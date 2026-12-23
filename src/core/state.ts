@@ -117,6 +117,7 @@ export class TargetTracker {
       result.push({
         id,
         ...(item.label === undefined ? {} : { label: item.label }),
+        ...(item.role === undefined ? {} : { role: item.role }),
         x: item.x,
         y: item.y,
         width: item.width,

@@ -20,12 +20,19 @@ import {
 import { OpenAICompatibleProvider } from "../providers/openai-compatible.ts";
 import type { PlannerProvider } from "../providers/types.ts";
 import type { Action } from "../protocol/actions.ts";
+import {
+  PerceptionWorker,
+  perceptionOptionsFromConfig,
+  type PerceptionOverrides,
+  type PerceptionStats,
+} from "../perception/worker.ts";
 import type {
   AgentEventView,
   ConfigUpdateResult,
   HelperSummary,
   HostChannel,
   HostState,
+  PerceptionSummary,
   ProviderSummary,
   RunAccepted,
 } from "./bridge.ts";
@@ -52,6 +59,7 @@ export interface AgentHostOptions {
   emit?: (channel: HostChannel, payload: unknown) => void;
   appVersion?: string;
   now?: () => number;
+  perceptionOptions?: PerceptionOverrides;
 }
 
 interface PendingApproval {
@@ -80,6 +88,43 @@ const NO_HELPER: InputSink = {
   },
 };
 
+function summarizePerception(
+  stats: PerceptionStats | null,
+  config: SkyfallConfig,
+): PerceptionSummary {
+  if (!stats) {
+    return {
+      active: false,
+      frames: 0,
+      targetFps: config.capture.targetFps,
+      achievedFps: 0,
+      avgFrameMs: 0,
+      p95FrameMs: 0,
+      overBudgetFrames: 0,
+      ringSize: 0,
+      ringCapacity: config.capture.ringBufferFrames,
+      targets: 0,
+      scans: 0,
+    };
+  }
+  return {
+    active: stats.running,
+    frames: stats.frames,
+    targetFps: stats.targetFps,
+    achievedFps: Math.round(stats.achievedFps * 10) / 10,
+    avgFrameMs: Math.round(stats.frameMs.avg * 100) / 100,
+    p95FrameMs: Math.round(stats.frameMs.p95 * 100) / 100,
+    overBudgetFrames: stats.overBudgetFrames,
+    ringSize: stats.ring.size,
+    ringCapacity: stats.ring.capacity,
+    targets: stats.world?.targets ?? 0,
+    scans: stats.scan.scans,
+    ...(stats.scan.lastScanMs === undefined ? {} : { lastScanMs: stats.scan.lastScanMs }),
+    ...(stats.scan.error === undefined ? {} : { scanError: stats.scan.error }),
+    ...(stats.captureError === undefined ? {} : { captureError: stats.captureError }),
+  };
+}
+
 // Process-level agent service shared by IPC and tests. It owns configuration,
 // the encrypted API-key vault (when available), the native helper, approvals
 // and kill-switch state.
@@ -99,6 +144,9 @@ export class AgentHost {
   private readonly emitFn: (channel: HostChannel, payload: unknown) => void;
   private readonly appVersion: string;
   private readonly now: () => number;
+  private readonly perceptionOverrides: PerceptionOverrides;
+  private perception: PerceptionWorker | null = null;
+  private perceptionStats: PerceptionStats | null = null;
   private running = false;
   private currentTask: string | undefined;
   private currentAbort: AbortController | null = null;
@@ -113,6 +161,7 @@ export class AgentHost {
     this.providerFactory = options.providerFactory ?? defaultProviderFactory;
     this.emitFn = options.emit ?? (() => {});
     this.now = options.now ?? (() => Date.now());
+    this.perceptionOverrides = options.perceptionOptions ?? {};
 
     try {
       this.config = loadConfig(this.configPath);
@@ -336,9 +385,13 @@ export class AgentHost {
     }
 
     const controller = new AbortController();
+    const perception = this.createPerception();
     this.running = true;
     this.currentTask = task;
     this.currentAbort = controller;
+    this.perception = perception;
+    this.perceptionStats = null;
+    perception?.start();
     this.emitState();
 
     const executor = new NativeExecutor(this.helper ?? NO_HELPER);
@@ -350,7 +403,10 @@ export class AgentHost {
       maxTurns: config.agent.maxTurns,
       maxSteps: config.agent.maxStepsPerTask,
       signal: controller.signal,
-      getWorld: () => null,
+      getWorld: (options) => {
+        if (!perception || this.perception !== perception) return Promise.resolve(null);
+        return perception.getWorld(options);
+      },
       probeSecureField: this.helper
         ? async () => (await this.helper!.probeSecureField()).secure === true
         : undefined,
@@ -395,6 +451,11 @@ export class AgentHost {
         });
       })
       .finally(() => {
+        perception?.stop();
+        if (this.perception === perception) {
+          this.perceptionStats = perception?.getStats() ?? this.perceptionStats;
+          this.perception = null;
+        }
         if (this.currentAbort === controller) {
           this.running = false;
           this.currentTask = undefined;
@@ -433,7 +494,23 @@ export class AgentHost {
   private cancelInternal(): void {
     if (!this.running) return;
     this.currentAbort?.abort();
+    // Stop screen capture immediately on cancel / kill switch; the run's
+    // finally block clears the worker reference and emits the final state.
+    this.perception?.stop();
     for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
+  }
+
+  private createPerception(): PerceptionWorker | null {
+    if (!this.helper || !this.helperInfo.running) return null;
+    const worker = new PerceptionWorker(
+      this.helper,
+      perceptionOptionsFromConfig(this.config, this.perceptionOverrides),
+    );
+    worker.onUpdate((stats) => {
+      this.perceptionStats = stats;
+      if (this.perception === worker) this.emitState();
+    });
+    return worker;
   }
 
   private requestApproval(action: Action, signal: AbortSignal): Promise<boolean> {
@@ -572,6 +649,7 @@ export class AgentHost {
         persistent: this.vault !== null,
         ...(this.vaultError === undefined ? {} : { error: this.vaultError }),
       },
+      perception: summarizePerception(this.perceptionStats, config),
       ...(this.configLoadError === undefined ? {} : { configLoadError: this.configLoadError }),
     };
   }

@@ -3,6 +3,8 @@ import type { Point, TargetRef } from "../protocol/actions.ts";
 export interface Target {
   id: string;
   label?: string;
+  // UI Automation control role when the target came from the native scan.
+  role?: string;
   // Normalized 0-1000 rectangle, matching action coordinates.
   x: number;
   y: number;

@@ -457,22 +457,49 @@ function renderRail(): void {
     kv("Sağlayıcı izni", `${consentCount}/${consentValues.length} açık`),
   );
 
+  const perception = state.perception;
+  const live = perception.active;
   railCaptureBadge.replaceChildren(
     badge(
-      cfg.capture.backend.toUpperCase(),
-      cfg.capture.backend === "auto" || cfg.capture.backend === "dxgi" ? "mint" : "amber",
+      live ? "CANLI" : cfg.capture.backend.toUpperCase(),
+      live
+        ? "mint"
+        : cfg.capture.backend === "auto" || cfg.capture.backend === "dxgi"
+          ? "mint"
+          : "amber",
     ),
   );
-  railCapture.replaceChildren(
+  const captureRows: HTMLDivElement[] = [
     statRow([
-      [String(cfg.capture.targetFps), "FPS hedef"],
-      [`${cfg.capture.frameBudgetMs}ms`, "Bütçe"],
-      [String(cfg.capture.ringBufferFrames), "Ring"],
+      [live ? perception.achievedFps.toFixed(0) : String(cfg.capture.targetFps), "FPS"],
+      [
+        live ? `${perception.avgFrameMs.toFixed(1)}ms` : `${cfg.capture.frameBudgetMs}ms`,
+        live ? "Ort. kare" : "Bütçe",
+      ],
+      [
+        live
+          ? `${perception.ringSize}/${perception.ringCapacity}`
+          : String(cfg.capture.ringBufferFrames),
+        "Ring",
+      ],
     ]),
     kv("Çözünürlük sınırı", `${cfg.capture.maxWidth}×${cfg.capture.maxHeight}`),
-    kv("Hedefler", cfg.vision.somEnabled ? `SoM · ${cfg.vision.somMaxTargets}` : "kapalı"),
+    kv(
+      "Hedefler",
+      perception.frames > 0
+        ? `${perception.targets} hedef · ${perception.scans} tarama${
+            perception.lastScanMs !== undefined ? ` · ${perception.lastScanMs}ms` : ""
+          }`
+        : cfg.vision.somEnabled
+          ? `SoM · ${cfg.vision.somMaxTargets}`
+          : "kapalı",
+    ),
     kv("OCR", cfg.vision.ocrEnabled ? cfg.vision.ocrBackend : "kapalı"),
-  );
+  ];
+  if (perception.captureError) captureRows.push(kv("Yakalama hatası", perception.captureError));
+  else if (live) captureRows.push(kv("Kare bütçesi", `${perception.overBudgetFrames} aşım`));
+  if (perception.scanError) captureRows.push(kv("Tarama hatası", perception.scanError));
+  railCapture.replaceChildren(...captureRows);
 
   const ks = cfg.safety.killSwitch;
   railSafety.replaceChildren(

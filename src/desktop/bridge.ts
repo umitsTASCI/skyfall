@@ -27,6 +27,23 @@ export interface HelperSummary {
   lastError?: string;
 }
 
+export interface PerceptionSummary {
+  active: boolean;
+  frames: number;
+  targetFps: number;
+  achievedFps: number;
+  avgFrameMs: number;
+  p95FrameMs: number;
+  overBudgetFrames: number;
+  ringSize: number;
+  ringCapacity: number;
+  targets: number;
+  scans: number;
+  lastScanMs?: number;
+  scanError?: string;
+  captureError?: string;
+}
+
 export interface HostState {
   appVersion: string;
   configPath: string;
@@ -37,6 +54,7 @@ export interface HostState {
   agent: { running: boolean; currentTask?: string };
   killSwitch: { lastTriggeredAt?: number; armed: boolean };
   vault: { persistent: boolean; error?: string };
+  perception: PerceptionSummary;
   configLoadError?: string;
 }
 

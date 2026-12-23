@@ -16,7 +16,13 @@ import {
   providerRequiresKey,
 } from "../src/desktop/policy.ts";
 import type { AgentEventView, HostChannel, HostState } from "../src/desktop/bridge.ts";
-import type { NativeHelperClient, HelperEvent, HelperPing } from "../src/native/helper-client.ts";
+import type {
+  NativeHelperClient,
+  HelperEvent,
+  HelperInput,
+  HelperPing,
+  TargetScanRawTarget,
+} from "../src/native/helper-client.ts";
 import type { PlannerProvider } from "../src/providers/types.ts";
 import type { SkyfallConfig } from "../src/config/schema.ts";
 import { createTestCipher } from "./support.ts";
@@ -33,18 +39,34 @@ function cloudReady(config: SkyfallConfig): SkyfallConfig {
   });
 }
 
-function fakeHelper(options: { secure?: boolean } = {}): {
+interface FakePerceptionOptions {
+  targets?: TargetScanRawTarget[];
+  activeWindow?: string;
+  scanDelayMs?: number;
+  scanTruncated?: boolean;
+}
+
+function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOptions } = {}): {
   helper: NativeHelperClient;
   fire: (event: HelperEvent) => void;
   armCalls: () => number;
   inputCalls: () => number;
+  inputs: () => HelperInput[];
   probeCalls: () => number;
+  scanCalls: () => number;
+  maxActiveScans: () => number;
+  captureCalls: () => number;
 } {
   const listeners = new Set<(event: HelperEvent) => void>();
   let armed = true;
   let armCalls = 0;
   let inputCalls = 0;
+  const inputs: HelperInput[] = [];
   let probeCalls = 0;
+  let scanCalls = 0;
+  let activeScans = 0;
+  let maxActiveScans = 0;
+  let captureCalls = 0;
   let started = false;
   const ping = (): HelperPing => ({
     pong: true,
@@ -71,8 +93,9 @@ function fakeHelper(options: { secure?: boolean } = {}): {
       armed = true;
     },
     stop() {},
-    input: async () => {
+    input: async (action: HelperInput) => {
       inputCalls++;
+      inputs.push(action);
     },
     probeSecureField: async () => {
       probeCalls++;
@@ -83,6 +106,42 @@ function fakeHelper(options: { secure?: boolean } = {}): {
         hwnd: "0x1",
       };
     },
+    ...(options.perception
+      ? {
+          capture: async (captureOptions: { scale?: number } = {}) => {
+            captureCalls++;
+            const scale = captureOptions.scale ?? 0.5;
+            const width = Math.max(1, Math.round(1920 * scale));
+            const height = Math.max(1, Math.round(1080 * scale));
+            return {
+              width,
+              height,
+              stride: width * 4,
+              format: "bgra" as const,
+              timestampMs: Date.now(),
+              dataBase64: "",
+              data: new Uint8Array(width * height * 4),
+            };
+          },
+          scanTargets: async () => {
+            scanCalls++;
+            activeScans++;
+            maxActiveScans = Math.max(maxActiveScans, activeScans);
+            try {
+              const delay = options.perception?.scanDelayMs ?? 0;
+              if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+              return {
+                targets: options.perception?.targets ?? [],
+                activeWindow: options.perception?.activeWindow ?? "",
+                truncated: options.perception?.scanTruncated === true,
+                elapsedMs: delay,
+              };
+            } finally {
+              activeScans--;
+            }
+          },
+        }
+      : {}),
   } as unknown as NativeHelperClient;
   return {
     helper,
@@ -92,7 +151,11 @@ function fakeHelper(options: { secure?: boolean } = {}): {
     },
     armCalls: () => armCalls,
     inputCalls: () => inputCalls,
+    inputs: () => inputs,
     probeCalls: () => probeCalls,
+    scanCalls: () => scanCalls,
+    maxActiveScans: () => maxActiveScans,
+    captureCalls: () => captureCalls,
   };
 }
 
@@ -734,5 +797,141 @@ test("host: local-only mode blocks cloud runs but allows the loopback profile", 
   assert.equal(finished.status, "done");
   assert.equal(factoryCalls, 1);
   await waitFor(() => host.getState().agent.running === false);
+  host.dispose();
+});
+
+test("host: perception feeds target scans into the session and resolves id clicks freshly", async () => {
+  const configPath = testConfigPath();
+  const fake = fakeHelper({
+    perception: {
+      targets: [{ label: "Save", role: "Button", x: 100, y: 200, width: 200, height: 100 }],
+      activeWindow: "Document - Editor",
+      scanDelayMs: 15,
+    },
+  });
+  const events: AgentEventView[] = [];
+  const states: HostState[] = [];
+  const prompts: string[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: fake.helper,
+    perceptionOptions: {
+      targetFps: 60,
+      previewLongSide: 96,
+      updateIntervalMs: 0,
+      scanWaitMs: 800,
+      firstFrameWaitMs: 800,
+      analyzeHz: 2,
+    },
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+      if (channel === "skyfall:state") states.push(payload as HostState);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream(prompt) {
+        prompts.push(prompt.user);
+        yield '{"action":"click","id":"e1"}\n{"action":"done","message":"saved"}\n';
+      },
+    }),
+  });
+  await host.start();
+  assert.equal(host.getState().perception.active, false);
+  assert.equal(host.getState().perception.frames, 0);
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("click save"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  await waitFor(() => host.getState().agent.running === false);
+
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0]?.includes('"id": "e1"'));
+  assert.ok(prompts[0]?.includes('"label": "Save"'));
+  assert.ok(prompts[0]?.includes('"role": "Button"'));
+  assert.ok(prompts[0]?.includes('"activeWindow": "Document - Editor"'));
+  assert.equal(fake.inputCalls(), 1);
+  assert.deepEqual(fake.inputs(), [{ action: "click", x: 200, y: 250 }]);
+  assert.ok(fake.scanCalls() >= 1);
+  assert.equal(fake.maxActiveScans(), 1);
+
+  const state = host.getState();
+  assert.equal(state.perception.active, false);
+  assert.ok(state.perception.frames > 0);
+  assert.equal(state.perception.targets, 1);
+  assert.ok(state.perception.scans >= 1);
+  assert.ok(state.perception.achievedFps > 0);
+  assert.equal(state.perception.ringSize <= state.perception.ringCapacity, true);
+  assert.equal(state.perception.captureError, undefined);
+  assert.ok(
+    states.some(
+      (item) =>
+        item.perception.active && item.perception.frames > 0 && item.perception.targets === 1,
+    ),
+  );
+  host.dispose();
+});
+
+test("host: perception stops capturing on cancel and stays stopped", async () => {
+  const configPath = testConfigPath();
+  const fake = fakeHelper({ perception: { targets: [], activeWindow: "Idle", scanDelayMs: 5 } });
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: fake.helper,
+    perceptionOptions: {
+      targetFps: 60,
+      previewLongSide: 96,
+      updateIntervalMs: 0,
+      scanWaitMs: 300,
+      firstFrameWaitMs: 300,
+      analyzeHz: 2,
+    },
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream(prompt) {
+        yield '{"action":"wait","ms":120}\n';
+        if (prompt.signal?.aborted) return;
+        yield '{"action":"done"}\n';
+      },
+    }),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("wait a bit"), { accepted: true });
+  await waitFor(() => {
+    const perception = host.getState().perception;
+    return perception.active && perception.frames >= 2;
+  });
+  host.cancel();
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "aborted");
+  await waitFor(() => host.getState().agent.running === false);
+
+  const after = host.getState().perception;
+  assert.equal(after.active, false);
+  assert.ok(after.frames >= 2);
+  const capturesAtStop = fake.captureCalls();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(fake.captureCalls(), capturesAtStop);
+  assert.equal(host.getState().perception.frames, after.frames);
   host.dispose();
 });

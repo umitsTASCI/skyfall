@@ -74,6 +74,22 @@ export interface SecureFieldResult {
   hwnd: string;
 }
 
+export interface TargetScanRawTarget {
+  label?: string;
+  role?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TargetScanResult {
+  targets: TargetScanRawTarget[];
+  activeWindow: string;
+  truncated: boolean;
+  elapsedMs: number;
+}
+
 export type HelperEvent =
   | { type: "hello"; version: string; pid: number; dryRun: boolean; hook: boolean }
   | { type: "kill_switch"; ts: number }
@@ -287,6 +303,13 @@ export class NativeHelperClient {
 
   async probeSecureField(): Promise<SecureFieldResult> {
     return this.request<SecureFieldResult>("probe_secure_field", undefined, 2000);
+  }
+
+  async scanTargets(
+    options: { maxTargets?: number; maxNodes?: number; timeoutMs?: number } = {},
+  ): Promise<TargetScanResult> {
+    const { timeoutMs, ...payload } = options;
+    return this.request<TargetScanResult>("uia_targets", { ...payload }, timeoutMs ?? 4000);
   }
 
   private currentStartError(): Error | null {
