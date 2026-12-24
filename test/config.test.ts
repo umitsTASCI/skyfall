@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ConfigError,
   createDefaultConfig,
   exportConfig,
   mergeConfig,
@@ -137,4 +138,143 @@ test("loadConfig rejects corrupt files instead of overwriting them", () => {
   saveConfig(createDefaultConfig(), path);
   const loaded = loadConfig(path) as SkyfallConfig;
   assert.equal(loaded.version, 1);
+});
+
+function legacyConfigPath(label: string): string {
+  const dir = join(process.env.TEMP ?? tmpdir(), "opencode", "skyfall-tests", "legacy");
+  mkdirSync(dir, { recursive: true });
+  return join(dir, `${label}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+}
+
+test("loadConfig migrates legacy provider profiles without transport/preset", () => {
+  const path = legacyConfigPath("missing-fields");
+  const legacy = {
+    version: 1,
+    providers: {
+      active: "opencode-zen",
+      fallback: ["ollama"],
+      profiles: {
+        "opencode-zen": {
+          baseUrl: "https://opencode.ai/zen/v1",
+          model: "custom-model",
+          local: false,
+          vision: false,
+          consentToSendFrames: false,
+          maxTokens: 2048,
+          temperature: 0.4,
+        },
+        ollama: {
+          // Legacy local profile kept its own custom URL.
+          baseUrl: "http://127.0.0.1:11434/v1",
+          model: "qwen2.5vl:7b",
+          local: true,
+          vision: true,
+          consentToSendFrames: true,
+          maxTokens: 1024,
+          temperature: 0.2,
+        },
+      },
+    },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  };
+  writeFileSync(path, JSON.stringify(legacy), "utf8");
+  const loaded = loadConfig(path);
+  const zen = loaded.providers.profiles["opencode-zen"]!;
+  assert.equal(zen.preset, "opencode-zen");
+  assert.equal(zen.transport, "auto");
+  // Existing values are preserved, not overwritten by preset defaults.
+  assert.equal(zen.model, "custom-model");
+  assert.equal(zen.vision, false);
+  assert.equal(zen.maxTokens, 2048);
+  assert.equal(zen.temperature, 0.4);
+  assert.equal(loaded.providers.profiles.ollama!.transport, "direct");
+  assert.equal(loaded.providers.profiles.ollama!.preset, "ollama");
+  // Profiles absent from the legacy file still come from defaults.
+  assert.equal(loaded.providers.profiles.deepseek!.transport, "direct");
+  assert.equal(loaded.providers.active, "opencode-zen");
+  assert.deepEqual(loaded.providers.fallback, ["ollama"]);
+  assert.equal(loaded.privacy.providerConsent["opencode-zen"], true);
+});
+
+test("loadConfig gives unknown legacy profiles neutral defaults and resets invalid transports", () => {
+  const path = legacyConfigPath("unknown-and-invalid");
+  const legacy = {
+    version: 1,
+    providers: {
+      active: "opencode-zen",
+      profiles: {
+        "opencode-zen": {
+          preset: "opencode-zen",
+          transport: "carrier-pigeon",
+          baseUrl: "https://opencode.ai/zen/v1",
+          model: "deepseek-v4.1-flash-free",
+          local: false,
+          vision: true,
+          consentToSendFrames: false,
+          maxTokens: 1024,
+          temperature: 0.2,
+        },
+        "my-custom": {},
+        "legacy-zen": { baseUrl: "https://example.test/v1", model: "m" },
+      },
+    },
+  };
+  writeFileSync(path, JSON.stringify(legacy), "utf8");
+  const loaded = loadConfig(path);
+  // Invalid transport on a known preset falls back to that preset's transport.
+  assert.equal(loaded.providers.profiles["opencode-zen"]!.transport, "auto");
+  const custom = loaded.providers.profiles["my-custom"]!;
+  assert.deepEqual(custom, {
+    preset: "my-custom",
+    transport: "direct",
+    baseUrl: "",
+    model: "",
+    local: false,
+    vision: false,
+    consentToSendFrames: false,
+    maxTokens: 1024,
+    temperature: 0.2,
+  });
+  const legacyZen = loaded.providers.profiles["legacy-zen"]!;
+  assert.equal(legacyZen.preset, "legacy-zen");
+  // Unknown preset id defaults to auto only for the built-in Zen name.
+  assert.equal(legacyZen.transport, "direct");
+  assert.equal(legacyZen.baseUrl, "https://example.test/v1");
+  assert.equal(legacyZen.model, "m");
+});
+
+test("loadConfig still rejects an invalid transport on an unknown preset", () => {
+  const path = legacyConfigPath("unknown-invalid-transport");
+  const legacy = {
+    version: 1,
+    providers: {
+      active: "opencode-zen",
+      profiles: {
+        "opencode-zen": {
+          preset: "opencode-zen",
+          transport: "auto",
+          baseUrl: "https://opencode.ai/zen/v1",
+          model: "deepseek-v4.1-flash-free",
+          local: false,
+          vision: true,
+          consentToSendFrames: false,
+          maxTokens: 1024,
+          temperature: 0.2,
+        },
+        "my-custom": {
+          preset: "my-custom",
+          transport: "carrier-pigeon",
+          baseUrl: "",
+          model: "",
+          local: false,
+          vision: false,
+          consentToSendFrames: false,
+          maxTokens: 1024,
+          temperature: 0.2,
+        },
+      },
+    },
+  };
+  writeFileSync(path, JSON.stringify(legacy), "utf8");
+  assert.throws(() => loadConfig(path), ConfigError);
 });

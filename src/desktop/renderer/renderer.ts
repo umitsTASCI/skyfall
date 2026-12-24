@@ -3,8 +3,12 @@ type AgentEventView = import("../bridge.ts").AgentEventView;
 type VoiceEvent = Extract<AgentEventView, { type: "voice" }>["event"];
 type HelperSummary = import("../bridge.ts").HelperSummary;
 type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
+type ProviderSummary = import("../bridge.ts").ProviderSummary;
 type ProviderCapabilityResult = import("../../providers/capabilities.ts").ProviderCapabilityResult;
+type DiscoveredModel = import("../../providers/discovery.ts").DiscoveredModel;
+type DiscoveredProvider = import("../../providers/discovery.ts").DiscoveredProvider;
 type AgentMode = import("../../config/schema.ts").AgentMode;
+type ProviderTransport = import("../../config/schema.ts").ProviderTransport;
 type SkyfallConfig = import("../../config/schema.ts").SkyfallConfig;
 type ActionKind = import("../../protocol/actions.ts").ActionKind;
 
@@ -79,6 +83,16 @@ const confirmCancel = byId<HTMLButtonElement>("confirm-cancel");
 const confirmOk = byId<HTMLButtonElement>("confirm-ok");
 const onboardingOverlay = byId<HTMLDivElement>("onboarding-overlay");
 const onboardingCard = byId<HTMLDivElement>("onboarding-card");
+const paletteButton = byId<HTMLButtonElement>("palette-button");
+const paletteLayer = byId<HTMLDivElement>("palette-layer");
+const paletteScrim = byId<HTMLDivElement>("palette-scrim");
+const commandPalette = byId<HTMLElement>("command-palette");
+const paletteSearchIcon = byId<HTMLSpanElement>("palette-search-icon");
+const paletteInput = byId<HTMLInputElement>("palette-command");
+const paletteRunButton = byId<HTMLButtonElement>("palette-run");
+const paletteSettingsButton = byId<HTMLButtonElement>("palette-settings");
+const paletteCloseButton = byId<HTMLButtonElement>("palette-close");
+const paletteList = byId<HTMLDivElement>("palette-list");
 
 const MODES: AgentMode[] = ["dry_run", "guide", "background", "drive", "live"];
 
@@ -193,6 +207,13 @@ let onboardingNotice: { text: string; tone: "ok" | "error" } | null = null;
 let integrationTokenReveal: string | null = null;
 let integrationNotice: { text: string; tone: "ok" | "error" } | null = null;
 let integrationBusy = false;
+let modelSearchQuery = "";
+let modelQueryProvider: string | null = null;
+let catalogRefreshing = false;
+let lastCommand = "";
+let paletteActions: PaletteAction[] = [];
+let paletteItems: PaletteItem[] = [];
+let paletteSelectedIndex = 0;
 
 const ONBOARDING_STEPS = [
   {
@@ -205,7 +226,7 @@ const ONBOARDING_STEPS = [
   },
   {
     title: "Sağlayıcı ve model",
-    lead: "OpenCode/OpenChamber'de kullandığınız görüntü yetenekli modeller dahil her OpenAI uyumlu profili seçebilirsiniz.",
+    lead: "OpenCode/OpenChamber'in algıladığı sağlayıcıları seçin, API anahtarını girin, ardından yalnızca görüntü girdisini destekleyen modeli seçin.",
   },
   {
     title: "Güvenlik ve acil durdurma",
@@ -467,10 +488,12 @@ async function runTask(): Promise<void> {
     return;
   }
   showComposerError(null);
+  lastCommand = task;
   const result = await skyfall.run(task);
   if (result.accepted) {
     busy = true;
     renderComposer();
+    renderPaletteIfVisible();
   } else {
     showComposerError(result.message);
     appendActivity("warn", "Çalıştırma başlatılamadı.", `${result.code}: ${result.message}`);
@@ -633,6 +656,7 @@ function renderRail(): void {
 function openStatusSheet(): void {
   if (!statusSheet.hidden) return;
   if (!settingsDrawer.hidden) closeSettings();
+  closePalette();
   statusBackdrop.hidden = false;
   statusSheet.hidden = false;
   statusButton.setAttribute("aria-expanded", "true");
@@ -710,6 +734,7 @@ function renderAll(): void {
   renderKillBanner();
   renderSettingsTab(false);
   renderOnboarding(false);
+  renderPaletteIfVisible();
 }
 
 /* ---------- Agent events ---------- */
@@ -776,6 +801,8 @@ function handleAgentEvent(event: AgentEventView): void {
     case "run_started":
       busy = true;
       currentRunDry = event.mode === "dry_run" || event.mode === "guide";
+      lastCommand = event.task;
+      paletteActions = [];
       showComposerError(null);
       appendActivity(
         "info",
@@ -785,6 +812,7 @@ function handleAgentEvent(event: AgentEventView): void {
       );
       renderComposer();
       renderModes();
+      renderPaletteIfVisible();
       return;
     case "provider_fallback":
       appendActivity(
@@ -833,6 +861,7 @@ function handleAgentEvent(event: AgentEventView): void {
       );
       renderComposer();
       renderModes();
+      renderPaletteIfVisible();
       return;
     }
     case "session": {
@@ -861,10 +890,16 @@ function handleAgentEvent(event: AgentEventView): void {
             `${formatAction(record.action)}${target}${record.note ? ` · ${record.note}` : ""}`,
             event.at,
           );
+          pushPaletteAction(
+            record.action.action,
+            paletteActionTitle(record.action.action),
+            formatAction(record.action),
+          );
           return;
         }
         case "say":
           appendActivity("say", `Skyfall: ${inner.text}`, undefined, event.at);
+          pushPaletteAction("say", "Skyfall konuşur", truncate(inner.text, 180));
           return;
         case "blocked":
           appendActivity(
@@ -876,6 +911,7 @@ function handleAgentEvent(event: AgentEventView): void {
           return;
         case "done":
           appendActivity("success", "Tamamlandı.", inner.message, event.at);
+          pushPaletteAction("done", "Görev tamamlandı", inner.message ?? "Tamamlandı");
           return;
         case "error":
           appendActivity("danger", "Hata", inner.message, event.at);
@@ -1181,6 +1217,7 @@ function clearIntegrationView(): void {
 function openSettings(tab?: string): void {
   if (tab) activeTab = tab;
   closeStatusSheet();
+  closePalette();
   if (settingsDrawer.hidden) clearIntegrationView();
   settingsBackdrop.hidden = false;
   settingsDrawer.hidden = false;
@@ -1351,61 +1388,562 @@ function capabilityShort(cap: ProviderCapabilityResult): string {
   return parts.join(" · ");
 }
 
+function transportLabel(transport: ProviderTransport): string {
+  switch (transport) {
+    case "gateway":
+      return "OpenCode gateway";
+    case "auto":
+      return "Otomatik (doğrudan → gateway)";
+    case "direct":
+      return "Doğrudan HTTP";
+  }
+}
+
+function catalogProviderFor(provider: ProviderSummary): DiscoveredProvider | undefined {
+  if (!state) return undefined;
+  const direct = state.catalog.providers.find((item) => item.id === provider.id);
+  if (direct) return direct;
+  if (provider.preset === "opencode-zen") {
+    return state.catalog.providers.find((item) => item.id === "opencode");
+  }
+  return undefined;
+}
+
+function providerSelectDisabled(provider: ProviderSummary): boolean {
+  if (provider.online === false) return true;
+  if (provider.discovered && provider.imageModels === 0) return true;
+  return false;
+}
+
+interface ProviderListEntry {
+  profileId: string;
+  summary?: ProviderSummary;
+  discovered?: DiscoveredProvider;
+}
+
+function buildProviderEntries(): ProviderListEntry[] {
+  if (!state) return [];
+  const entries: ProviderListEntry[] = [];
+  const seen = new Set<string>();
+  const summaries = state.providers;
+  for (const discovered of state.catalog.providers) {
+    const profileId =
+      discovered.id === "opencode" && summaries.some((item) => item.id === "opencode-zen")
+        ? "opencode-zen"
+        : discovered.id;
+    seen.add(profileId);
+    entries.push({
+      profileId,
+      ...(summaries.find((item) => item.id === profileId) === undefined
+        ? {}
+        : { summary: summaries.find((item) => item.id === profileId) }),
+      discovered,
+    });
+  }
+  const rest = summaries
+    .filter((provider) => !seen.has(provider.id))
+    .sort((a, b) => {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      const aKnown = a.discovered ? 0 : 1;
+      const bKnown = b.discovered ? 0 : 1;
+      if (aKnown !== bKnown) return aKnown - bKnown;
+      if (a.imageModels !== b.imageModels) return b.imageModels - a.imageModels;
+      return a.name.localeCompare(b.name, "tr");
+    });
+  for (const provider of rest) {
+    const discovered = catalogProviderFor(provider);
+    entries.push({
+      profileId: provider.id,
+      summary: provider,
+      ...(discovered === undefined ? {} : { discovered }),
+    });
+  }
+  return entries;
+}
+
+async function chooseProviderFromCatalog(providerId: string): Promise<void> {
+  setSaveStatus("Sağlayıcı seçiliyor…", null);
+  try {
+    const result = await skyfall.selectProvider(providerId);
+    if (!result.ok) {
+      setSaveStatus(result.errors[0] ?? "Sağlayıcı seçilemedi.", "error");
+      return;
+    }
+    modelSearchQuery = "";
+    modelQueryProvider = null;
+    applyState(result.state);
+    setSaveStatus("Sağlayıcı seçildi. Gerekiyorsa API anahtarını girip görüntülü modeli seçin.", "ok");
+  } catch (error) {
+    setSaveStatus(error instanceof Error ? error.message : "Sağlayıcı seçilemedi.", "error");
+  }
+}
+
+async function chooseModelFromCatalog(providerId: string, modelId: string): Promise<void> {
+  setSaveStatus("Model seçiliyor…", null);
+  try {
+    const result = await skyfall.selectModel(providerId, modelId);
+    if (!result.ok) {
+      setSaveStatus(result.errors[0] ?? "Model seçilemedi.", "error");
+      return;
+    }
+    applyState(result.state);
+    setSaveStatus("Görüntü destekli model seçildi.", "ok");
+  } catch (error) {
+    setSaveStatus(error instanceof Error ? error.message : "Model seçilemedi.", "error");
+  }
+}
+
+async function refreshCatalogFromUi(): Promise<void> {
+  if (catalogRefreshing) return;
+  catalogRefreshing = true;
+  setSaveStatus("OpenCode sağlayıcıları taranıyor…", null);
+  renderSettingsTab(true);
+  try {
+    const result = await skyfall.refreshCatalog();
+    if (result.state) applyState(result.state);
+    if (!result.ok) {
+      setSaveStatus(result.errors[0] ?? "Sağlayıcı kataloğu yenilenemedi.", "error");
+    } else {
+      setSaveStatus("Sağlayıcı kataloğu güncellendi.", "ok");
+    }
+  } catch (error) {
+    setSaveStatus(
+      error instanceof Error ? error.message : "Sağlayıcı kataloğu yenilenemedi.",
+      "error",
+    );
+  } finally {
+    catalogRefreshing = false;
+    renderSettingsTab(true);
+  }
+}
+
 function buildProviderTab(panel: HTMLElement): void {
   if (!state) return;
-  const active = state.providers.find((provider) => provider.active);
   addIntro(
     panel,
-    "Sağlayıcı profilleri. Bulut planlayıcı yalnızca metin durum ve görev alır; 45–60 FPS kare akışı asla bulut modele gönderilmez.",
+    "Sağlayıcılar OpenCode kurulumundan otomatik alınır: sağlayıcı seçin, API anahtarını girin, ardından yalnızca görüntü girdisini destekleyen modeli seçin. Bulut planlayıcı yalnızca metin durum ve görev alır; 45–60 FPS kare akışı asla bulut modele gönderilmez.",
   );
 
-  const cards = h("div");
-  for (const provider of state.providers) {
-    const card = h("button", `provider-card${provider.active ? " active" : ""}`);
-    card.type = "button";
-    const top = h("div", "provider-card-top");
-    top.append(
-      h("span", "provider-name", provider.id),
-      badge(provider.local ? "YEREL" : "BULUT", provider.local ? "mint" : "amber"),
-    );
-    card.append(top, h("span", "provider-model", `${provider.model} · ${provider.baseUrl}`));
-    if (provider.blockers.length > 0) {
-      card.append(h("span", "provider-model", `Engel: ${provider.blockers.map((b) => b.message).join(" · ")}`));
-    }
-    if (provider.capability) {
-      card.append(h("span", "provider-model", capabilityShort(provider.capability)));
-    }
-    card.addEventListener("click", () => {
-      if (!provider.active) void savePatch({ providers: { active: provider.id } });
-    });
-    cards.append(card);
+  const catalog = state.catalog;
+  const catalogGroup = h("section", "settings-group");
+  const catalogBar = h("div", "catalog-bar");
+  const catalogBarText = h("div", "catalog-bar-text");
+  catalogBarText.append(
+    h("div", "settings-group-title", "SAĞLAYICILAR · OPENCODE KATALOĞU"),
+    h(
+      "span",
+      "catalog-meta",
+      catalog.providers.length > 0
+        ? `${catalog.providers.length} sağlayıcı · ${new Date(catalog.generatedAt).toLocaleString("tr-TR")}`
+        : catalog.error
+          ? "Katalog alınamadı."
+          : "Katalog henüz yüklenmedi.",
+    ),
+  );
+  const refreshButton = h(
+    "button",
+    "btn btn-sm catalog-refresh",
+    catalogRefreshing ? "Taranıyor…" : "Kataloğu yenile",
+  );
+  refreshButton.type = "button";
+  refreshButton.id = "provider-refresh-catalog";
+  refreshButton.disabled = catalogRefreshing;
+  refreshButton.addEventListener("click", () => {
+    void refreshCatalogFromUi();
+  });
+  catalogBar.append(catalogBarText, refreshButton);
+  catalogGroup.append(catalogBar);
+  if (catalog.error) {
+    catalogGroup.append(h("p", "tab-note integration-error catalog-error", catalog.error));
   }
-  panel.append(cards);
-  if (!active) return;
+  const entries = buildProviderEntries();
+  const providerList = h("div", "provider-list");
+  if (entries.length === 0) {
+    providerList.append(
+      h(
+        "p",
+        "tab-note provider-empty",
+        "Henüz sağlayıcı profili yok. OpenCode kurulumundaki sağlayıcıları ve görüntü destekli modelleri almak için “Kataloğu yenile”ye basın.",
+      ),
+    );
+  }
+  for (const entry of entries) {
+    const summary = entry.summary;
+    const discovered = entry.discovered;
+    if (!summary) {
+      const card = h("button", "provider-card");
+      card.type = "button";
+      card.disabled = true;
+      const top = h("div", "provider-card-top");
+      const title = h("span", "provider-card-title");
+      title.append(
+        h("span", "provider-card-name", discovered?.name ?? entry.profileId),
+        h("span", "provider-card-id mono", entry.profileId),
+      );
+      const flags = h("span", "provider-card-badges");
+      flags.append(badge("PROFİL YOK", "danger"));
+      top.append(title, flags);
+      card.append(
+        top,
+        h(
+          "span",
+          "provider-card-meta",
+          `${discovered?.models.length ?? 0} görüntülü model · Profil oluşturulamadı; “Kataloğu yenile”yi deneyin.`,
+        ),
+      );
+      providerList.append(card);
+      continue;
+    }
+    const selectable = !providerSelectDisabled(summary);
+    const card = h("button", `provider-card${summary.active ? " active" : ""}`);
+    card.type = "button";
+    card.dataset.providerId = summary.id;
+    card.disabled = !summary.active && !selectable;
+    card.setAttribute("aria-pressed", String(summary.active));
+    const top = h("div", "provider-card-top");
+    const title = h("span", "provider-card-title");
+    title.append(
+      h("span", "provider-card-name", summary.name),
+      h("span", "provider-card-id mono", summary.id),
+    );
+    const flags = h("span", "provider-card-badges");
+    if (summary.active) flags.append(badge("ETKİN", "info"));
+    flags.append(badge(summary.local ? "YEREL" : "BULUT", summary.local ? "mint" : "amber"));
+    if (discovered) {
+      flags.append(
+        badge(
+          `${discovered.models.length} GÖRÜNTÜLÜ`,
+          discovered.models.length > 0 ? "muted" : "danger",
+        ),
+      );
+    }
+    top.append(title, flags);
+    card.append(top);
+    const metaParts = [
+      transportLabel(summary.transport),
+      discovered
+        ? summary.model
+          ? `seçili model: ${summary.model}`
+          : "model seçilmedi"
+        : "katalog dışı özel profil",
+    ];
+    if (summary.local && discovered) {
+      metaParts.push(
+        summary.online === true
+          ? "yerel sunucu çevrimiçi"
+          : summary.online === false
+            ? "yerel sunucu çevrimdışı"
+            : "yerel sunucu bilinmiyor",
+      );
+    }
+    card.append(h("span", "provider-card-meta", metaParts.join(" · ")));
+    if (discovered && discovered.models.length === 0) {
+      card.append(
+        h(
+          "span",
+          "provider-card-flag danger",
+          "Bu sağlayıcıda görüntü destekli model bulunmuyor; seçilemez.",
+        ),
+      );
+    } else if (summary.online === false) {
+      card.append(
+        h(
+          "span",
+          "provider-card-flag danger",
+          "Yerel sunucu yanıt vermiyor; çevrimiçi olunca kataloğu yenileyin.",
+        ),
+      );
+    } else if (discovered && summary.modelImageCapable === false) {
+      card.append(
+        h(
+          "span",
+          "provider-card-flag",
+          "Seçili model görüntü girdisini desteklemiyor; sağlayıcı seçilince ilk görüntülü model atanır.",
+        ),
+      );
+    } else if (!discovered) {
+      card.append(
+        h(
+          "span",
+          "provider-card-flag",
+          "OpenCode kataloğunda yok; model adı profil ayarlarından elle girilir.",
+        ),
+      );
+    }
+    if (!summary.active && selectable) {
+      card.addEventListener("click", () => {
+        void chooseProviderFromCatalog(summary.id);
+      });
+    }
+    providerList.append(card);
+  }
+  catalogGroup.append(providerList);
+  panel.append(catalogGroup);
 
-  const base = `providers.profiles.${active.id}`;
-  addGroup(panel, `PROFİL · ${active.id.toUpperCase()}`, [
-    fSelect("Ön ayar", `${base}.preset`, [
-      { value: "opencode-zen", label: "OpenCode Zen" },
-      { value: "deepseek", label: "DeepSeek" },
-      { value: "ollama", label: "Ollama (yerel)" },
-      { value: "custom", label: "Özel (OpenAI uyumlu)" },
-    ]),
-    fText("Base URL", `${base}.baseUrl`, {
-      help: "Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1 veya http://127.0.0.1:11434/v1",
-    }),
-    fText("Model", `${base}.model`, {
-      help: "OpenCode/OpenChamber'de seçtiğiniz model kimliği (görüntü yeteneği profil bayrağından yönetilir).",
-    }),
-    fToggle("Yerel uç nokta", `${base}.local`, {
-      help: "Yalnızca loopback (127.0.0.1 / localhost) adresleri gerçekten yerel sayılır; uzak adres bulut kuralına tabidir.",
-    }),
-    fToggle("Görüntü (vision) desteği", `${base}.vision`, {
-      help: "Kapalıysa planlayıcı yalnızca metin ve yerel algı durumunu kullanır.",
-    }),
-    fNumber("Maks. çıktı token", `${base}.maxTokens`, { min: 64, max: 32768, step: 1 }),
-    fNumber("Sıcaklık", `${base}.temperature`, { min: 0, max: 2, step: 0.05 }),
-  ]);
+  const active = state.providers.find((provider) => provider.active);
+  if (!active) {
+    addNote(panel, "Etkin sağlayıcı profili bulunamadı.");
+    return;
+  }
+  const discovered = catalogProviderFor(active);
+
+  const summaryGroup = h("section", "settings-group");
+  summaryGroup.append(h("div", "settings-group-title", "SEÇİLİ SAĞLAYICI"));
+  const summaryWrap = h("div", "provider-summary-wrap");
+  const summaryCard = h("div", "provider-card active provider-summary");
+  const summaryTop = h("div", "provider-card-top");
+  const summaryTitle = h("span", "provider-card-title");
+  summaryTitle.append(
+    h("span", "provider-card-name", active.name),
+    h("span", "provider-card-id mono", active.id),
+  );
+  const summaryFlags = h("span", "provider-card-badges");
+  summaryFlags.append(
+    badge(active.local ? "YEREL" : "BULUT", active.local ? "mint" : "amber"),
+    badge(transportLabel(active.transport), active.transport === "gateway" ? "info" : "muted"),
+  );
+  summaryTop.append(summaryTitle, summaryFlags);
+  summaryCard.append(
+    summaryTop,
+    h(
+      "span",
+      "provider-card-meta",
+      `Model: ${active.model || "seçilmedi"} · ${active.baseUrl || "baseUrl yok (gateway)"}`,
+    ),
+  );
+  if (active.blockers.length > 0) {
+    const list = h("ul", "blocker-list padded");
+    for (const blocker of active.blockers) list.append(h("li", "", blocker.message));
+    summaryCard.append(list);
+  }
+  summaryWrap.append(summaryCard);
+  summaryGroup.append(summaryWrap);
+  panel.append(summaryGroup);
+
+  const keyGroup = h("section", "settings-group");
+  keyGroup.append(h("div", "settings-group-title", "API ANAHTARI · DPAPI KASASI"));
+  const keyVaultAvailable = state.vault.persistent === true;
+  const keyVaultNote = keyVaultAvailable
+    ? "Anahtar Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz, ayar dosyasına veya günlüklere girmez."
+    : "Şifreli kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.";
+  const keyTransportNote =
+    active.transport === "gateway"
+      ? "Bu profil OpenCode gateway üzerinden çalışır ve OpenCode'un kendi kimlik bilgilerini kullanır; Skyfall kasasında anahtar gerekmez. İsterseniz yine de kaydedebilirsiniz. "
+      : active.local
+        ? "Yerel sağlayıcılar çoğunlukla anahtar istemez; gerekirse ekleyebilirsiniz. "
+        : "";
+  const keyField = h("div", "field field-wide");
+  const keyInfo = h("div", "field-info");
+  const keyLabel = h("span", "field-label", `${active.name} API anahtarı`);
+  keyInfo.append(keyLabel, h("span", "field-help", `${keyTransportNote}${keyVaultNote}`));
+  const keyRow = h("div", "key-row");
+  const keyInput = h("input", "inp");
+  keyInput.id = "provider-api-key-input";
+  keyInput.type = "password";
+  keyInput.autocomplete = "off";
+  keyInput.spellcheck = false;
+  keyInput.setAttribute("aria-label", `${active.id} API anahtarı`);
+  keyInput.placeholder = active.apiKeyConfigured
+    ? "Yeni anahtar gir (mevcut anahtar gizli)"
+    : keyVaultAvailable
+      ? "API anahtarı (DPAPI kasasına şifreli kaydedilir)"
+      : "Oturumluk anahtar (kaydedilmez)";
+  const saveKeyButton = h(
+    "button",
+    "btn btn-sm",
+    active.apiKeyConfigured ? "Değiştir" : "Kaydet",
+  );
+  saveKeyButton.type = "button";
+  saveKeyButton.id = "provider-api-key-save";
+  const clearKeyButton = h("button", "btn btn-ghost btn-sm", "Sil");
+  clearKeyButton.type = "button";
+  clearKeyButton.id = "provider-api-key-clear";
+  clearKeyButton.disabled = !active.apiKeyConfigured;
+
+  const saveKey = async (): Promise<void> => {
+    const raw = keyInput.value;
+    keyInput.value = "";
+    if (!raw.trim()) {
+      setSaveStatus("API anahtarı boş olamaz.", "error");
+      return;
+    }
+    const providerId = active.id;
+    try {
+      const result = await skyfall.setApiKey(providerId, raw);
+      if (!result.ok) {
+        setSaveStatus(result.errors[0] ?? "Anahtar kaydedilemedi.", "error");
+        return;
+      }
+      applyState(result.state);
+      setSaveStatus(
+        result.state.vault.persistent
+          ? "Anahtar DPAPI kasasına kaydedildi."
+          : "Anahtar oturum belleğine alındı.",
+        "ok",
+      );
+      if (isEditingSettings()) renderSettingsTab(true);
+    } catch (error) {
+      setSaveStatus(error instanceof Error ? error.message : "Anahtar kaydedilemedi.", "error");
+    }
+  };
+  saveKeyButton.addEventListener("click", () => {
+    void saveKey();
+  });
+  keyInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void saveKey();
+    }
+  });
+  clearKeyButton.addEventListener("click", () => {
+    const providerId = active.id;
+    void skyfall
+      .clearApiKey(providerId)
+      .then((result) => {
+        if (!result.ok) {
+          setSaveStatus(result.errors[0] ?? "Anahtar silinemedi.", "error");
+          return;
+        }
+        applyState(result.state);
+        setSaveStatus(
+          result.state.vault.persistent ? "Anahtar kasadan silindi." : "Anahtar bellekten silindi.",
+          "ok",
+        );
+      })
+      .catch((error: unknown) => {
+        setSaveStatus(
+          error instanceof Error ? error.message : "Anahtar silinemedi.",
+          "error",
+        );
+      });
+  });
+  keyRow.append(keyInput, saveKeyButton, clearKeyButton);
+  keyField.append(keyInfo, keyRow);
+  keyGroup.append(keyField);
+  const statusField = h("div", "field");
+  const statusInfo = h("div", "field-info");
+  statusInfo.append(
+    h("span", "field-label", "Durum"),
+    h(
+      "span",
+      "field-help",
+      active.apiKeyConfigured
+        ? state.vault.persistent
+          ? "Anahtar şifreli kasada tanımlı."
+          : "Anahtar oturumda tanımlı."
+        : state.vault.error
+          ? `Kasa hatası: ${state.vault.error}`
+          : active.transport === "gateway"
+            ? "Anahtar tanımlı değil; gateway OpenCode kimlik bilgilerini kullanır."
+            : "Anahtar tanımlı değil.",
+    ),
+  );
+  statusField.append(statusInfo);
+  keyGroup.append(statusField);
+  panel.append(keyGroup);
+
+  const modelGroup = h("section", "settings-group");
+  modelGroup.append(
+    h(
+      "div",
+      "settings-group-title",
+      discovered
+        ? `GÖRÜNTÜ DESTEKLİ MODELLER · ${discovered.models.length}`
+        : "GÖRÜNTÜ DESTEKLİ MODELLER",
+    ),
+  );
+  if (!discovered) {
+    modelGroup.append(
+      h(
+        "p",
+        "tab-note model-empty",
+        state.catalog.error
+          ? `Katalog alınamadı: ${state.catalog.error} Özel profillerde model alanını aşağıdaki profil ayarlarından düzenleyebilirsiniz.`
+          : "Bu profil OpenCode kataloğunda bulunamadı. Görüntü destekli modelleri otomatik listelemek için “Kataloğu yenile”ye basın; özel profillerde model alanı aşağıdaki profil ayarlarındadır.",
+      ),
+    );
+  } else if (discovered.models.length === 0) {
+    modelGroup.append(
+      h(
+        "p",
+        "tab-note integration-error model-empty",
+        "Bu sağlayıcıda görüntü destekli model bulunmuyor. Bu sağlayıcı seçilemez; başka bir sağlayıcı seçin.",
+      ),
+    );
+  } else {
+    if (active.modelImageCapable === true) {
+      modelGroup.append(
+        h("div", "model-current", `Seçili model görüntü girdisini destekliyor: ${active.model}`),
+      );
+    } else {
+      modelGroup.append(
+        h(
+          "div",
+          "model-current model-warning",
+          active.model
+            ? `Seçili model (${active.model}) görüntü girdisini desteklemiyor. Aşağıdaki listeden bir model seçin.`
+            : "Henüz görüntü destekli model seçilmedi. Aşağıdaki listeden bir model seçin.",
+        ),
+      );
+    }
+    if (modelQueryProvider !== active.id) {
+      modelSearchQuery = "";
+      modelQueryProvider = active.id;
+    }
+    const searchRow = h("div", "model-search-row");
+    const searchInput = h("input", "inp model-search");
+    searchInput.id = "provider-model-search";
+    searchInput.type = "text";
+    searchInput.autocomplete = "off";
+    searchInput.spellcheck = false;
+    searchInput.placeholder = `${discovered.models.length} görüntülü model içinde ara…`;
+    searchInput.setAttribute("aria-label", "Görüntülü model ara");
+    searchInput.value = modelSearchQuery;
+    searchRow.append(searchInput);
+    modelGroup.append(searchRow);
+    const listWrap = h("div", "model-list");
+    const renderModels = (): void => {
+      listWrap.replaceChildren();
+      const needle = modelSearchQuery.trim().toLocaleLowerCase("tr");
+      const filtered = discovered.models.filter((model: DiscoveredModel) => {
+        if (!needle) return true;
+        return `${model.name} ${model.id}`.toLocaleLowerCase("tr").includes(needle);
+      });
+      if (filtered.length === 0) {
+        listWrap.append(
+          h("p", "tab-note model-empty", "Aramayla eşleşen görüntü destekli model yok."),
+        );
+        return;
+      }
+      for (const model of filtered) {
+        const selected = active.model === model.id && active.modelImageCapable === true;
+        const row = h("button", `model-row${selected ? " selected" : ""}`);
+        row.type = "button";
+        row.dataset.modelId = model.id;
+        row.setAttribute("aria-pressed", String(selected));
+        const mark = h("span", "model-mark", selected ? "✓" : "");
+        const info = h("span", "model-info");
+        info.append(h("span", "model-name", model.name), h("span", "model-id mono", model.id));
+        const tags = h("span", "model-tags");
+        if (model.free) tags.append(badge("ÜCRETSİZ", "mint"));
+        if (selected) tags.append(badge("SEÇİLİ", "info"));
+        row.append(mark, info, tags);
+        row.addEventListener("click", () => {
+          if (selected) return;
+          void chooseModelFromCatalog(active.id, model.id);
+        });
+        listWrap.append(row);
+      }
+    };
+    searchInput.addEventListener("input", () => {
+      modelSearchQuery = searchInput.value;
+      modelQueryProvider = active.id;
+      renderModels();
+    });
+    renderModels();
+    modelGroup.append(listWrap);
+  }
+  panel.append(modelGroup);
 
   const capGroup = h("section", "settings-group");
   capGroup.append(h("div", "settings-group-title", "BAĞLANTI VE YETENEK TESTİ"));
@@ -1480,13 +2018,6 @@ function buildProviderTab(panel: HTMLElement): void {
   capGroup.append(testBtn);
   panel.append(capGroup);
 
-  addGroup(panel, "YEDEKLEME", [
-    fLines("Yedek sağlayıcılar (sırayla)", "providers.fallback", {
-      placeholder: "ollama\ndeepseek",
-      help: "Aktif sağlayıcı ilk yanıt gelmeden başarısız olursa (ağ hatası, HTTP hatası, zaman aşımı) bu profiller sırayla denenir. Yalnızca yalnızca-yerel modunu, izin, API anahtarı ve ağ listesi kurallarını geçen profiller kullanılabilir. Boşsa yedek denenmez.",
-    }),
-  ]);
-
   addGroup(panel, "İZİNLER", [
     {
       label: "Bulut sağlayıcı izni",
@@ -1498,110 +2029,57 @@ function buildProviderTab(panel: HTMLElement): void {
         state ? readPath(state.config, `privacy.providerConsent.${active.id}`) === true : false,
       patch: (value) => buildPatch(`privacy.providerConsent.${active.id}`, value),
     },
-    fToggle("Ekran karelerini bu sağlayıcıya gönder", `${base}.consentToSendFrames`, {
+    fToggle("Ekran karelerini bu sağlayıcıya gönder", `providers.profiles.${active.id}.consentToSendFrames`, {
       help: `Etkili olması için Gizlilik sekmesinde "Bulutla kare paylaş" da açık olmalı. Şu an: ${active.framesAllowed ? "paylaşım izinli" : "paylaşım kapalı"}.`,
     }),
   ]);
 
-  const keyGroup = h("section", "settings-group");
-  keyGroup.append(h("div", "settings-group-title", "API ANAHTARI · DPAPI KASASI"));
-  const keyVaultAvailable = state?.vault.persistent === true;
-  const keyField = h("div", "field field-wide");
-  const keyInfo = h("div", "field-info");
-  const keyLabel = h("span", "field-label", `${active.id} için API anahtarı`);
-  keyInfo.append(
-    keyLabel,
-    h(
-      "span",
-      "field-help",
-      keyVaultAvailable
-        ? "Anahtar Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz, ayar dosyasına veya günlüklere girmez."
-        : "Şifreli kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.",
-    ),
-  );
-  const keyRow = h("div", "key-row");
-  const keyInput = h("input", "inp");
-  keyInput.type = "password";
-  keyInput.autocomplete = "off";
-  keyInput.spellcheck = false;
-  keyInput.setAttribute("aria-label", `${active.id} API anahtarı`);
-  keyInput.placeholder = active.apiKeyConfigured
-    ? "Yeni anahtar gir (mevcut anahtar gizli)"
-    : keyVaultAvailable
-      ? "API anahtarı (DPAPI kasasına şifreli kaydedilir)"
-      : "Oturumluk anahtar (kaydedilmez)";
-  const saveKeyButton = h("button", "btn btn-sm", active.apiKeyConfigured ? "Değiştir" : "Kaydet");
-  saveKeyButton.type = "button";
-  const clearKeyButton = h("button", "btn btn-ghost btn-sm", "Sil");
-  clearKeyButton.type = "button";
-  clearKeyButton.disabled = !active.apiKeyConfigured;
+  addGroup(panel, "YEDEKLEME", [
+    fLines("Yedek sağlayıcılar (sırayla)", "providers.fallback", {
+      placeholder: "ollama\ndeepseek",
+      help: "Aktif sağlayıcı ilk yanıt gelmeden başarısız olursa (ağ hatası, HTTP hatası, zaman aşımı) bu profiller sırayla denenir. Yalnızca yerel mod, izin, API anahtarı ve ağ listesi kurallarını geçen profiller kullanılabilir. Boşsa yedek denenmez.",
+    }),
+  ]);
 
-  const saveKey = async (): Promise<void> => {
-    const raw = keyInput.value;
-    keyInput.value = "";
-    if (!raw.trim()) {
-      setSaveStatus("API anahtarı boş olamaz.", "error");
-      return;
-    }
-    const providerId = active.id;
-    const result = await skyfall.setApiKey(providerId, raw);
-    if (!result.ok) {
-      setSaveStatus(result.errors[0] ?? "Anahtar kaydedilemedi.", "error");
-      return;
-    }
-    applyState(result.state);
-    setSaveStatus(
-      result.state.vault.persistent
-        ? "Anahtar DPAPI kasasına kaydedildi."
-        : "Anahtar oturum belleğine alındı.",
-      "ok",
-    );
-  };
-  saveKeyButton.addEventListener("click", () => {
-    void saveKey();
-  });
-  keyInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      void saveKey();
-    }
-  });
-  clearKeyButton.addEventListener("click", () => {
-    const providerId = active.id;
-    void skyfall.clearApiKey(providerId).then((result) => {
-      if (!result.ok) {
-        setSaveStatus(result.errors[0] ?? "Anahtar silinemedi.", "error");
-        return;
-      }
-      applyState(result.state);
-      setSaveStatus(
-        result.state.vault.persistent ? "Anahtar kasadan silindi." : "Anahtar bellekten silindi.",
-        "ok",
-      );
+  const base = `providers.profiles.${active.id}`;
+  const presetOptions: SelectOption[] = [
+    { value: "opencode-zen", label: "OpenCode Zen" },
+    { value: "deepseek", label: "DeepSeek" },
+    { value: "ollama", label: "Ollama (yerel)" },
+    { value: "custom", label: "Özel (OpenAI uyumlu)" },
+  ];
+  if (!presetOptions.some((option) => option.value === active.preset)) {
+    presetOptions.unshift({
+      value: active.preset,
+      label: `${discovered?.name ?? active.name} (${active.preset})`,
     });
-  });
-  keyRow.append(keyInput, saveKeyButton, clearKeyButton);
-  keyField.append(keyInfo, keyRow);
-  keyGroup.append(keyField);
-  const statusField = h("div", "field");
-  const statusInfo = h("div", "field-info");
-  statusInfo.append(
-    h("span", "field-label", "Durum"),
-    h(
-      "span",
-      "field-help",
-      active.apiKeyConfigured
-        ? state?.vault.persistent
-          ? "Anahtar şifreli kasada tanımlı."
-          : "Anahtar oturumda tanımlı."
-        : state?.vault.error
-          ? `Kasa hatası: ${state.vault.error}`
-          : "Anahtar tanımlı değil.",
-    ),
-  );
-  statusField.append(statusInfo);
-  keyGroup.append(statusField);
-  panel.append(keyGroup);
+  }
+  addGroup(panel, `PROFİL AYARLARI · ${active.name.toLocaleUpperCase("tr")}`, [
+    fSelect("Taşıma", `${base}.transport`, [
+      { value: "auto", label: "Otomatik (doğrudan → gateway)" },
+      { value: "direct", label: "Doğrudan HTTP" },
+      { value: "gateway", label: "OpenCode gateway" },
+    ], {
+      help: "Doğrudan HTTP, sağlayıcıya Skyfall API anahtarıyla gider. OpenCode gateway, OpenCode'un kendi kimlik bilgilerini kullanır ve Skyfall kasasında anahtar istemez. Otomatik önce doğrudanı dener, ilk parça gelmeden hata olursa gateway'e düşer.",
+    }),
+    fSelect("Ön ayar", `${base}.preset`, presetOptions, {
+      help: "Profilin sağlayıcı ailesi; katalog eşlemesi ve varsayılan alanlar bu ön ayardan türetilir.",
+    }),
+    fText("Base URL", `${base}.baseUrl`, {
+      help: "Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1 veya http://127.0.0.1:11434/v1",
+    }),
+    fText("Model", `${base}.model`, {
+      help: "Katalogdaki sağlayıcılar için modeli yukarıdaki görüntü destekli model listesinden seçin. Bu alan yalnızca katalog dışı özel profiller içindir.",
+    }),
+    fToggle("Yerel uç nokta", `${base}.local`, {
+      help: "Yalnızca loopback (127.0.0.1 / localhost) adresleri gerçekten yerel sayılır; uzak adres bulut kuralına tabidir.",
+    }),
+    fToggle("Görüntü (vision) desteği", `${base}.vision`, {
+      help: "Katalogdan görüntü destekli model seçildiğinde otomatik açılır. Katalog dışı profillerde kapatılırsa planlayıcı yalnızca metin ve yerel algı durumunu kullanır.",
+    }),
+    fNumber("Maks. çıktı token", `${base}.maxTokens`, { min: 64, max: 32768, step: 1 }),
+    fNumber("Sıcaklık", `${base}.temperature`, { min: 0, max: 2, step: 0.05 }),
+  ]);
 
   if (active.blockers.length > 0) {
     const warn = h("section", "settings-group");
@@ -2312,24 +2790,54 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     const selectInfo = h("div", "field-info");
     selectInfo.append(
       h("span", "field-label", "Sağlayıcı profili"),
-      h("span", "field-help", "OpenCode/OpenChamber'de kullandığınız modeli buradan etkinleştirebilirsiniz."),
+      h(
+        "span",
+        "field-help",
+        "Yalnızca görüntü destekli modeli olan ve çevrimiçi sağlayıcılar seçilebilir.",
+      ),
     );
     const selectControl = h("div", "field-control");
     const select = h("select", "inp inp-select");
     select.id = "onboarding-provider-select";
     select.setAttribute("aria-label", "Sağlayıcı profili");
-    for (const provider of state.providers) {
+    for (const entry of buildProviderEntries()) {
+      const summary = entry.summary;
+      if (!summary) continue;
       const option = h("option");
-      option.value = provider.id;
-      option.textContent = `${provider.id} · ${provider.model}`;
+      option.value = summary.id;
+      const flags: string[] = [];
+      if (summary.active) flags.push("etkin");
+      if (summary.online === false) flags.push("çevrimdışı");
+      else if (entry.discovered) {
+        flags.push(
+          entry.discovered.models.length > 0
+            ? `${entry.discovered.models.length} görüntülü model`
+            : "görüntülü model yok",
+        );
+      } else if (summary.discovered) flags.push("görüntülü model yok");
+      else flags.push("katalog dışı özel profil");
+      option.textContent = `${summary.name} · ${summary.id} · ${flags.join(" · ")}`;
+      option.disabled = !summary.active && providerSelectDisabled(summary);
+      if (summary.id === active.id) option.selected = true;
       select.append(option);
     }
     select.value = active.id;
     select.addEventListener("change", () => {
-      void applyOnboardingPatch(
-        { providers: { active: select.value } },
-        `Etkin sağlayıcı: ${select.value}`,
-      );
+      const providerId = select.value;
+      void (async () => {
+        const result = await skyfall.selectProvider(providerId);
+        if (!result.ok) {
+          onboardingNotice = {
+            text: result.errors[0] ?? "Sağlayıcı seçilemedi.",
+            tone: "error",
+          };
+          renderOnboarding(true);
+          return;
+        }
+        applyState(result.state);
+        onboardingNotice = { text: "Sağlayıcı seçildi.", tone: "ok" };
+        renderOnboarding(true);
+      })();
     });
     selectControl.append(select);
     selectRow.append(selectInfo, selectControl);
@@ -2343,7 +2851,11 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     );
     providerCard.append(
       providerTop,
-      h("span", "provider-model mono", active.baseUrl),
+      h(
+        "span",
+        "provider-model mono",
+        active.baseUrl || (active.transport === "gateway" ? "OpenCode gateway" : "baseUrl yok"),
+      ),
       h(
         "span",
         "provider-model",
@@ -2388,9 +2900,15 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       h(
         "span",
         "field-help",
-        state.vault.persistent
-          ? "Anahtar DPAPI ile şifrelenmiş vault.bin içinde saklanır; config.json'a veya günlüklere yazılmaz."
-          : "Kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.",
+        `${
+          active.transport === "gateway"
+            ? "Bu profil OpenCode gateway kullanır; Skyfall kasasında anahtar gerekmez. "
+            : ""
+        }${
+          state.vault.persistent
+            ? "Anahtar DPAPI ile şifrelenmiş vault.bin içinde saklanır; config.json'a veya günlüklere yazılmaz."
+            : "Kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir."
+        }`,
       ),
     );
     const keyControls = h("div", "key-row");
@@ -2439,6 +2957,99 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
           "Yerel sağlayıcılar çoğunlukla anahtar istemez; yine de gerekiyorsa ekleyebilirsiniz.",
         ),
       );
+    }
+
+    const discovered = catalogProviderFor(active);
+    if (discovered && discovered.models.length > 0) {
+      const modelField = h("div", "field onboarding-field");
+      const modelInfo = h("div", "field-info");
+      modelInfo.append(
+        h("span", "field-label", `Görüntü destekli model (${discovered.models.length})`),
+        h(
+          "span",
+          "field-help",
+          active.modelImageCapable === true
+            ? "Seçili model görüntü girdisini destekliyor."
+            : "Yalnızca görüntü girdisini destekleyen modeller listelenir.",
+        ),
+      );
+      const modelControl = h("div", "field-control");
+      const modelSelect = h("select", "inp inp-select");
+      modelSelect.id = "onboarding-model-select";
+      modelSelect.setAttribute("aria-label", "Görüntü destekli model");
+      const hasSelected =
+        active.modelImageCapable === true &&
+        discovered.models.some((model) => model.id === active.model);
+      if (!hasSelected) {
+        const placeholder = h("option");
+        placeholder.value = "";
+        placeholder.textContent = active.model
+          ? `Seçili model uygun değil (${active.model}) — görüntülü model seçin`
+          : "Görüntülü model seçin";
+        placeholder.disabled = true;
+        placeholder.selected = true;
+        modelSelect.append(placeholder);
+      }
+      for (const model of discovered.models) {
+        const option = h("option");
+        option.value = model.id;
+        option.textContent = `${model.name}${model.free ? " · ücretsiz" : ""}`;
+        if (hasSelected && model.id === active.model) option.selected = true;
+        modelSelect.append(option);
+      }
+      modelSelect.addEventListener("change", () => {
+        const modelId = modelSelect.value;
+        if (!modelId) return;
+        const providerId = active.id;
+        void (async () => {
+          const result = await skyfall.selectModel(providerId, modelId);
+          if (!result.ok) {
+            onboardingNotice = {
+              text: result.errors[0] ?? "Model seçilemedi.",
+              tone: "error",
+            };
+            renderOnboarding(true);
+            return;
+          }
+          applyState(result.state);
+          onboardingNotice = { text: "Görüntü destekli model seçildi.", tone: "ok" };
+          renderOnboarding(true);
+        })();
+      });
+      modelControl.append(modelSelect);
+      modelField.append(modelInfo, modelControl);
+      body.append(modelField);
+    } else if (discovered) {
+      body.append(
+        h(
+          "p",
+          "tab-note integration-error",
+          "Bu sağlayıcıda görüntü destekli model bulunmuyor; başka bir sağlayıcı seçin.",
+        ),
+      );
+    } else {
+      const missingWrap = h("div", "onboarding-catalog-missing");
+      missingWrap.append(
+        h(
+          "p",
+          "tab-note",
+          state.catalog.error
+            ? `Katalog alınamadı: ${state.catalog.error}`
+            : "Sağlayıcı kataloğu henüz yüklenmedi; görüntülü modelleri listelemek için kataloğu yenileyin.",
+        ),
+      );
+      const refreshBtn = h(
+        "button",
+        "btn btn-sm",
+        catalogRefreshing ? "Taranıyor…" : "Kataloğu yenile",
+      );
+      refreshBtn.type = "button";
+      refreshBtn.disabled = catalogRefreshing;
+      refreshBtn.addEventListener("click", () => {
+        void refreshCatalogFromOnboarding();
+      });
+      missingWrap.append(refreshBtn);
+      body.append(missingWrap);
     }
     return;
   }
@@ -2515,6 +3126,27 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       "Token'ı görmek, kopyalamak veya yenilemek için Ayarlar → Entegrasyonlar sekmesini kullanın. Webhook'lar varsayılan kapalıdır.",
     ),
   );
+}
+
+async function refreshCatalogFromOnboarding(): Promise<void> {
+  if (catalogRefreshing) return;
+  catalogRefreshing = true;
+  renderOnboarding(true);
+  try {
+    const result = await skyfall.refreshCatalog();
+    if (result.state) applyState(result.state);
+    onboardingNotice = result.ok
+      ? { text: "Sağlayıcı kataloğu güncellendi.", tone: "ok" }
+      : { text: result.errors[0] ?? "Sağlayıcı kataloğu yenilenemedi.", tone: "error" };
+  } catch (error) {
+    onboardingNotice = {
+      text: error instanceof Error ? error.message : "Sağlayıcı kataloğu yenilenemedi.",
+      tone: "error",
+    };
+  } finally {
+    catalogRefreshing = false;
+    renderOnboarding(true);
+  }
 }
 
 async function saveOnboardingKey(providerId: string, input: HTMLInputElement): Promise<void> {
@@ -2702,7 +3334,555 @@ function buildDeveloperTab(panel: HTMLElement): void {
 
 /* ---------- Wiring ---------- */
 
+/* ---------- Command palette (Skydive-style) ---------- */
+
+type PaletteIconName =
+  | "search"
+  | "run"
+  | "stop"
+  | "settings"
+  | "close"
+  | "status"
+  | "shield"
+  | "eye"
+  | "cursor"
+  | "app"
+  | "terminal"
+  | "mic"
+  | "check"
+  | "say"
+  | "keyboard"
+  | "clipboard"
+  | "globe"
+  | "spark";
+
+interface IconSpec {
+  tag: "path" | "circle" | "rect" | "line";
+  attrs: Record<string, string>;
+}
+
+const PALETTE_ICONS: Record<PaletteIconName, IconSpec[]> = {
+  search: [
+    { tag: "circle", attrs: { cx: "7", cy: "7", r: "4.2" } },
+    { tag: "path", attrs: { d: "M10.2 10.2 13.6 13.6" } },
+  ],
+  run: [{ tag: "path", attrs: { d: "M5 3.2 12.2 8 5 12.8Z", fill: "currentColor", stroke: "none" } }],
+  stop: [
+    {
+      tag: "rect",
+      attrs: { x: "4", y: "4", width: "8", height: "8", rx: "1.6", fill: "currentColor", stroke: "none" },
+    },
+  ],
+  settings: [
+    { tag: "circle", attrs: { cx: "8", cy: "8", r: "2" } },
+    {
+      tag: "path",
+      attrs: {
+        d: "M8 1.6v1.7M8 12.7v1.7M1.6 8h1.7M12.7 8h1.7M3.5 3.5l1.2 1.2M11.3 11.3l1.2 1.2M12.5 3.5l-1.2 1.2M4.7 11.3l-1.2 1.2",
+      },
+    },
+  ],
+  close: [{ tag: "path", attrs: { d: "M4 4l8 8M12 4l-8 8" } }],
+  status: [{ tag: "path", attrs: { d: "M2.6 4.2h10.8M2.6 8h10.8M2.6 11.8h6.6" } }],
+  shield: [{ tag: "path", attrs: { d: "M8 2 13 3.8v3.7c0 3-2.1 5.2-5 6.5-2.9-1.3-5-3.5-5-6.5V3.8Z" } }],
+  eye: [
+    {
+      tag: "path",
+      attrs: {
+        d: "M1.5 8s2.4-4.1 6.5-4.1S14.5 8 14.5 8s-2.4 4.1-6.5 4.1S1.5 8 1.5 8Z",
+      },
+    },
+    { tag: "circle", attrs: { cx: "8", cy: "8", r: "1.7" } },
+  ],
+  cursor: [{ tag: "path", attrs: { d: "M4 2.3 11.6 9l-3.3.4 2 3.8-1.5.8-2-3.8L4 12.4Z" } }],
+  app: [
+    { tag: "rect", attrs: { x: "2.2", y: "3", width: "11.6", height: "10", rx: "2" } },
+    { tag: "path", attrs: { d: "M2.2 6.1h11.6" } },
+  ],
+  terminal: [{ tag: "path", attrs: { d: "M3 4.6 6.4 8 3 11.4M7.4 11.4h5.2" } }],
+  mic: [
+    {
+      tag: "path",
+      attrs: { d: "M6.1 2.4a1.9 1.9 0 0 1 3.8 0V7a1.9 1.9 0 0 1-3.8 0ZM3.8 7.4a4.2 4.2 0 0 0 8.4 0M8 11.6V14" },
+    },
+  ],
+  check: [{ tag: "path", attrs: { d: "M3.2 8.4 6.5 11.5 12.8 4.8" } }],
+  say: [{ tag: "path", attrs: { d: "M2.6 3.4h10.8v7.3H7.2L4 13.4v-2.7H2.6Z" } }],
+  keyboard: [
+    { tag: "rect", attrs: { x: "1.8", y: "4", width: "12.4", height: "8", rx: "1.8" } },
+    { tag: "path", attrs: { d: "M4.3 6.6h.01M6.5 6.6h.01M8.7 6.6h.01M10.9 6.6h.01M5.2 9.4h5.6" } },
+  ],
+  clipboard: [
+    { tag: "rect", attrs: { x: "3.2", y: "3", width: "9.6", height: "10.8", rx: "1.8" } },
+    { tag: "path", attrs: { d: "M5.8 3V2.2h4.4V3M5.6 7.2h4.8M5.6 9.6h3.2" } },
+  ],
+  globe: [
+    { tag: "circle", attrs: { cx: "8", cy: "8", r: "5.7" } },
+    { tag: "path", attrs: { d: "M2.4 8h11.2M8 2.3c2.2 2 2.2 9.4 0 11.4-2.2-2-2.2-9.4 0-11.4Z" } },
+  ],
+  spark: [{ tag: "path", attrs: { d: "M8.8 1.6 3.6 8.8h3.3L6.6 14.4l5.9-7.4H9.1Z" } }],
+};
+
+function svgIcon(name: PaletteIconName): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  for (const spec of PALETTE_ICONS[name] ?? PALETTE_ICONS.spark) {
+    const shape = document.createElementNS(ns, spec.tag);
+    for (const [key, value] of Object.entries(spec.attrs)) shape.setAttribute(key, value);
+    svg.append(shape);
+  }
+  return svg;
+}
+
+interface PaletteAction {
+  icon: PaletteIconName;
+  title: string;
+  detail: string;
+}
+
+interface PaletteItem {
+  icon: PaletteIconName;
+  title: string;
+  subtitle: string;
+  section?: string;
+  side?: string;
+  sideTone?: "mint" | "amber" | "danger" | "info" | "muted";
+  run?: () => void;
+}
+
+let paletteDirty = false;
+
+function paletteIconForAction(action: string): PaletteIconName {
+  switch (action) {
+    case "open":
+    case "launch_app":
+    case "focus_window":
+    case "window":
+      return "app";
+    case "click":
+    case "double_click":
+    case "right_click":
+    case "middle_click":
+    case "move":
+    case "drag":
+    case "scroll":
+    case "invoke":
+    case "set_value":
+      return "cursor";
+    case "type":
+    case "press":
+    case "hotkey":
+      return "keyboard";
+    case "clipboard_read":
+    case "clipboard_write":
+      return "clipboard";
+    case "look":
+    case "list_windows":
+      return "eye";
+    case "say":
+      return "say";
+    case "done":
+      return "check";
+    default:
+      return "terminal";
+  }
+}
+
+function paletteActionTitle(action: string): string {
+  switch (action) {
+    case "look":
+      return "Ekrana bakar";
+    case "move":
+      return "İmleci taşır";
+    case "click":
+      return "Tıklar";
+    case "double_click":
+      return "Çift tıklar";
+    case "right_click":
+      return "Sağ tıklar";
+    case "middle_click":
+      return "Orta tıklar";
+    case "drag":
+      return "Sürükler";
+    case "scroll":
+      return "Kaydırır";
+    case "type":
+      return "Yazar";
+    case "press":
+      return "Tuşa basar";
+    case "hotkey":
+      return "Kısayol kullanır";
+    case "wait":
+      return "Bekler";
+    case "focus_window":
+      return "Pencereye odaklanır";
+    case "window":
+      return "Pencereyi yönetir";
+    case "launch_app":
+      return "Uygulama açar";
+    case "open":
+      return "Açar";
+    case "clipboard_read":
+      return "Panoyu okur";
+    case "clipboard_write":
+      return "Panoya yazar";
+    case "invoke":
+      return "Öğeye tıklar";
+    case "set_value":
+      return "Değer yazar";
+    case "list_windows":
+      return "Pencereleri listeler";
+    case "say":
+      return "Konuşur";
+    case "done":
+      return "Görevi bitirir";
+    default:
+      return action;
+  }
+}
+
+function pushPaletteAction(action: string, title: string, detail: string): void {
+  paletteActions.unshift({ icon: paletteIconForAction(action), title, detail });
+  if (paletteActions.length > 8) paletteActions.length = 8;
+}
+
+function paletteCurrentCommand(): string {
+  if (state?.agent.currentTask) return state.agent.currentTask;
+  return lastCommand || taskInput.value.trim();
+}
+
+function runPaletteCommand(text: string): void {
+  if (busy) return;
+  taskInput.value = text;
+  closePalette();
+  void runTask();
+}
+
+function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
+  const raw = paletteInput.value.trim();
+  const current = paletteCurrentCommand().trim();
+  const filtering = paletteDirty && raw.toLocaleLowerCase("tr") !== current.toLocaleLowerCase("tr");
+  const needle = filtering ? raw.toLocaleLowerCase("tr") : "";
+  const matches = (title: string, subtitle: string): boolean =>
+    !filtering || `${title} ${subtitle}`.toLocaleLowerCase("tr").includes(needle);
+
+  const runItem: PaletteItem | null = busy
+    ? {
+        icon: "stop",
+        title: "Çalışmayı durdur",
+        subtitle: raw || current || "Çalışan görev iptal edilir",
+        side: "DURDUR",
+        sideTone: "danger",
+        run: () => {
+          void skyfall.cancel().finally(() => closePalette());
+        },
+      }
+    : raw
+      ? {
+          icon: "run",
+          title: "Görevi çalıştır",
+          subtitle: raw.length > 110 ? `${raw.slice(0, 107)}…` : raw,
+          ...(state
+            ? {
+                side: MODE_INFO[state.config.agent.mode].label.toLocaleUpperCase("tr"),
+                sideTone: "info" as const,
+              }
+            : {}),
+          run: () => runPaletteCommand(raw),
+        }
+      : null;
+
+  const actions: PaletteItem[] = [
+    {
+      icon: "settings",
+      title: "Ayarları aç",
+      subtitle: "Sağlayıcı, model, güvenlik ve gizlilik panelleri",
+      section: "EYLEMLER",
+      run: () => {
+        closePalette();
+        openSettings();
+      },
+    },
+    {
+      icon: "globe",
+      title: "Sağlayıcı ve model seç",
+      subtitle: "OpenCode kataloğu · yalnızca görüntü destekli modeller",
+      section: "EYLEMLER",
+      run: () => {
+        closePalette();
+        openSettings("provider");
+      },
+    },
+    {
+      icon: "status",
+      title: "Durum panosunu aç",
+      subtitle: "Sağlayıcı, yakalama, güvenlik ve ses özeti",
+      section: "EYLEMLER",
+      run: () => {
+        closePalette();
+        openStatusSheet();
+      },
+    },
+    {
+      icon: "mic",
+      title: state?.voice.listening ? "Mikrofonu durdur" : "Sesli komut başlat",
+      subtitle: "Push-to-talk ve ses girişi",
+      section: "EYLEMLER",
+      run: () => {
+        closePalette();
+        micButton.click();
+      },
+    },
+  ];
+  if (state && !state.killSwitch.armed) {
+    actions.push({
+      icon: "shield",
+      title: "Acil durdurmayı yeniden kur",
+      subtitle: `Esc ×${state.config.safety.killSwitch.presses} kemerini tekrar etkinleştir`,
+      section: "EYLEMLER",
+      run: () => {
+        closePalette();
+        rearmButton.click();
+      },
+    });
+  }
+
+  const modeItems: PaletteItem[] = MODES.map((mode) => {
+    const active = state?.config.agent.mode === mode;
+    const item: PaletteItem = {
+      icon: mode === "live" ? "cursor" : mode === "dry_run" || mode === "guide" ? "eye" : "shield",
+      title: `Mod: ${MODE_INFO[mode].label}`,
+      subtitle: MODE_INFO[mode].desc,
+      section: "MODLAR",
+      run: () => {
+        closePalette();
+        requestMode(mode);
+      },
+    };
+    if (active) {
+      item.side = "ETKİN";
+      item.sideTone = "info";
+    }
+    return item;
+  });
+
+  const recent: PaletteItem[] = paletteActions.map((action) => ({
+    icon: action.icon,
+    title: action.title,
+    subtitle: action.detail || "—",
+    section: "SON ADIMLAR",
+  }));
+
+  const items: PaletteItem[] = [];
+  if (busy && runItem) items.push(runItem);
+  else if (!filtering && runItem) items.push(runItem);
+
+  for (const item of [...actions, ...modeItems, ...recent]) {
+    if (matches(item.title, item.subtitle)) items.push(item);
+  }
+
+  if (!busy && filtering && runItem) items.push(runItem);
+  return { items, filtering };
+}
+
+function normalizePaletteSelection(): void {
+  if (paletteItems.length === 0) {
+    paletteSelectedIndex = -1;
+    return;
+  }
+  const current = paletteItems[paletteSelectedIndex];
+  if (current?.run && paletteSelectedIndex >= 0) return;
+  let next = -1;
+  for (let i = Math.max(0, paletteSelectedIndex); i < paletteItems.length; i += 1) {
+    if (paletteItems[i]?.run) {
+      next = i;
+      break;
+    }
+  }
+  if (next === -1) {
+    for (let i = Math.min(paletteItems.length - 1, Math.max(0, paletteSelectedIndex) - 1); i >= 0; i -= 1) {
+      if (paletteItems[i]?.run) {
+        next = i;
+        break;
+      }
+    }
+  }
+  paletteSelectedIndex = next;
+}
+
+function syncPaletteSelection(): void {
+  paletteList.querySelectorAll<HTMLElement>(".palette-row").forEach((row) => {
+    const index = Number(row.dataset.paletteIndex ?? "-1");
+    const selected = index === paletteSelectedIndex;
+    row.classList.toggle("selected", selected);
+    if (row.getAttribute("role") === "option") row.setAttribute("aria-selected", String(selected));
+  });
+  paletteList.querySelector<HTMLElement>(".palette-row.selected")?.scrollIntoView({ block: "nearest" });
+}
+
+function movePaletteSelection(delta: number): void {
+  const selectable: number[] = [];
+  paletteItems.forEach((item, index) => {
+    if (item.run) selectable.push(index);
+  });
+  if (selectable.length === 0) return;
+  let pos = selectable.indexOf(paletteSelectedIndex);
+  if (pos === -1) pos = delta > 0 ? -1 : 0;
+  pos = (pos + delta + selectable.length) % selectable.length;
+  paletteSelectedIndex = selectable[pos] ?? selectable[0] ?? -1;
+  syncPaletteSelection();
+}
+
+function renderPalette(): void {
+  const { items, filtering } = paletteBuildItems();
+  paletteItems = items;
+  normalizePaletteSelection();
+  paletteList.replaceChildren();
+  let lastSection = "";
+  items.forEach((item, index) => {
+    if (!filtering && item.section && item.section !== lastSection) {
+      paletteList.append(h("div", "palette-section", item.section));
+      lastSection = item.section;
+    }
+    const selectable = item.run !== undefined;
+    const row: HTMLElement = document.createElement(selectable ? "button" : "div");
+    row.className = selectable ? "palette-row" : "palette-row palette-row-static";
+    row.dataset.paletteIndex = String(index);
+    if (row instanceof HTMLButtonElement) {
+      row.type = "button";
+      row.tabIndex = -1;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(index === paletteSelectedIndex));
+      row.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+      });
+      row.addEventListener("mouseenter", () => {
+        if (paletteSelectedIndex === index) return;
+        paletteSelectedIndex = index;
+        syncPaletteSelection();
+      });
+      row.addEventListener("click", () => {
+        item.run?.();
+      });
+    }
+    if (index === paletteSelectedIndex) row.classList.add("selected");
+
+    const iconBox = h("span", "palette-row-icon");
+    iconBox.append(svgIcon(item.icon));
+    const main = h("span", "palette-row-main");
+    main.append(h("span", "palette-row-title", item.title), h("span", "palette-row-sub", item.subtitle));
+    row.append(iconBox, main);
+    if (item.side) {
+      const side = h("span", "palette-row-side");
+      side.append(badge(item.side, item.sideTone ?? "muted"));
+      row.append(side);
+    }
+    paletteList.append(row);
+  });
+  if (items.length === 0) {
+    paletteList.append(
+      h(
+        "p",
+        "palette-empty",
+        filtering
+          ? "Eşleşen komut yok. Yazdığın metni görev olarak çalıştırmak için listedeki “Görevi çalıştır” satırını seç."
+          : "Henüz komut yok. Yukarıdaki alana bir görev yaz veya listeden bir eylem seç.",
+      ),
+    );
+  }
+
+  const canRun = busy || paletteInput.value.trim().length > 0;
+  paletteRunButton.replaceChildren(svgIcon(busy ? "stop" : "run"));
+  paletteRunButton.classList.toggle("is-stop", busy);
+  paletteRunButton.disabled = !canRun;
+  paletteRunButton.title = busy ? "Çalışmayı durdur" : "Komutu çalıştır";
+  paletteRunButton.setAttribute("aria-label", busy ? "Çalışmayı durdur" : "Komutu çalıştır");
+  syncPaletteSelection();
+}
+
+function renderPaletteIfVisible(): void {
+  if (commandPalette.hidden) return;
+  renderPalette();
+}
+
+function openPalette(): void {
+  if (!confirmModal.hidden || onboardingVisible()) return;
+  if (!commandPalette.hidden) {
+    paletteInput.focus();
+    return;
+  }
+  closeStatusSheet();
+  if (!settingsDrawer.hidden) closeSettings();
+  paletteLayer.hidden = false;
+  commandPalette.hidden = false;
+  paletteButton.setAttribute("aria-expanded", "true");
+  paletteInput.value = paletteCurrentCommand();
+  paletteDirty = false;
+  paletteSelectedIndex = 0;
+  renderPalette();
+  paletteInput.focus();
+  paletteInput.setSelectionRange(0, paletteInput.value.length);
+}
+
+function closePalette(restoreFocus = false): void {
+  if (commandPalette.hidden) return;
+  commandPalette.hidden = true;
+  paletteLayer.hidden = true;
+  paletteButton.setAttribute("aria-expanded", "false");
+  paletteDirty = false;
+  if (restoreFocus && settingsDrawer.hidden && statusSheet.hidden) paletteButton.focus();
+}
+
 function wireEvents(): void {
+  paletteSearchIcon.append(svgIcon("search"));
+  paletteSettingsButton.append(svgIcon("settings"));
+  paletteCloseButton.append(svgIcon("close"));
+  paletteRunButton.append(svgIcon("run"));
+  paletteButton.addEventListener("click", () => {
+    if (commandPalette.hidden) openPalette();
+    else closePalette(true);
+  });
+  paletteScrim.addEventListener("click", () => closePalette(true));
+  paletteCloseButton.addEventListener("click", () => closePalette(true));
+  paletteSettingsButton.addEventListener("click", () => {
+    closePalette();
+    openSettings();
+  });
+  paletteRunButton.addEventListener("click", () => {
+    if (busy) {
+      void skyfall.cancel().finally(() => closePalette(true));
+      return;
+    }
+    const text = paletteInput.value.trim();
+    if (text) runPaletteCommand(text);
+  });
+  paletteInput.addEventListener("input", () => {
+    paletteDirty = true;
+    paletteSelectedIndex = 0;
+    renderPalette();
+  });
+  paletteInput.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      movePaletteSelection(1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      movePaletteSelection(-1);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const item = paletteItems[paletteSelectedIndex];
+      item?.run?.();
+    }
+  });
+
   settingsButton.addEventListener("click", () => {
     if (settingsDrawer.hidden) openSettings();
     else closeSettings();
@@ -2813,9 +3993,21 @@ function wireEvents(): void {
   });
 
   document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      if (onboardingVisible()) return;
+      event.preventDefault();
+      if (commandPalette.hidden) openPalette();
+      else closePalette(true);
+      return;
+    }
     if (event.key !== "Escape") return;
     if (!confirmModal.hidden) {
       closeConfirm();
+      event.preventDefault();
+      return;
+    }
+    if (!commandPalette.hidden) {
+      closePalette(true);
       event.preventDefault();
       return;
     }

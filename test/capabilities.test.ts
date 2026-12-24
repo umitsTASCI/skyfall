@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createDefaultConfig, mergeConfig, type SkyfallConfig } from "../src/config/schema.ts";
 import { probeProviderCapabilities } from "../src/providers/capabilities.ts";
+import type { OpenCodeCommandResult, OpenCodeRunner } from "../src/providers/opencode-cli.ts";
 
 const KEY = "sk-cap-secret-12345";
 const OPENCODE = "https://opencode.ai/zen/v1";
@@ -414,4 +415,290 @@ test("local profile probe works under local-only mode without consent or key", a
   assert.equal(calls.length, 3);
   assert.ok(calls.every((call) => call.url.startsWith(OLLAMA)));
   assert.ok(calls.every((call) => call.headers.authorization === undefined));
+});
+
+// --- Gateway transport probes ------------------------------------------------
+
+function gatewayConfig(consent = true): SkyfallConfig {
+  return mergeConfig(createDefaultConfig(), {
+    providers: {
+      active: "anthropic",
+      profiles: {
+        anthropic: {
+          preset: "anthropic",
+          transport: "gateway",
+          baseUrl: "",
+          model: "claude-vision-test",
+          local: false,
+          vision: true,
+          consentToSendFrames: false,
+          maxTokens: 1024,
+          temperature: 0.2,
+        },
+      },
+    },
+    privacy: { providerConsent: { anthropic: consent } },
+  });
+}
+
+interface ProbeGatewayCall {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+function okResult(value: unknown): OpenCodeCommandResult {
+  return { stdout: JSON.stringify(value), stderr: "", exitCode: 0 };
+}
+
+function failResult(status: number, message: string): OpenCodeCommandResult {
+  return {
+    stdout: JSON.stringify({ message }),
+    stderr: `Error: HTTP ${status}`,
+    exitCode: 1,
+  };
+}
+
+function fakeProbeGateway(
+  handler: (method: string, path: string, body: unknown) => OpenCodeCommandResult,
+): { runner: OpenCodeRunner; calls: ProbeGatewayCall[] } {
+  const calls: ProbeGatewayCall[] = [];
+  const runner: OpenCodeRunner = async (_binary, args) => {
+    const method = args[1] ?? "";
+    const path = args[2] ?? "";
+    const dataIndex = args.indexOf("--data");
+    const body = dataIndex >= 0 ? JSON.parse(args[dataIndex + 1] ?? "null") : undefined;
+    calls.push({ method, path, body });
+    return handler(method, path, body);
+  };
+  return { runner, calls };
+}
+
+function gatewayProbeHandler(options: {
+  text?: (body: unknown) => OpenCodeCommandResult;
+  vision?: (body: unknown) => OpenCodeCommandResult;
+  message?: unknown;
+}): (method: string, path: string, body: unknown) => OpenCodeCommandResult {
+  return (method, path, body) => {
+    if (method === "POST" && path === "/api/experimental/generate/text") {
+      return options.text?.(body) ?? okResult({ data: { text: "OK" } });
+    }
+    if (method === "POST" && path === "/api/session") {
+      return okResult({ data: { id: "ses_probe_gw" } });
+    }
+    if (method === "POST" && path === "/api/session/ses_probe_gw/prompt") {
+      return options.vision?.(body) ?? okResult({});
+    }
+    if (method === "GET" && path === "/api/session/ses_probe_gw/message") {
+      return okResult(
+        options.message ?? {
+          data: [
+            { type: "assistant", finish: "stop", content: [{ type: "text", text: "OK" }] },
+          ],
+        },
+      );
+    }
+    if (method === "DELETE" && path === "/api/session/ses_probe_gw") return okResult({});
+    return failResult(500, `unexpected ${method} ${path}`);
+  };
+}
+
+test("gateway probe: text and synthetic vision probes pass without a Skyfall key", async () => {
+  const calls: ProbeGatewayCall[] = [];
+  const runner: OpenCodeRunner = async (_binary, args) => {
+    const method = args[1] ?? "";
+    const path = args[2] ?? "";
+    const dataIndex = args.indexOf("--data");
+    const body = dataIndex >= 0 ? JSON.parse(args[dataIndex + 1] ?? "null") : undefined;
+    calls.push({ method, path, body });
+    return gatewayProbeHandler({})(method, path, body);
+  };
+  // The direct HTTP path must never be touched for gateway profiles.
+  let fetchCalls = 0;
+  const fetchImpl = (async () => {
+    fetchCalls += 1;
+    throw new Error("direct fetch must not be used for gateway profiles");
+  }) as typeof fetch;
+
+  const result = await probeProviderCapabilities({
+    config: gatewayConfig(),
+    providerId: "anthropic",
+    fetchImpl,
+    gatewayRunner: runner,
+    gatewayBinary: "fake-opencode",
+    timeoutMs: 3000,
+  });
+  assert.equal(result.blocked, false);
+  assert.equal(result.ok, true);
+  assert.equal(result.reachable, true);
+  assert.equal(result.authOk, true);
+  assert.equal(result.textOk, true);
+  assert.equal(result.visionSupported, true);
+  assert.equal(result.modelListed, true);
+  assert.equal(result.model, "claude-vision-test");
+  assert.equal(result.errors.length, 0);
+  assert.equal(result.visionError, undefined);
+  assert.equal(fetchCalls, 0);
+
+  // Text probe then a private, deleted vision session with the synthetic PNG.
+  assert.deepEqual(
+    calls.map((call) => [call.method, call.path]),
+    [
+      ["POST", "/api/experimental/generate/text"],
+      ["POST", "/api/session"],
+      ["POST", "/api/session/ses_probe_gw/prompt"],
+      ["GET", "/api/session/ses_probe_gw/message"],
+      ["DELETE", "/api/session/ses_probe_gw"],
+    ],
+  );
+  assert.deepEqual((calls[0]?.body as { model?: unknown }).model, {
+    providerID: "anthropic",
+    id: "claude-vision-test",
+  });
+  // The text probe body contains only the fixed instruction.
+  assert.match(String((calls[0]?.body as { prompt?: unknown }).prompt), /connection probe/);
+  const sessionBody = calls[1]?.body as { permissions?: unknown; model?: unknown };
+  assert.deepEqual(sessionBody.permissions, [{ action: "*", resource: "*", effect: "deny" }]);
+  assert.deepEqual(sessionBody.model, { providerID: "anthropic", id: "claude-vision-test" });
+  const promptBody = calls[2]?.body as { files?: Array<{ name?: string; uri?: string }> };
+  assert.equal(promptBody.files?.length, 1);
+  assert.equal(promptBody.files?.[0]?.name, "skyfall-frame-1.png");
+  assert.match(promptBody.files?.[0]?.uri ?? "", /^data:image\/png;base64,iVBOR/);
+});
+
+test("gateway probe: blocked consent and missing CLI make no CLI calls", async () => {
+  let calls = 0;
+  const runner: OpenCodeRunner = async () => {
+    calls += 1;
+    return okResult({ data: { text: "OK" } });
+  };
+  const blocked = await probeProviderCapabilities({
+    config: gatewayConfig(false),
+    providerId: "anthropic",
+    gatewayRunner: runner,
+    gatewayBinary: "fake-opencode",
+  });
+  assert.equal(blocked.blocked, true);
+  assert.equal(blocked.ok, false);
+  assert.deepEqual(blocked.blockers.map((item) => item.code), ["consent_required"]);
+  assert.equal(calls, 0);
+
+  const missingBinary = await probeProviderCapabilities({
+    config: gatewayConfig(true),
+    providerId: "anthropic",
+    gatewayRunner: runner,
+    gatewayBinary: null,
+  });
+  assert.equal(missingBinary.blocked, false);
+  assert.equal(missingBinary.ok, false);
+  assert.equal(missingBinary.reachable, false);
+  assert.equal(missingBinary.textOk, false);
+  assert.equal(missingBinary.visionSupported, null);
+  assert.ok(missingBinary.errors.some((message) => message.includes("OpenCode CLI bulunamadı")));
+  assert.equal(calls, 0);
+});
+
+test("gateway probe: auth rejection, missing model and provider errors map to tri-state fields", async () => {
+  // 401 auth rejection: reachable, auth rejected, no vision attempt.
+  {
+    const { runner, calls } = fakeProbeGateway(
+      gatewayProbeHandler({ text: () => failResult(401, "invalid key") }),
+    );
+    const result = await probeProviderCapabilities({
+      config: gatewayConfig(),
+      providerId: "anthropic",
+      gatewayRunner: runner,
+      gatewayBinary: "fake-opencode",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.reachable, true);
+    assert.equal(result.authOk, false);
+    assert.equal(result.textOk, false);
+    assert.equal(result.visionSupported, null);
+    assert.ok(result.errors.some((message) => message.includes("invalid key")));
+    assert.ok(result.errors.some((message) => message.includes("Kimlik doğrulama")));
+    assert.deepEqual(
+      calls.map((call) => call.path),
+      ["/api/experimental/generate/text"],
+    );
+  }
+
+  // 404 model not found: reachable and authenticated, but model is not listed.
+  // Both the generate/text endpoint and the session creation report 404.
+  {
+    const { runner } = fakeProbeGateway(() => failResult(404, "model not found"));
+    const result = await probeProviderCapabilities({
+      config: gatewayConfig(),
+      providerId: "anthropic",
+      gatewayRunner: runner,
+      gatewayBinary: "fake-opencode",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.reachable, true);
+    assert.equal(result.authOk, true);
+    assert.equal(result.modelListed, false);
+    assert.equal(result.textOk, false);
+    assert.equal(result.visionSupported, null);
+  }
+
+  // 503 provider error: reachable and auth unknown -> authOk stays null? The
+  // gateway maps non-auth HTTP statuses to authenticated reachability because
+  // the CLI reached OpenCode; model listing stays unknown.
+  {
+    const { runner } = fakeProbeGateway(() => failResult(503, "overloaded"));
+    const result = await probeProviderCapabilities({
+      config: gatewayConfig(),
+      providerId: "anthropic",
+      gatewayRunner: runner,
+      gatewayBinary: "fake-opencode",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.reachable, true);
+    assert.equal(result.authOk, true);
+    assert.equal(result.modelListed, null);
+    assert.equal(result.textOk, false);
+    assert.ok(result.errors.some((message) => message.includes("overloaded")));
+  }
+});
+
+test("gateway probe: explicit vision rejection marks vision unsupported while text still passes", async () => {
+  const { runner, calls } = fakeProbeGateway(
+    gatewayProbeHandler({
+      message: {
+        data: [{ type: "error", error: { data: { message: "image input is not supported" } } }],
+      },
+    }),
+  );
+  const result = await probeProviderCapabilities({
+    config: gatewayConfig(),
+    providerId: "anthropic",
+    gatewayRunner: runner,
+    gatewayBinary: "fake-opencode",
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.textOk, true);
+  assert.equal(result.visionSupported, false);
+  assert.match(result.visionError ?? "", /image input is not supported/);
+  assert.equal(calls.at(-1)?.method, "DELETE");
+  assert.equal(calls.at(-1)?.path, "/api/session/ses_probe_gw");
+});
+
+test("gateway probe: unrelated vision failures stay unknown instead of claiming no vision", async () => {
+  const { runner, calls } = fakeProbeGateway(
+    gatewayProbeHandler({
+      message: {
+        data: [{ type: "error", error: { data: { message: "rate limit exceeded" } } }],
+      },
+    }),
+  );
+  const result = await probeProviderCapabilities({
+    config: gatewayConfig(),
+    providerId: "anthropic",
+    gatewayRunner: runner,
+    gatewayBinary: "fake-opencode",
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.visionSupported, null);
+  assert.match(result.visionError ?? "", /rate limit exceeded/);
+  assert.equal(calls.at(-1)?.method, "DELETE");
 });

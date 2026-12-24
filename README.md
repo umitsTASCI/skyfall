@@ -22,10 +22,11 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > text-to-speech plus System.Speech dictation over warm PowerShell bridges,
 > push-to-talk mic button and global shortcut, optional wake-word gating, and
 > automatic spoken replies) are implemented. The Electron shell (floating
-> console plus a 12-tab settings drawer), `AgentHost` runtime, policy/safety
+> console, a separate Skydive-style command palette with a blurred in-window
+> backdrop and a 12-tab settings drawer), `AgentHost` runtime, policy/safety
 > gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
 > the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 168 passing tests; the Electron smoke test passes. The eval harness
+> covered by 202 passing tests; the Electron smoke test passes. The eval harness
 > covers 40 tile clicks, 22 reflex commands (each verified provider-free with
 > p95 well under 50 ms), multi-step fallback cases and 4 safety scenarios.
 > OpenSky-parity computer control is implemented end to end: on-demand JPEG
@@ -38,7 +39,11 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > URLs/files, `clipboard_read`/`clipboard_write`, and UI Automation `invoke` /
 > `set_value` with password-field refusal. Live perception measured ~58 FPS
 > (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a 1920×1080 source
-> while scanning UIA targets every 500 ms.
+> while scanning UIA targets every 500 ms. Provider selection is now driven by a
+> read-only OpenCode catalog (`GET /api/provider` + `/api/model`): every detected
+> provider is auto-added, only image-input models are selectable, the guided flow
+> is provider → API key → image-capable model, and profiles can use direct HTTP,
+> the OpenCode gateway, or automatic direct→gateway fallback.
 
 ## Requirements
 
@@ -72,18 +77,21 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (168 tests) |
+| `npm test` | Runs all Node tests (202 tests) |
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
 | `node src/native/bench-capture.ts 0.5 120` | Benchmarks capture at 0.5 scale (960×540 from 1920×1080) |
 
 `npm run smoke` sets `SKYFALL_SMOKE_SCREENSHOT=<dir>` to save PNGs of the main
-window, the onboarding wizard steps and every settings tab. Smoke uses the
-helper with `dryRun` and `noHook` enabled and a fresh temp config path, so it
-never injects input or touches the user's `%LOCALAPPDATA%\Skyfall\config.json`.
-It also verifies the fresh-config onboarding overlay, walks all five wizard
-steps, skips the wizard and requires `general.onboardingComplete === true`.
+window, the onboarding wizard steps, every settings tab and the command palette.
+Smoke uses the helper with `dryRun` and `noHook` enabled and a fresh temp config
+path, so it never injects input or touches the user's
+`%LOCALAPPDATA%\Skyfall\config.json`. It also verifies the fresh-config
+onboarding overlay, walks all five wizard steps, skips the wizard, requires
+`general.onboardingComplete === true`, and checks that the palette opens as its
+own surface with the current command prefilled (`Mail app — Open`) and closes
+cleanly.
 
 ## Desktop shell
 
@@ -102,21 +110,44 @@ steps, skips the wizard and requires `general.onboardingComplete === true`.
   Entering a non-dry mode asks for confirmation first. The composer also has a
   **Sesli komut** microphone button (pulsing **Dinliyorum…** while listening);
   the voice pipeline is described under Local voice pipeline.
+- **Command palette:** separate from the settings drawer and status sheet.
+  Opened from the titlebar **Komut Ctrl K** button or `Ctrl+K`; it blurs and
+  dims the app behind a compact translucent floating palette. The top
+  search/command field is prefilled with the current command (for example
+  `Mail app — Open`), with run/stop, settings and close icon buttons top-right.
+  Below it is a vertical list of icon + title rows: run the typed command, open
+  settings (or jump to the provider tab), open the status sheet, toggle voice,
+  re-arm the kill switch, switch agent mode, and inspect recent run steps
+  (`SON ADIMLAR`). Typing filters actions and suggests running the text as a
+  task; `↑`/`↓` move, `Enter` executes, `Esc` closes. Run state stays live while
+  the palette is open, and the primary icon turns into a red stop button during
+  a run.
 - **Settings drawer:** 12 tabs — General, Providers & Model, Capture, Vision &
   Targets, Voice, Agent Behavior, Safety & Approval, Privacy & Data, Network &
   Proxy, Integrations, Performance, Developer. Changes are validated and saved
   immediately; unsafe changes (e.g. enabling telemetry) are rejected. Sections
   keep their natural height and scroll inside the drawer instead of clipping.
-  The Providers tab shows each profile's last capability result, an explicit
-  **Bağlantıyı test et** action with detailed rows (reachability, auth, text
-  stream, vision, model listing, latency), and an ordered fallback list.
+  The Providers tab is a guided catalog flow: **Kataloğu yenile** re-scans the
+  local OpenCode install, every detected provider is listed (zero-image and
+  offline local providers stay visible but disabled with a reason), selecting a
+  provider activates it and stores the first image-capable model, then the
+  active provider shows its API-key field (encrypted DPAPI vault; gateway
+  profiles note that OpenCode's own credentials are used instead), a searchable
+  list of image-input models with free/selected badges, the connection and
+  capability test with detailed rows (reachability, auth, text stream, vision,
+  model listing, latency), fallback and profile settings — including a
+  **Taşıma** selector for `direct`, `auto` (direct → gateway fallback) and
+  `gateway`, the detected provider preset, base URL, model, locality, vision,
+  token and temperature fields. Profiles without a catalog entry remain
+  selectable as custom profiles.
 - **Onboarding wizard:** fresh configs (`general.onboardingComplete === false`)
   show a five-step overlay: welcome/data-flow summary, privacy toggles
-  (local-only mode), active provider selection plus per-provider cloud consent
-  and API-key entry, safety summary (kill switch, blocked password fields,
-  active mode), and integrations (off by default). **İleri / Geri / Kurulumu
-  tamamla** and **Atla** persist `general.onboardingComplete: true`; General tab
-  has a matching toggle and **Sihirbazı aç** button to replay it.
+  (local-only mode), guided provider step (catalog providers with flags, cloud
+  consent, API-key entry and image-capable model selection), safety summary
+  (kill switch, blocked password fields, active mode), and integrations (off by
+  default). **İleri / Geri / Kurulumu tamamla** and **Atla** persist
+  `general.onboardingComplete: true`; General tab has a matching toggle and
+  **Sihirbazı aç** button to replay it.
 - **Integrations tab:** live bridge status (HATA / ÇALIŞIYOR / BAŞLATILIYOR /
   KAPALI), fixed loopback bind and endpoint URLs, token storage state
   (encrypted vault or session-only), and explicit **Token'ı göster / Kopyala /
@@ -247,7 +278,7 @@ src/
   config/schema.ts             Typed settings schema, defaults, validation
   config/store.ts              Atomic JSON config load/save (user profile dir)
   config/vault.ts              Encrypted per-provider API key vault (DPAPI)
-  providers/                   OpenAI-compatible adapter, capability probe, fallback, prompt
+  providers/                   OpenAI-compatible adapter, OpenCode discovery/CLI, gateway + auto transport, capability probe, fallback, prompt
   native/helper-client.ts      Stdio JSON-lines helper client
   native/executor.ts           Native action executor over the helper
   native/bench-capture.ts      Capture benchmark CLI
@@ -266,7 +297,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (168)
+test/                          Node test runner tests (202)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -330,6 +361,50 @@ The provider layer is model-agnostic: any OpenCode/OpenChamber-compatible
 image/text model can be used as the async planner, while the local pipeline is
 designed to handle capture and reflex decisions at 45–60 FPS. Session API keys
 are passed at runtime and never written into config exports or logs.
+
+### OpenCode catalog, guided selection and transports
+
+- **Discovery (`src/providers/discovery.ts`):** `discoverProviders` runs the
+  local OpenCode CLI read-only (`opencode api GET /api/provider` and
+  `GET /api/model`; `--data` is only used for gateway POSTs), via
+  `runOpenCodeCli` (`src/providers/opencode-cli.ts`, bounded stdout/stderr,
+  timeout and abort support, argv/streams never logged). The binary is resolved
+  from `SKYFALL_OPENCODE_BIN` / `OPENCODE_BIN`, then standard Windows install
+  locations and Unix paths. Only enabled chat providers are listed, **including
+  providers with zero image models** (flagged and not selectable); every model
+  is filtered to `capabilities.input` containing `image`/`image/*`, and `free`
+  is set only when every declared cost tier is a numeric zero. Loopback
+  providers are probed with `GET {baseUrl}/models` to flag offline local servers
+  (`online: false`). Failures return an empty catalog with a readable Turkish
+  error instead of throwing; `refreshCatalog` keeps the last known providers on
+  error and dedupes concurrent refreshes.
+- **Auto-included profiles:** a successful refresh adds a profile for every
+  discovered provider (never overwriting existing/custom profiles or keys),
+  appends the new remote host to `network.allowedHosts`, and maps OpenCode's
+  `opencode` provider onto the built-in `opencode-zen` profile. New discovered
+  profiles get `direct` transport when local, `gateway` for gateway-only
+  providers and `anthropic`/`google`/`cloudflare-workers-ai`, and `auto`
+  otherwise.
+- **Image-only selection:** `selectProvider` activates the provider and stores
+  its first image-capable catalog model (`vision: true`), rejecting providers
+  with zero image models (`no_image_model`); `selectModel` accepts only ids
+  present in that provider's image-capable catalog list
+  (`model_not_image_capable`). `buildState`, `run()` admission, capability
+  probes and fallback candidates all apply the same blockers, and frame egress
+  still requires full consent. Catalog-absent custom profiles remain usable as a
+  manual escape hatch and are clearly flagged in the UI.
+- **Transports (`src/providers/gateway.ts`):** `direct` uses
+  `OpenAICompatibleProvider` over HTTP. `gateway` routes through the local
+  OpenCode CLI's own credentials (no Skyfall key required): text-only turns try
+  `POST /api/experimental/generate/text` first and fall back to a private,
+  deny-all-permissions session before using `POST /session/:id/prompt`;
+  vision turns always use that private session with validated base64 JPEG/PNG/
+  WebP attachments (≤20 MB each) and poll messages until the assistant turn
+  finishes. Sessions are deleted in `finally` even on error or abort; 401/403
+  are surfaced without fallback. `auto` tries `direct` first and falls back to
+  the gateway only when no chunk was streamed and the error is not an abort,
+  401 or 403. The effective gateway provider id maps `opencode-zen` to
+  `opencode`.
 
 ### Capability probe
 

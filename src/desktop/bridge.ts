@@ -1,16 +1,28 @@
-import type { AgentMode, SkyfallConfig } from "../config/schema.ts";
+import type {
+  AgentMode,
+  ProviderTransport,
+  SkyfallConfig,
+} from "../config/schema.ts";
 import type { SessionEvent, SessionStatus } from "../core/session.ts";
 import type { Action } from "../protocol/actions.ts";
 import type { ProviderCapabilityResult } from "../providers/capabilities.ts";
+import type { ProviderCatalog } from "../providers/discovery.ts";
 
 export interface ProviderSummary {
   id: string;
+  name: string;
   preset: string;
+  transport: ProviderTransport;
   model: string;
   baseUrl: string;
   local: boolean;
   vision: boolean;
+  discovered: boolean;
+  online: boolean | null;
+  imageModels: number;
+  modelImageCapable: boolean | null;
   apiKeyConfigured: boolean;
+  requiresKey: boolean;
   consentRequired: boolean;
   consentGiven: boolean;
   framesAllowed: boolean;
@@ -104,6 +116,7 @@ export interface HostState {
   configPath: string;
   config: SkyfallConfig;
   providers: ProviderSummary[];
+  catalog: ProviderCatalog;
   helper: HelperSummary;
   modes: readonly AgentMode[];
   agent: { running: boolean; currentTask?: string };
@@ -120,6 +133,10 @@ export type HostChannel = "skyfall:state" | "skyfall:agent-event" | "skyfall:kil
 export type ConfigUpdateResult =
   | { ok: true; state: HostState }
   | { ok: false; errors: string[] };
+
+export type CatalogRefreshResult =
+  | { ok: true; state: HostState }
+  | { ok: false; errors: string[]; state?: HostState };
 
 export type RunAccepted =
   | { accepted: true }
@@ -171,6 +188,9 @@ export interface SkyfallBridge {
   setApiKey(providerId: string, key: string): Promise<ConfigUpdateResult>;
   clearApiKey(providerId: string): Promise<ConfigUpdateResult>;
   testProvider(providerId: string): Promise<TestProviderResult>;
+  selectProvider(providerId: string): Promise<ConfigUpdateResult>;
+  selectModel(providerId: string, modelId: string): Promise<ConfigUpdateResult>;
+  refreshCatalog(): Promise<CatalogRefreshResult>;
   getIntegrationToken(): Promise<IntegrationTokenResult>;
   rotateIntegrationToken(): Promise<IntegrationTokenResult>;
   copyText(text: string): Promise<boolean>;

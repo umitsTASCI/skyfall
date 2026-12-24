@@ -1,0 +1,724 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig } from "../src/config/store.ts";
+import { AgentHost } from "../src/desktop/host.ts";
+import type { AgentEventView, HostChannel, HostState } from "../src/desktop/bridge.ts";
+import type { DiscoveredModel, DiscoveredProvider, ProviderCatalog } from "../src/providers/discovery.ts";
+import type { OpenCodeRunner } from "../src/providers/opencode-cli.ts";
+
+function testConfigPath(): string {
+  const dir = join(tmpdir(), "opencode", "skyfall-tests", "catalog", randomUUID());
+  mkdirSync(dir, { recursive: true });
+  return join(dir, "config.json");
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for condition.");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function model(id: string, free = false): DiscoveredModel {
+  return { id, name: id, free };
+}
+
+function provider(
+  id: string,
+  overrides: Partial<DiscoveredProvider> = {},
+): DiscoveredProvider {
+  const models = overrides.models ?? [];
+  return {
+    id,
+    name: id,
+    baseUrl: "",
+    local: false,
+    gatewayOnly: false,
+    online: null,
+    totalModels: models.length,
+    ...overrides,
+    models,
+  };
+}
+
+function makeCatalog(providers: DiscoveredProvider[], generatedAt = 1000): ProviderCatalog {
+  return { generatedAt, source: "opencode", providers };
+}
+
+function sampleCatalog(): ProviderCatalog {
+  return makeCatalog([
+    provider("opencode", {
+      name: "OpenCode API",
+      baseUrl: "https://opencode.ai/zen/v1",
+      models: [model("deepseek-v4.1-flash-free", true), model("other-vision", true), model("paid-vision")],
+    }),
+    provider("deepseek", {
+      name: "DeepSeek",
+      baseUrl: "https://api.deepseek.com",
+      models: [model("deepseek-flash")],
+    }),
+    provider("openrouter", {
+      name: "OpenRouter",
+      baseUrl: "https://openrouter.ai/api/v1",
+      models: [model("openrouter/free-vision", true), model("openrouter/paid-vision")],
+    }),
+    provider("anthropic", {
+      name: "Anthropic",
+      baseUrl: "https://api.anthropic.com/v1",
+      models: [model("claude-vision")],
+    }),
+    provider("google", {
+      name: "Google Gemini",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      models: [model("gemini-vision")],
+    }),
+    provider("cloudflare-workers-ai", {
+      name: "Cloudflare Workers AI",
+      baseUrl: "https://api.cloudflare.com/client/v4",
+      models: [model("cf-vision")],
+    }),
+    provider("groq", {
+      name: "Groq",
+      baseUrl: "https://api.groq.com/openai/v1",
+      models: [],
+      totalModels: 7,
+    }),
+    provider("free-api", {
+      name: "Free API (yerel)",
+      baseUrl: "http://127.0.0.1:31415/v1",
+      local: true,
+      online: true,
+      models: [model("local-vision")],
+    }),
+    provider("bonsai", {
+      name: "Bonsai (yerel)",
+      baseUrl: "http://localhost:8080/v1",
+      local: true,
+      online: false,
+      models: [],
+      totalModels: 1,
+    }),
+    provider("mystery-gw", {
+      name: "Mystery Gateway",
+      baseUrl: "",
+      gatewayOnly: true,
+      models: [model("gw-vision")],
+    }),
+  ]);
+}
+
+test("catalog: refresh auto-adds every discovered provider, persists profiles and summarizes state", async () => {
+  const configPath = testConfigPath();
+  const states: HostState[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    loadCatalog: async () => sampleCatalog(),
+    emit: (channel: HostChannel, payload: unknown) => {
+      if (channel === "skyfall:state") states.push(payload as HostState);
+    },
+  });
+
+  const initial = host.getState();
+  assert.deepEqual(initial.catalog.providers, []);
+  assert.equal(initial.providers.some((item) => item.id === "openrouter"), false);
+
+  const result = await host.refreshCatalog();
+  assert.equal(result.ok, true);
+  assert.ok(result.state);
+  const state = host.getState();
+  assert.deepEqual(state.catalog.providers.map((item) => item.id), sampleCatalog().providers.map((item) => item.id));
+  assert.ok(states.length >= 1);
+
+  const profiles = state.config.providers.profiles;
+  // Existing built-in profiles are not overwritten or duplicated.
+  assert.equal(state.config.providers.active, "opencode-zen");
+  assert.equal(profiles["opencode-zen"]?.model, "deepseek-v4.1-flash-free");
+  assert.equal(profiles.deepseek?.model, "deepseek-flash");
+  // Discovered `opencode` maps onto the existing `opencode-zen` profile.
+  assert.equal(Object.hasOwn(profiles, "opencode"), false);
+  assert.deepEqual(Object.keys(profiles).sort(), [
+    "anthropic",
+    "bonsai",
+    "cloudflare-workers-ai",
+    "deepseek",
+    "free-api",
+    "google",
+    "groq",
+    "mystery-gw",
+    "ollama",
+    "opencode-zen",
+    "openrouter",
+  ]);
+
+  assert.deepEqual(profiles.openrouter, {
+    preset: "openrouter",
+    transport: "auto",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "openrouter/free-vision",
+    local: false,
+    vision: true,
+    consentToSendFrames: false,
+    maxTokens: 1024,
+    temperature: 0.2,
+  });
+  assert.equal(profiles.anthropic?.transport, "gateway");
+  assert.equal(profiles.google?.transport, "gateway");
+  assert.equal(profiles["cloudflare-workers-ai"]?.transport, "gateway");
+  assert.equal(profiles["mystery-gw"]?.transport, "gateway");
+  assert.equal(profiles["mystery-gw"]?.baseUrl, "");
+  assert.equal(profiles["mystery-gw"]?.vision, true);
+  assert.equal(profiles["free-api"]?.transport, "direct");
+  assert.equal(profiles["free-api"]?.local, true);
+  assert.equal(profiles.bonsai?.transport, "direct");
+  assert.equal(profiles.groq?.transport, "auto");
+  assert.equal(profiles.groq?.vision, false);
+  assert.equal(profiles.groq?.model, "");
+
+  // Newly added remote provider hosts join the allowlist; loopback hosts do not duplicate.
+  const hosts = state.config.network.allowedHosts;
+  for (const hostName of [
+    "openrouter.ai",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "api.cloudflare.com",
+    "api.groq.com",
+  ]) {
+    assert.ok(hosts.includes(hostName), hostName);
+  }
+  assert.equal(hosts.filter((entry) => entry === "127.0.0.1").length, 1);
+  assert.equal(hosts.filter((entry) => entry === "localhost").length, 1);
+  assert.equal(hosts.includes(""), false);
+
+  // Profiles are persisted to disk.
+  const persisted = loadConfig(configPath);
+  assert.equal(persisted.providers.profiles.openrouter?.model, "openrouter/free-vision");
+
+  const byId = new Map(state.providers.map((item) => [item.id, item]));
+  const zen = byId.get("opencode-zen");
+  assert.ok(zen);
+  assert.equal(zen.name, "OpenCode Zen");
+  assert.equal(zen.discovered, true);
+  assert.equal(zen.imageModels, 3);
+  assert.equal(zen.modelImageCapable, true);
+  assert.equal(zen.requiresKey, true);
+  assert.equal(zen.online, null);
+
+  const openrouter = byId.get("openrouter");
+  assert.ok(openrouter);
+  assert.equal(openrouter.name, "OpenRouter");
+  assert.equal(openrouter.discovered, true);
+  assert.equal(openrouter.online, null);
+  assert.equal(openrouter.imageModels, 2);
+  assert.equal(openrouter.modelImageCapable, true);
+  assert.equal(openrouter.requiresKey, true);
+  assert.equal(openrouter.consentRequired, true);
+  assert.equal(openrouter.consentGiven, false);
+  assert.deepEqual(openrouter.blockers.map((item) => item.code), [
+    "consent_required",
+    "missing_api_key",
+  ]);
+
+  const anthropic = byId.get("anthropic");
+  assert.ok(anthropic);
+  assert.equal(anthropic.transport, "gateway");
+  assert.equal(anthropic.requiresKey, false);
+  assert.equal(anthropic.discovered, true);
+
+  const groq = byId.get("groq");
+  assert.ok(groq);
+  assert.equal(groq.imageModels, 0);
+  assert.equal(groq.modelImageCapable, false);
+  assert.equal(groq.vision, false);
+  assert.ok(groq.blockers.some((item) => item.code === "no_image_model"));
+
+  const freeApi = byId.get("free-api");
+  assert.ok(freeApi);
+  assert.equal(freeApi.local, true);
+  assert.equal(freeApi.online, true);
+  assert.equal(freeApi.imageModels, 1);
+  assert.equal(freeApi.requiresKey, false);
+  assert.equal(freeApi.consentRequired, false);
+  assert.deepEqual(freeApi.blockers, []);
+  assert.equal(freeApi.framesAllowed, false);
+
+  const bonsai = byId.get("bonsai");
+  assert.ok(bonsai);
+  assert.equal(bonsai.local, true);
+  assert.equal(bonsai.online, false);
+  assert.ok(bonsai.blockers.some((item) => item.code === "no_image_model"));
+
+  // Built-in ollama is not in this catalog: discovery stays unknown.
+  const ollama = byId.get("ollama");
+  assert.ok(ollama);
+  assert.equal(ollama.discovered, false);
+  assert.equal(ollama.online, null);
+  assert.equal(ollama.imageModels, 0);
+  assert.equal(ollama.modelImageCapable, null);
+  assert.equal(ollama.requiresKey, false);
+  host.dispose();
+});
+
+test("catalog: refresh never overwrites existing profiles and flags non-image custom models", async () => {
+  const configPath = testConfigPath();
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    loadCatalog: async () => sampleCatalog(),
+  });
+  const customProfile = {
+    preset: "openrouter",
+    transport: "direct",
+    baseUrl: "https://custom-proxy.example/v1",
+    model: "my-own-model",
+    local: false,
+    vision: true,
+    consentToSendFrames: true,
+    maxTokens: 4096,
+    temperature: 0.7,
+  };
+  const setup = host.updateConfig({
+    providers: {
+      profiles: {
+        openrouter: customProfile,
+        deepseek: { model: "custom-deepseek", maxTokens: 2048 },
+      },
+    },
+  });
+  assert.equal(setup.ok, true);
+
+  const result = await host.refreshCatalog();
+  assert.equal(result.ok, true);
+  const state = host.getState();
+  assert.deepEqual(state.config.providers.profiles.openrouter, customProfile);
+  assert.equal(state.config.providers.profiles.deepseek?.model, "custom-deepseek");
+  assert.equal(state.config.providers.profiles.deepseek?.maxTokens, 2048);
+  // Existing allowed hosts were not rewritten.
+  assert.equal(state.config.network.allowedHosts.includes("custom-proxy.example"), false);
+
+  const summaries = new Map(state.providers.map((item) => [item.id, item]));
+  const custom = summaries.get("openrouter");
+  assert.ok(custom);
+  assert.equal(custom.model, "my-own-model");
+  assert.equal(custom.discovered, true);
+  assert.equal(custom.modelImageCapable, false);
+  assert.equal(custom.requiresKey, true);
+  assert.ok(custom.blockers.some((item) => item.code === "model_not_image_capable"));
+  const deepseek = summaries.get("deepseek");
+  assert.ok(deepseek);
+  assert.equal(deepseek.discovered, true);
+  assert.equal(deepseek.modelImageCapable, false);
+  assert.ok(deepseek.blockers.some((item) => item.code === "model_not_image_capable"));
+  host.dispose();
+});
+
+test("catalog: errors keep the last known providers and concurrent refreshes share one load", async () => {
+  const configPath = testConfigPath();
+  let mode: "ok" | "error" | "throw" = "throw";
+  let loads = 0;
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    loadCatalog: async () => {
+      loads += 1;
+      if (mode === "throw") throw new Error("cli patladı");
+      if (mode === "error") {
+        return {
+          generatedAt: 2000,
+          source: "opencode",
+          providers: [],
+          error: "OpenCode CLI bulunamadı.",
+        };
+      }
+      return makeCatalog([provider("groq", { name: "Groq", baseUrl: "https://api.groq.com/openai/v1" })], 1500);
+    },
+  });
+
+  const thrown = await host.refreshCatalog();
+  assert.equal(thrown.ok, false);
+  assert.match(thrown.errors[0] ?? "", /cli patladı/);
+  assert.equal(host.getState().catalog.providers.length, 0);
+  assert.equal(host.getState().config.providers.profiles.groq, undefined);
+
+  mode = "ok";
+  const ok = await host.refreshCatalog();
+  assert.equal(ok.ok, true);
+  assert.equal(host.getState().catalog.providers.length, 1);
+  assert.equal(host.getState().config.providers.profiles.groq?.transport, "auto");
+
+  mode = "error";
+  const failed = await host.refreshCatalog();
+  assert.equal(failed.ok, false);
+  assert.match(failed.errors[0] ?? "", /OpenCode CLI bulunamadı/);
+  // Last known providers survive a transient discovery error, with its error attached.
+  assert.deepEqual(host.getState().catalog.providers.map((item) => item.id), ["groq"]);
+  assert.equal(host.getState().catalog.error, "OpenCode CLI bulunamadı.");
+
+  // Two concurrent refreshes share one in-flight discovery.
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let concurrentLoads = 0;
+  const concurrent = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    loadCatalog: async () => {
+      concurrentLoads += 1;
+      await gate;
+      return sampleCatalog();
+    },
+  });
+  const first = concurrent.refreshCatalog();
+  const second = concurrent.refreshCatalog();
+  assert.equal(first, second);
+  assert.equal(concurrentLoads, 1);
+  release?.();
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.equal(firstResult.ok, true);
+  assert.equal(secondResult.ok, true);
+  assert.equal(concurrentLoads, 1);
+
+  // Disposal during an in-flight refresh settles without mutating config.
+  let finishDisposed: (() => void) | undefined;
+  const disposedGate = new Promise<void>((resolve) => {
+    finishDisposed = resolve;
+  });
+  const disposedHost = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    loadCatalog: async () => {
+      await disposedGate;
+      return sampleCatalog();
+    },
+  });
+  const pending = disposedHost.refreshCatalog();
+  disposedHost.dispose();
+  finishDisposed?.();
+  const disposedResult = await pending;
+  assert.equal(disposedResult.ok, false);
+  assert.match(disposedResult.errors[0] ?? "", /disposed/i);
+
+  concurrent.dispose();
+  host.dispose();
+});
+
+test("catalog: selectProvider and selectModel enforce image-capable catalog models", async () => {
+  const configPath = testConfigPath();
+  const states: HostState[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    loadCatalog: async () => sampleCatalog(),
+    emit: (channel: HostChannel, payload: unknown) => {
+      if (channel === "skyfall:state") states.push(payload as HostState);
+    },
+  });
+  await host.refreshCatalog();
+
+  // Validation errors never mutate config.
+  assert.equal(host.selectProvider("missing").ok, false);
+  assert.equal(host.selectProvider(42).ok, false);
+  assert.equal(host.selectProvider("groq").ok, false);
+  assert.match(host.selectProvider("groq").errors[0] ?? "", /görüntü destekli model/);
+  assert.equal(host.getState().config.providers.active, "opencode-zen");
+
+  const beforeEvents = states.length;
+  const selected = host.selectProvider("openrouter");
+  assert.equal(selected.ok, true);
+  assert.ok(states.length > beforeEvents);
+  let state = host.getState();
+  assert.equal(state.config.providers.active, "openrouter");
+  assert.equal(state.config.providers.profiles.openrouter?.model, "openrouter/free-vision");
+  assert.equal(state.config.providers.profiles.openrouter?.vision, true);
+  assert.equal(loadConfig(configPath).providers.active, "openrouter");
+  // Selecting a provider is not consent and does not invent an API key.
+  assert.equal(state.config.privacy.providerConsent.openrouter, undefined);
+  assert.ok(
+    state.providers
+      .find((item) => item.id === "openrouter")
+      ?.blockers.some((item) => item.code === "consent_required"),
+  );
+
+  // Non-image, missing and unknown-provider models are rejected.
+  assert.equal(host.selectModel("openrouter", "openrouter/text-only").ok, false);
+  assert.equal(host.selectModel("openrouter", "nope").ok, false);
+  assert.equal(host.selectModel("openrouter", "").ok, false);
+  assert.equal(host.selectModel("openrouter", 7).ok, false);
+  assert.equal(host.selectModel("groq", "any-model").ok, false);
+  assert.equal(host.selectModel("missing", "x").ok, false);
+  assert.equal(host.selectModel("ollama", "qwen2.5vl:7b").ok, false);
+  assert.equal(host.getState().config.providers.profiles.openrouter?.model, "openrouter/free-vision");
+
+  // A catalog image-capable model is accepted and persisted.
+  const paid = host.selectModel("openrouter", "openrouter/paid-vision");
+  assert.equal(paid.ok, true);
+  state = host.getState();
+  assert.equal(state.config.providers.profiles.openrouter?.model, "openrouter/paid-vision");
+  assert.equal(state.config.providers.profiles.openrouter?.vision, true);
+  assert.equal(state.providers.find((item) => item.id === "openrouter")?.modelImageCapable, true);
+  assert.equal(loadConfig(configPath).providers.profiles.openrouter?.model, "openrouter/paid-vision");
+
+  // The mapped opencode catalog backs the built-in opencode-zen profile.
+  assert.equal(host.selectModel("opencode-zen", "other-vision").ok, true);
+  assert.equal(host.getState().config.providers.profiles["opencode-zen"]?.model, "other-vision");
+  assert.equal(host.selectModel("opencode-zen", "not-in-catalog").ok, false);
+
+  // Re-activating a provider whose stored model is not image-capable repairs it
+  // to the first catalog image model.
+  host.updateConfig({ providers: { profiles: { openrouter: { model: "openrouter/text-only", vision: false } } } });
+  assert.equal(host.selectProvider("opencode-zen").ok, true);
+  assert.equal(host.getState().config.providers.active, "opencode-zen");
+  const repaired = host.selectProvider("openrouter");
+  assert.equal(repaired.ok, true);
+  state = host.getState();
+  assert.equal(state.config.providers.profiles.openrouter?.model, "openrouter/free-vision");
+  assert.equal(state.config.providers.profiles.openrouter?.vision, true);
+
+  // A zero-image provider cannot be activated even by direct config edit: run is refused.
+  host.updateConfig({
+    providers: { active: "groq" },
+    privacy: { providerConsent: { groq: true } },
+  });
+  assert.equal((await host.setApiKey("groq", "sk-groq-test")).ok, true);
+  assert.deepEqual(host.run("do it"), {
+    accepted: false,
+    code: "no_image_model",
+    message: "Bu sağlayıcıda görüntü destekli model bulunmuyor.",
+  });
+
+  // A text-only model on an otherwise capable provider is refused too.
+  host.updateConfig({
+    providers: { active: "openrouter", profiles: { openrouter: { model: "openrouter/text-only" } } },
+    privacy: { providerConsent: { openrouter: true } },
+  });
+  assert.equal((await host.setApiKey("openrouter", "sk-or-test")).ok, true);
+  assert.deepEqual(host.run("do it"), {
+    accepted: false,
+    code: "model_not_image_capable",
+    message: "Seçili model görüntü girdisini desteklemiyor.",
+  });
+  host.dispose();
+});
+
+test("catalog: discovered profiles accept API keys and gateway profiles need no Skyfall key", async () => {
+  const configPath = testConfigPath();
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    loadCatalog: async () => sampleCatalog(),
+  });
+  assert.equal((await host.setApiKey("openrouter", "sk-before-discovery")).ok, false);
+  await host.refreshCatalog();
+
+  // API keys work for auto-added profiles immediately after discovery.
+  const saved = await host.setApiKey("openrouter", "sk-openrouter-test-key");
+  assert.equal(saved.ok, true);
+  const openrouter = host.getState().providers.find((item) => item.id === "openrouter");
+  assert.ok(openrouter);
+  assert.equal(openrouter.apiKeyConfigured, true);
+  // State never contains the raw key.
+  assert.equal(JSON.stringify(host.getState()).includes("sk-openrouter-test-key"), false);
+  assert.deepEqual(openrouter.blockers.map((item) => item.code), ["consent_required"]);
+  host.updateConfig({ privacy: { providerConsent: { openrouter: true } } });
+  assert.deepEqual(
+    host.getState().providers.find((item) => item.id === "openrouter")?.blockers,
+    [],
+  );
+  assert.equal((await host.clearApiKey("openrouter")).ok, true);
+  assert.deepEqual(
+    host.getState().providers.find((item) => item.id === "openrouter")?.blockers.map((item) => item.code),
+    ["missing_api_key"],
+  );
+
+  // Gateway profiles never ask for a Skyfall API key.
+  const anthropic = host.getState().providers.find((item) => item.id === "anthropic");
+  assert.ok(anthropic);
+  assert.equal(anthropic.requiresKey, false);
+  assert.deepEqual(anthropic.blockers.map((item) => item.code), ["consent_required"]);
+  host.updateConfig({ privacy: { providerConsent: { anthropic: true } } });
+  assert.deepEqual(
+    host.getState().providers.find((item) => item.id === "anthropic")?.blockers,
+    [],
+  );
+  host.dispose();
+});
+
+function fakeGatewayRunner(options: { plannerReply: string }): {
+  runner: OpenCodeRunner;
+  calls: Array<{ method: string; path: string; body: unknown }>;
+} {
+  const calls: Array<{ method: string; path: string; body: unknown }> = [];
+  const runner: OpenCodeRunner = async (_binary, args) => {
+    const method = args[1] ?? "";
+    const path = args[2] ?? "";
+    const dataIndex = args.indexOf("--data");
+    const body = dataIndex >= 0 ? JSON.parse(args[dataIndex + 1] ?? "null") : undefined;
+    calls.push({ method, path, body });
+    const json = (value: unknown) => ({
+      stdout: JSON.stringify(value),
+      stderr: "",
+      exitCode: 0,
+    });
+    if (method === "POST" && path === "/api/experimental/generate/text") {
+      const prompt = String((body as { prompt?: unknown } | undefined)?.prompt ?? "");
+      const isProbe = prompt.startsWith("You are a connection probe.");
+      return json({ data: { text: isProbe ? "OK" : options.plannerReply } });
+    }
+    if (method === "POST" && path === "/api/session") {
+      return json({ data: { id: "ses_probe_1" } });
+    }
+    if (method === "POST" && path === "/api/session/ses_probe_1/prompt") {
+      return json({});
+    }
+    if (method === "GET" && path === "/api/session/ses_probe_1/message") {
+      return json({
+        data: [
+          {
+            type: "assistant",
+            finish: "stop",
+            content: [{ type: "text", text: "OK" }],
+          },
+        ],
+      });
+    }
+    if (method === "DELETE" && path === "/api/session/ses_probe_1") {
+      return json({});
+    }
+    return { stdout: "", stderr: `unexpected ${method} ${path}`, exitCode: 1 };
+  };
+  return { runner, calls };
+}
+
+test("catalog: gateway profiles are probed and run through the default gateway transport", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const gateway = fakeGatewayRunner({
+    plannerReply: '{"action":"done","message":"gateway ok"}\n',
+  });
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    loadCatalog: async () => sampleCatalog(),
+    gatewayRunner: gateway.runner,
+    gatewayBinary: "fake-opencode",
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+  });
+  await host.refreshCatalog();
+
+  // Probe is still policy-gated by consent and makes no CLI calls before it.
+  const blocked = await host.testProvider("anthropic");
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.capability?.blocked, true);
+  assert.ok(blocked.capability?.blockers.some((item) => item.code === "consent_required"));
+  assert.equal(gateway.calls.length, 0);
+
+  host.updateConfig({ privacy: { providerConsent: { anthropic: true } } });
+  const tested = await host.testProvider("anthropic");
+  assert.equal(tested.ok, true);
+  assert.ok(tested.capability);
+  assert.equal(tested.capability.blocked, false);
+  assert.equal(tested.capability.reachable, true);
+  assert.equal(tested.capability.authOk, true);
+  assert.equal(tested.capability.textOk, true);
+  assert.equal(tested.capability.visionSupported, true);
+  assert.equal(tested.capability.modelListed, true);
+  assert.deepEqual(tested.capability.errors, []);
+
+  const sessionCreate = gateway.calls.find((call) => call.path === "/api/session");
+  assert.ok(sessionCreate);
+  assert.deepEqual((sessionCreate.body as { model?: unknown }).model, {
+    providerID: "anthropic",
+    id: "claude-vision",
+  });
+  const visionPrompt = gateway.calls.find((call) => call.path.endsWith("/prompt"));
+  assert.ok(visionPrompt);
+  const files = (visionPrompt.body as { files?: Array<{ name?: string; uri?: string }> }).files;
+  assert.equal(files?.length, 1);
+  assert.equal(files?.[0]?.name, "skyfall-frame-1.png");
+  assert.match(files?.[0]?.uri ?? "", /^data:image\/png;base64,/);
+  const deletes = gateway.calls.filter((call) => call.method === "DELETE");
+  assert.equal(deletes.length, 1);
+  assert.equal(deletes[0]?.path, "/api/session/ses_probe_1");
+
+  // Default factory routes gateway transport with the OpenCode provider id.
+  const callsBeforeRun = gateway.calls.length;
+  assert.equal(host.selectProvider("anthropic").ok, true);
+  assert.deepEqual(host.run("do the gateway thing"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  assert.equal(finished.message, "gateway ok");
+  const started = events.find((event) => event.type === "run_started");
+  assert.ok(started && started.type === "run_started");
+  assert.equal(started.providerId, "anthropic");
+  assert.equal(started.model, "claude-vision");
+  const runCalls = gateway.calls.slice(callsBeforeRun);
+  const generate = runCalls.find((call) => call.path === "/api/experimental/generate/text");
+  assert.ok(generate);
+  assert.deepEqual((generate.body as { model?: unknown }).model, {
+    providerID: "anthropic",
+    id: "claude-vision",
+  });
+  await waitFor(() => host.getState().agent.running === false);
+  assert.ok(host.getState().providers.find((item) => item.id === "anthropic")?.capability?.ok);
+  host.dispose();
+});
+
+test("catalog: auto transport falls back to the gateway when the direct endpoint fails", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const gateway = fakeGatewayRunner({
+    plannerReply: '{"action":"done","message":"auto fallback ok"}\n',
+  });
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    loadCatalog: async () => sampleCatalog(),
+    gatewayRunner: gateway.runner,
+    gatewayBinary: "fake-opencode",
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+  });
+  await host.refreshCatalog();
+  // Point the auto-transport profile at a refused loopback port so the direct
+  // OpenAI-compatible attempt fails fast, then the gateway takes over.
+  const setup = host.updateConfig({
+    providers: { profiles: { openrouter: { baseUrl: "http://127.0.0.1:1/v1" } } },
+    privacy: { providerConsent: { openrouter: true } },
+  });
+  assert.equal(setup.ok, true);
+  assert.equal((await host.setApiKey("openrouter", "sk-or-test-key")).ok, true);
+  assert.equal(host.selectProvider("openrouter").ok, true);
+
+  const callsBeforeRun = gateway.calls.length;
+  assert.deepEqual(host.run("auto transport task"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  assert.equal(finished.message, "auto fallback ok");
+  const started = events.find((event) => event.type === "run_started");
+  assert.ok(started && started.type === "run_started");
+  assert.equal(started.providerId, "openrouter");
+  assert.equal(started.model, "openrouter/free-vision");
+  const generate = gateway.calls
+    .slice(callsBeforeRun)
+    .find((call) => call.path === "/api/experimental/generate/text");
+  assert.ok(generate);
+  assert.deepEqual((generate.body as { model?: unknown }).model, {
+    providerID: "openrouter",
+    id: "openrouter/free-vision",
+  });
+  await waitFor(() => host.getState().agent.running === false);
+  host.dispose();
+});

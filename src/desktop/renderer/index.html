@@ -23,6 +23,23 @@
         </div>
         <div class="titlebar-spacer"></div>
         <div class="titlebar-meta">
+          <button
+            id="palette-button"
+            class="palette-trigger"
+            type="button"
+            title="Komut paleti (Ctrl+K)"
+            aria-label="Komut paleti"
+            aria-haspopup="dialog"
+            aria-controls="command-palette"
+            aria-expanded="false"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.4" />
+              <path d="M10.2 10.2 13.5 13.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span>Komut</span>
+            <kbd>Ctrl K</kbd>
+          </button>
           <span id="helper-pill" class="pill">Helper…</span>
         </div>
         <div class="window-controls">
@@ -157,6 +174,41 @@
           <span id="key-storage-note" class="muted">API anahtarları DPAPI ile şifrelenmiş yerel kasada tutulur.</span>
         </footer>
       </aside>
+
+      <div id="palette-layer" class="palette-layer" hidden>
+        <div id="palette-scrim" class="palette-scrim"></div>
+        <section
+          id="command-palette"
+          class="palette"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Komut paleti"
+          hidden
+        >
+          <div class="palette-bar">
+            <span id="palette-search-icon" class="palette-search-icon" aria-hidden="true"></span>
+            <input
+              id="palette-command"
+              class="palette-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Komut yaz… (örn. Mail app — Open)"
+              aria-label="Komut veya arama"
+            />
+            <div class="palette-tools">
+              <button id="palette-run" class="palette-tool palette-tool-primary" type="button" title="Çalıştır" aria-label="Çalıştır"></button>
+              <button id="palette-settings" class="palette-tool" type="button" title="Ayarlar" aria-label="Ayarlar"></button>
+              <button id="palette-close" class="palette-tool" type="button" title="Kapat" aria-label="Kapat"></button>
+            </div>
+          </div>
+          <div id="palette-list" class="palette-list" role="listbox" aria-label="Komutlar ve sonuçlar"></div>
+          <footer class="palette-foot">
+            <span>↑↓ seç · Enter çalıştır</span>
+            <span>Esc kapat</span>
+          </footer>
+        </section>
+      </div>
 
       <div id="confirm-modal" class="modal-backdrop" hidden>
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">

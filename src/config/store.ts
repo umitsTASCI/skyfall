@@ -3,9 +3,12 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   ConfigError,
+  PROVIDER_PRESETS,
   createDefaultConfig,
   mergeConfig,
   parseConfig,
+  type ProviderProfile,
+  type ProviderTransport,
   type SkyfallConfig,
 } from "./schema.ts";
 
@@ -15,6 +18,69 @@ export function defaultConfigPath(): string {
   }
   const base = process.env.LOCALAPPDATA ?? join(homedir(), ".skyfall");
   return join(base, "Skyfall", "config.json");
+}
+
+const TRANSPORTS: readonly ProviderTransport[] = ["direct", "auto", "gateway"];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function defaultTransportFor(preset: string): ProviderTransport {
+  if (Object.hasOwn(PROVIDER_PRESETS, preset)) {
+    return PROVIDER_PRESETS[preset as keyof typeof PROVIDER_PRESETS].transport;
+  }
+  return preset === "opencode-zen" ? "auto" : "direct";
+}
+
+// Config files written before transport/gateway support (or by hand) may miss
+// profile fields that the strict schema now requires. Fill only missing
+// fields from the preset defaults so existing profiles, keys in the vault,
+// consent records and custom URLs/models are preserved instead of rejecting
+// the whole config and falling back to defaults.
+function normalizeRawConfig(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  const next = structuredClone(raw);
+  const providers = next.providers;
+  if (!isRecord(providers) || !isRecord(providers.profiles)) return next;
+  for (const [id, value] of Object.entries(providers.profiles)) {
+    if (!isRecord(value)) continue;
+    const preset =
+      typeof value.preset === "string" && value.preset.trim().length > 0
+        ? value.preset
+        : id;
+    value.preset = preset;
+    const presetDef = Object.hasOwn(PROVIDER_PRESETS, preset)
+      ? PROVIDER_PRESETS[preset as keyof typeof PROVIDER_PRESETS]
+      : null;
+    const fallback: Partial<ProviderProfile> = presetDef
+      ? { ...presetDef }
+      : {
+          transport: defaultTransportFor(preset),
+          baseUrl: "",
+          model: "",
+          local: false,
+          vision: false,
+          consentToSendFrames: false,
+          maxTokens: 1024,
+          temperature: 0.2,
+        };
+    for (const [key, fallbackValue] of Object.entries(fallback)) {
+      if (!(key in value) || value[key] === undefined) value[key] = fallbackValue;
+    }
+    if (!("transport" in value) || value.transport === undefined) {
+      value.transport = defaultTransportFor(preset);
+    } else if (
+      typeof value.transport === "string" &&
+      !TRANSPORTS.includes(value.transport as ProviderTransport) &&
+      presetDef
+    ) {
+      // Legacy/unknown values fall back to the preset transport instead of
+      // locking the user out of the whole config.
+      value.transport = presetDef.transport;
+    }
+  }
+  return next;
 }
 
 export function loadConfig(path = defaultConfigPath()): SkyfallConfig {
@@ -27,7 +93,7 @@ export function loadConfig(path = defaultConfigPath()): SkyfallConfig {
       `config.json: could not parse JSON (${error instanceof Error ? error.message : "unknown error"})`,
     ]);
   }
-  return mergeConfig(createDefaultConfig(), raw);
+  return mergeConfig(createDefaultConfig(), normalizeRawConfig(raw));
 }
 
 export function saveConfig(config: SkyfallConfig, path = defaultConfigPath()): void {

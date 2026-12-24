@@ -40,8 +40,12 @@ export function isLocalProfile(profile: ProviderProfile): boolean {
   return profile.local === true && url !== null && isLoopbackHost(url.hostname);
 }
 
+// Gateway transport manages its own provider credentials inside OpenCode, so
+// Skyfall never requires its own API key for those profiles. Direct and auto
+// profiles require a Skyfall API key unless they point at a loopback endpoint.
 export function providerRequiresKey(profile: ProviderProfile, local: boolean): boolean {
-  return !local && (profile.preset === "opencode-zen" || profile.preset === "deepseek");
+  if (local) return false;
+  return profile.transport !== "gateway";
 }
 
 export function getProviderBlockers(
@@ -54,8 +58,11 @@ export function getProviderBlockers(
     return [{ code: "provider_missing", message: "Active provider profile is missing." }];
   }
   const blockers: RunBlocker[] = [];
+  const gateway = profile.transport === "gateway";
   const url = parseEndpoint(profile.baseUrl);
-  if (!url) {
+  // Gateway profiles are executed by OpenCode and need no direct HTTP
+  // endpoint, so a missing or non-HTTP base URL only blocks direct/auto.
+  if (!url && !gateway) {
     blockers.push({
       code: "invalid_url",
       message: "Provider base URL must be a valid http(s) URL.",
@@ -81,7 +88,12 @@ export function getProviderBlockers(
       message: "Add an API key for this provider.",
     });
   }
-  if (config.network.allowlistOnly && !hostAllowed(url.hostname, config.network.allowedHosts)) {
+  if (
+    !gateway &&
+    url &&
+    config.network.allowlistOnly &&
+    !hostAllowed(url.hostname, config.network.allowedHosts)
+  ) {
     blockers.push({
       code: "host_not_allowed",
       message: `Host ${url.hostname} is not in the network allowlist.`,

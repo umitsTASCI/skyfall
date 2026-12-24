@@ -4,6 +4,7 @@ import {
   createDefaultConfig,
   mergeConfig,
   type ProviderProfile,
+  type ProviderTransport,
   type SkyfallConfig,
 } from "../config/schema.ts";
 import { defaultConfigPath, loadConfig, saveConfig } from "../config/store.ts";
@@ -34,6 +35,19 @@ import {
   probeProviderCapabilities,
   type ProviderCapabilityResult,
 } from "../providers/capabilities.ts";
+import {
+  discoverProviders,
+  emptyCatalog,
+  probeLoopbackProviders,
+  type DiscoveredProvider,
+  type ProviderCatalog,
+} from "../providers/discovery.ts";
+import {
+  AutoTransportPlannerProvider,
+  GatewayPlannerProvider,
+  gatewayProviderId,
+} from "../providers/gateway.ts";
+import type { OpenCodeRunner } from "../providers/opencode-cli.ts";
 import { FallbackPlannerProvider, type FallbackEntry } from "../providers/fallback.ts";
 import type { PlannerProvider, ProviderImage } from "../providers/types.ts";
 import { redactAction, type Action } from "../protocol/actions.ts";
@@ -57,6 +71,7 @@ import {
 import { createTtsEngine, type TtsEngine } from "../voice/tts.ts";
 import type {
   AgentEventView,
+  CatalogRefreshResult,
   ConfigUpdateResult,
   HelperSummary,
   HostChannel,
@@ -74,7 +89,12 @@ import {
   canSendFramesToProvider,
   getProviderBlockers,
   getRunBlockers,
+  hostAllowed,
   isLocalProfile,
+  isLoopbackHost,
+  parseEndpoint,
+  providerRequiresKey,
+  type RunBlocker,
 } from "./policy.ts";
 
 export interface ProviderFactoryInput {
@@ -102,6 +122,19 @@ export interface AgentHostOptions {
   capabilityFetchImpl?: typeof fetch;
   capabilityTimeoutMs?: number;
   voice?: AgentHostVoiceFactories;
+  /** Injectable provider catalog loader (defaults to OpenCode CLI discovery). */
+  loadCatalog?: () => Promise<ProviderCatalog>;
+  gatewayBinary?: string | null;
+  gatewayRunner?: OpenCodeRunner;
+  gatewaySleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+export type GatewaySleep = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+interface DefaultProviderFactoryOverrides {
+  gatewayBinary?: string | null;
+  gatewayRunner?: OpenCodeRunner;
+  gatewaySleep?: GatewaySleep;
 }
 
 interface PendingApproval {
@@ -110,18 +143,57 @@ interface PendingApproval {
   timer: NodeJS.Timeout;
 }
 
-function defaultProviderFactory(input: ProviderFactoryInput): PlannerProvider {
+const GATEWAY_PROVIDER_IDS = new Set(["anthropic", "google", "cloudflare-workers-ai"]);
+
+// Loopback providers are plain local OpenAI-compatible servers; known
+// non-OpenAI-compatible providers and providers without a direct URL are
+// routed through OpenCode's gateway; everything else tries direct first and
+// falls back to the gateway on transport failures.
+function transportForDiscovered(provider: DiscoveredProvider): ProviderTransport {
+  if (provider.local === true) return "direct";
+  if (provider.gatewayOnly === true || GATEWAY_PROVIDER_IDS.has(provider.id)) return "gateway";
+  return "auto";
+}
+
+async function loadDefaultCatalog(): Promise<ProviderCatalog> {
+  const catalog = await discoverProviders();
+  if (catalog.error || catalog.providers.length === 0) return catalog;
+  return await probeLoopbackProviders(catalog);
+}
+
+function defaultProviderFactory(
+  input: ProviderFactoryInput,
+  overrides: DefaultProviderFactoryOverrides = {},
+): PlannerProvider {
   const { id, profile, config, apiKey } = input;
-  return new OpenAICompatibleProvider({
-    id,
-    baseUrl: profile.baseUrl,
-    model: profile.model,
-    ...(apiKey === undefined ? {} : { apiKey }),
-    supportsVision: profile.vision,
-    temperature: profile.temperature,
-    maxTokens: profile.maxTokens,
-    timeoutMs: Math.max(1000, config.agent.stepTimeoutMs),
-  });
+  const stepTimeoutMs = Math.max(1000, config.agent.stepTimeoutMs);
+  const createDirect = (): PlannerProvider =>
+    new OpenAICompatibleProvider({
+      id,
+      baseUrl: profile.baseUrl,
+      model: profile.model,
+      ...(apiKey === undefined ? {} : { apiKey }),
+      supportsVision: profile.vision,
+      temperature: profile.temperature,
+      maxTokens: profile.maxTokens,
+      timeoutMs: stepTimeoutMs,
+    });
+  const createGateway = (): PlannerProvider =>
+    new GatewayPlannerProvider({
+      id: gatewayProviderId(id, profile),
+      model: profile.model,
+      supportsVision: profile.vision,
+      timeoutMs: stepTimeoutMs,
+      maxTokens: profile.maxTokens,
+      temperature: profile.temperature,
+      ...(overrides.gatewayBinary === undefined ? {} : { binary: overrides.gatewayBinary }),
+      ...(overrides.gatewayRunner === undefined ? {} : { runner: overrides.gatewayRunner }),
+      ...(overrides.gatewaySleep === undefined ? {} : { sleep: overrides.gatewaySleep }),
+    });
+  if (profile.transport === "gateway") return createGateway();
+  const direct = createDirect();
+  if (profile.transport === "auto") return new AutoTransportPlannerProvider(direct, createGateway);
+  return direct;
 }
 
 const NO_HELPER: HelperSink = {
@@ -195,6 +267,12 @@ export class AgentHost {
   private helperUnsubscribe: (() => void) | undefined;
   private helperInfo: HelperSummary = { running: false };
   private readonly providerFactory: (input: ProviderFactoryInput) => PlannerProvider;
+  private readonly gatewayBinary: string | null | undefined;
+  private readonly gatewayRunner: OpenCodeRunner | undefined;
+  private readonly gatewaySleep: GatewaySleep | undefined;
+  private readonly loadCatalog: () => Promise<ProviderCatalog>;
+  private catalog: ProviderCatalog;
+  private catalogLoading: Promise<CatalogRefreshResult> | null = null;
   private readonly emitFn: (channel: HostChannel, payload: unknown) => void;
   private readonly appVersion: string;
   private readonly now: () => number;
@@ -247,9 +325,20 @@ export class AgentHost {
   constructor(options: AgentHostOptions = {}) {
     this.configPath = options.configPath ?? defaultConfigPath();
     this.appVersion = options.appVersion ?? "0.0.1";
-    this.providerFactory = options.providerFactory ?? defaultProviderFactory;
-    this.emitFn = options.emit ?? (() => {});
+    const factoryOverrides: DefaultProviderFactoryOverrides = {
+      ...(options.gatewayBinary === undefined ? {} : { gatewayBinary: options.gatewayBinary }),
+      ...(options.gatewayRunner === undefined ? {} : { gatewayRunner: options.gatewayRunner }),
+      ...(options.gatewaySleep === undefined ? {} : { gatewaySleep: options.gatewaySleep }),
+    };
+    this.gatewayBinary = options.gatewayBinary;
+    this.gatewayRunner = options.gatewayRunner;
+    this.gatewaySleep = options.gatewaySleep;
+    this.loadCatalog = options.loadCatalog ?? loadDefaultCatalog;
     this.now = options.now ?? (() => Date.now());
+    this.catalog = emptyCatalog(this.now);
+    this.providerFactory =
+      options.providerFactory ?? ((input) => defaultProviderFactory(input, factoryOverrides));
+    this.emitFn = options.emit ?? (() => {});
     this.perceptionOverrides = options.perceptionOptions ?? {};
     this.capabilityFetchImpl = options.capabilityFetchImpl;
     this.capabilityTimeoutMs = options.capabilityTimeoutMs;
@@ -410,6 +499,9 @@ export class AgentHost {
         ...(apiKey === undefined ? {} : { apiKey }),
         ...(this.capabilityFetchImpl ? { fetchImpl: this.capabilityFetchImpl } : {}),
         ...(this.capabilityTimeoutMs !== undefined ? { timeoutMs: this.capabilityTimeoutMs } : {}),
+        ...(this.gatewayRunner === undefined ? {} : { gatewayRunner: this.gatewayRunner }),
+        ...(this.gatewayBinary === undefined ? {} : { gatewayBinary: this.gatewayBinary }),
+        ...(this.gatewaySleep === undefined ? {} : { gatewaySleep: this.gatewaySleep }),
         now: this.now,
       });
       if (this.disposed) return { ok: false, errors: ["Host is disposed."] };
@@ -442,6 +534,245 @@ export class AgentHost {
     } finally {
       if (this.capabilityTests.get(providerId) === run) this.capabilityTests.delete(providerId);
     }
+  }
+
+  private findCatalogProvider(
+    profileId: string,
+    profile: Pick<ProviderProfile, "preset">,
+    catalog: ProviderCatalog = this.catalog,
+  ): DiscoveredProvider | undefined {
+    const direct = catalog.providers.find((provider) => provider.id === profileId);
+    if (direct) return direct;
+    // Discovery maps OpenCode's own provider (`opencode`) onto the built-in
+    // `opencode-zen` profile when that profile exists.
+    if (profile.preset === "opencode-zen") {
+      return catalog.providers.find((provider) => provider.id === "opencode");
+    }
+    return undefined;
+  }
+
+  private catalogModelBlocker(providerId: string, profile: ProviderProfile): RunBlocker | null {
+    const discovered = this.findCatalogProvider(providerId, profile);
+    if (!discovered) return null;
+    if (!Array.isArray(discovered.models) || discovered.models.length === 0) {
+      return {
+        code: "no_image_model",
+        message: "Bu sağlayıcıda görüntü destekli model bulunmuyor.",
+      };
+    }
+    if (!discovered.models.some((model) => model.id === profile.model)) {
+      return {
+        code: "model_not_image_capable",
+        message: "Seçili model görüntü girdisini desteklemiyor.",
+      };
+    }
+    return null;
+  }
+
+  private commitConfig(next: SkyfallConfig): ConfigUpdateResult {
+    try {
+      saveConfig(next, this.configPath);
+    } catch (error) {
+      return {
+        ok: false,
+        errors: [error instanceof Error ? error.message : "Could not save config."],
+      };
+    }
+    const previous = this.config;
+    this.config = next;
+    this.invalidateChangedCapabilities(previous, next);
+    this.syncVoiceOnConfigChange(previous, next);
+    this.configLoadError = undefined;
+    void this.queueIntegrationSync();
+    const state = this.buildState();
+    this.emit("skyfall:state", state);
+    return { ok: true, state };
+  }
+
+  // Explicit refresh of the OpenCode provider/model catalog. Providers absent
+  // from Skyfall's config are added automatically; existing profiles are never
+  // overwritten. Concurrent refreshes share one in-flight discovery.
+  refreshCatalog(): Promise<CatalogRefreshResult> {
+    if (this.catalogLoading) return this.catalogLoading;
+    if (this.disposed) {
+      return Promise.resolve({
+        ok: false,
+        errors: ["Host is disposed."],
+        state: this.buildState(),
+      });
+    }
+    const run = this.runCatalogRefresh();
+    this.catalogLoading = run;
+    const clear = (): void => {
+      if (this.catalogLoading === run) this.catalogLoading = null;
+    };
+    run.then(clear, clear);
+    return run;
+  }
+
+  private async runCatalogRefresh(): Promise<CatalogRefreshResult> {
+    let loaded: ProviderCatalog;
+    try {
+      loaded = await this.loadCatalog();
+    } catch (error) {
+      return {
+        ok: false,
+        errors: [error instanceof Error ? error.message : "Sağlayıcılar taranamadı."],
+        state: this.buildState(),
+      };
+    }
+    if (this.disposed) {
+      return { ok: false, errors: ["Host is disposed."], state: this.buildState() };
+    }
+    if (!loaded || !Array.isArray(loaded.providers)) {
+      return { ok: false, errors: ["Sağlayıcı kataloğu geçersiz."], state: this.buildState() };
+    }
+    if (loaded.error) {
+      // Keep the last known providers on a transient discovery failure.
+      this.catalog = {
+        generatedAt: loaded.generatedAt,
+        source: loaded.source,
+        providers: this.catalog.providers,
+        error: loaded.error,
+      };
+      const state = this.buildState();
+      this.emit("skyfall:state", state);
+      return { ok: false, errors: [loaded.error], state };
+    }
+    const { config: next, added } = this.applyCatalogToConfig(loaded);
+    if (added > 0) {
+      try {
+        saveConfig(next, this.configPath);
+      } catch (error) {
+        this.catalog = loaded;
+        const state = this.buildState();
+        this.emit("skyfall:state", state);
+        return {
+          ok: false,
+          errors: [error instanceof Error ? error.message : "Sağlayıcı profilleri kaydedilemedi."],
+          state,
+        };
+      }
+      const previous = this.config;
+      this.config = next;
+      this.invalidateChangedCapabilities(previous, next);
+      this.syncVoiceOnConfigChange(previous, next);
+      this.configLoadError = undefined;
+    }
+    this.catalog = loaded;
+    const state = this.buildState();
+    this.emit("skyfall:state", state);
+    return { ok: true, state };
+  }
+
+  private applyCatalogToConfig(catalog: ProviderCatalog): { config: SkyfallConfig; added: number } {
+    const next = structuredClone(this.config);
+    let added = 0;
+    for (const discovered of catalog.providers) {
+      if (!discovered || typeof discovered.id !== "string" || discovered.id.trim().length === 0) {
+        continue;
+      }
+      const profiles = next.providers.profiles;
+      const profileId =
+        discovered.id === "opencode" && Object.hasOwn(profiles, "opencode-zen")
+          ? "opencode-zen"
+          : discovered.id;
+      if (Object.hasOwn(profiles, profileId)) continue;
+      const models = Array.isArray(discovered.models) ? discovered.models : [];
+      profiles[profileId] = {
+        preset: discovered.id,
+        transport: transportForDiscovered(discovered),
+        baseUrl: discovered.baseUrl,
+        model: models[0]?.id ?? "",
+        local: discovered.local === true,
+        vision: models.length > 0,
+        consentToSendFrames: false,
+        maxTokens: 1024,
+        temperature: 0.2,
+      };
+      added += 1;
+      const endpoint = discovered.baseUrl ? parseEndpoint(discovered.baseUrl) : null;
+      if (endpoint && !hostAllowed(endpoint.hostname, next.network.allowedHosts)) {
+        next.network.allowedHosts.push(endpoint.hostname);
+      }
+    }
+    return { config: next, added };
+  }
+
+  selectProvider(providerId: unknown): ConfigUpdateResult {
+    if (
+      typeof providerId !== "string" ||
+      !Object.hasOwn(this.config.providers.profiles, providerId)
+    ) {
+      return { ok: false, errors: ["Unknown provider profile."] };
+    }
+    const profile = this.config.providers.profiles[providerId];
+    if (!profile) return { ok: false, errors: ["Unknown provider profile."] };
+    const discovered = this.findCatalogProvider(providerId, profile);
+    if (discovered) {
+      if (!Array.isArray(discovered.models) || discovered.models.length === 0) {
+        return {
+          ok: false,
+          errors: ["Bu sağlayıcıda görüntü destekli model bulunmuyor."],
+        };
+      }
+      if (!discovered.models.some((model) => model.id === profile.model)) {
+        const firstModel = discovered.models[0];
+        if (!firstModel) {
+          return {
+            ok: false,
+            errors: ["Bu sağlayıcıda görüntü destekli model bulunmuyor."],
+          };
+        }
+        const next = structuredClone(this.config);
+        const nextProfile = next.providers.profiles[providerId];
+        if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
+        next.providers.active = providerId;
+        nextProfile.model = firstModel.id;
+        nextProfile.vision = true;
+        return this.commitConfig(next);
+      }
+    }
+    if (this.config.providers.active === providerId) {
+      return { ok: true, state: this.buildState() };
+    }
+    const next = structuredClone(this.config);
+    next.providers.active = providerId;
+    return this.commitConfig(next);
+  }
+
+  selectModel(providerId: unknown, modelId: unknown): ConfigUpdateResult {
+    if (
+      typeof providerId !== "string" ||
+      !Object.hasOwn(this.config.providers.profiles, providerId)
+    ) {
+      return { ok: false, errors: ["Unknown provider profile."] };
+    }
+    const profile = this.config.providers.profiles[providerId];
+    if (!profile) return { ok: false, errors: ["Unknown provider profile."] };
+    if (typeof modelId !== "string" || modelId.trim().length === 0) {
+      return { ok: false, errors: ["Model seçilmedi."] };
+    }
+    const id = modelId.trim();
+    const discovered = this.findCatalogProvider(providerId, profile);
+    if (!discovered) {
+      return { ok: false, errors: ["Bu sağlayıcı için model kataloğu yüklenmedi."] };
+    }
+    if (!Array.isArray(discovered.models) || !discovered.models.some((model) => model.id === id)) {
+      return {
+        ok: false,
+        errors: ["Bu model görüntü destekli seçilebilir modeller arasında değil."],
+      };
+    }
+    if (profile.model === id && profile.vision === true) {
+      return { ok: true, state: this.buildState() };
+    }
+    const next = structuredClone(this.config);
+    const nextProfile = next.providers.profiles[providerId];
+    if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
+    nextProfile.model = id;
+    nextProfile.vision = true;
+    return this.commitConfig(next);
   }
 
   // Explicit, sender-checked IPC only: returns the local bridge bearer token.
@@ -746,6 +1077,10 @@ export class AgentHost {
     const profile = this.config.providers.profiles[providerId];
     if (!profile) {
       return { accepted: false, code: "provider_missing", message: "Active provider profile is missing." };
+    }
+    const modelBlocker = this.catalogModelBlocker(providerId, profile);
+    if (modelBlocker) {
+      return { accepted: false, code: modelBlocker.code, message: modelBlocker.message };
     }
 
     const config = this.config;
@@ -1295,6 +1630,7 @@ export class AgentHost {
       if (!profile) continue;
       // Blocked fallbacks are skipped for this run, so they cannot receive data.
       if (getProviderBlockers(id, config, this.apiKeys.has(id)).length > 0) continue;
+      if (this.catalogModelBlocker(id, profile)) continue;
       if (!profile.vision || !canSendFramesToProvider(id, config)) return false;
     }
     return true;
@@ -1314,6 +1650,7 @@ export class AgentHost {
       const profile = config.providers.profiles[id];
       if (!profile) continue;
       if (getProviderBlockers(id, config, this.apiKeys.has(id)).length > 0) continue;
+      if (this.catalogModelBlocker(id, profile)) continue;
       const apiKey = this.apiKeys.get(id);
       entries.push({
         id,
@@ -1475,18 +1812,35 @@ export class AgentHost {
         const local = isLocalProfile(profile);
         const apiKeyConfigured = this.apiKeys.has(id);
         const capability = this.capabilityResults.get(id);
+        const discovered = this.findCatalogProvider(id, profile);
+        const discoveredModels = discovered && Array.isArray(discovered.models) ? discovered.models : [];
+        const blockers = getProviderBlockers(id, config, apiKeyConfigured);
+        const modelBlocker = this.catalogModelBlocker(id, profile);
+        if (modelBlocker) blockers.push(modelBlocker);
         return {
           id,
+          name:
+            id === "opencode-zen"
+              ? "OpenCode Zen"
+              : (discovered?.name ?? (id === "deepseek" ? "DeepSeek" : id === "ollama" ? "Ollama (yerel)" : id)),
           preset: profile.preset,
+          transport: profile.transport,
           model: profile.model,
           baseUrl: profile.baseUrl,
           local,
           vision: profile.vision,
+          discovered: discovered !== undefined,
+          online: discovered ? discovered.online : null,
+          imageModels: discoveredModels.length,
+          modelImageCapable: discovered
+            ? discoveredModels.some((model) => model.id === profile.model)
+            : null,
           apiKeyConfigured,
+          requiresKey: providerRequiresKey(profile, local),
           consentRequired: !local,
           consentGiven: config.privacy.providerConsent[id] === true,
           framesAllowed: canSendFramesToProvider(id, config),
-          blockers: getProviderBlockers(id, config, apiKeyConfigured),
+          blockers,
           active: id === config.providers.active,
           ...(capability === undefined ? {} : { capability }),
         };
@@ -1498,6 +1852,7 @@ export class AgentHost {
       configPath: this.configPath,
       config,
       providers,
+      catalog: this.catalog,
       helper: { ...this.helperInfo },
       modes: AGENT_MODES,
       agent: {

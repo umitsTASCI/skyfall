@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
   AgentEventView,
+  CatalogRefreshResult,
   ConfigUpdateResult,
   HostState,
   IntegrationTokenResult,
@@ -22,6 +23,12 @@ const api: SkyfallBridge = {
     invoke("skyfall:clear-api-key", providerId) as Promise<ConfigUpdateResult>,
   testProvider: (providerId: string) =>
     invoke("skyfall:test-provider", providerId) as Promise<TestProviderResult>,
+  selectProvider: (providerId: string) =>
+    invoke("skyfall:select-provider", providerId) as Promise<ConfigUpdateResult>,
+  selectModel: (providerId: string, modelId: string) =>
+    invoke("skyfall:select-model", providerId, modelId) as Promise<ConfigUpdateResult>,
+  refreshCatalog: () =>
+    invoke("skyfall:refresh-catalog") as Promise<CatalogRefreshResult>,
   getIntegrationToken: () =>
     invoke("skyfall:get-integration-token") as Promise<IntegrationTokenResult>,
   rotateIntegrationToken: () =>

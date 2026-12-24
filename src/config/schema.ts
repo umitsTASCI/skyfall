@@ -3,11 +3,13 @@ import type { SafetyDecision } from "../core/safety.ts";
 
 export const AGENT_MODES = ["dry_run", "guide", "background", "drive", "live"] as const;
 export type AgentMode = (typeof AGENT_MODES)[number];
-export type ProviderPreset = "opencode-zen" | "deepseek" | "ollama" | "custom";
+export type ProviderPreset = string;
+export type ProviderTransport = "direct" | "auto" | "gateway";
 export type CaptureBackend = "auto" | "gdi" | "dxgi" | "desktop_capturer";
 
 export interface ProviderProfile {
   preset: ProviderPreset;
+  transport: ProviderTransport;
   baseUrl: string;
   model: string;
   local: boolean;
@@ -119,26 +121,29 @@ export interface SkyfallConfig {
 }
 
 export const PROVIDER_PRESETS: Record<
-  Exclude<ProviderPreset, "custom">,
+  "opencode-zen" | "deepseek" | "ollama",
   Omit<ProviderProfile, "preset" | "consentToSendFrames">
 > = {
   "opencode-zen": {
+    transport: "auto",
     baseUrl: "https://opencode.ai/zen/v1",
     model: "deepseek-v4.1-flash-free",
     local: false,
-    vision: false,
+    vision: true,
     maxTokens: 1024,
     temperature: 0.2,
   },
   deepseek: {
+    transport: "direct",
     baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
+    model: "deepseek-flash",
     local: false,
-    vision: false,
+    vision: true,
     maxTokens: 1024,
     temperature: 0.2,
   },
   ollama: {
+    transport: "direct",
     baseUrl: "http://127.0.0.1:11434/v1",
     model: "qwen2.5vl:7b",
     local: true,
@@ -279,7 +284,8 @@ const obj = (fields: Record<string, FieldSpec>): ObjectSpec => ({ kind: "object"
 const arr = (items: FieldSpec): ArraySpec => ({ kind: "array", items });
 
 const providerProfileSpec = obj({
-  preset: str(["opencode-zen", "deepseek", "ollama", "custom"]),
+  preset: str(),
+  transport: str(["direct", "auto", "gateway"]),
   baseUrl: str(),
   model: str(),
   local: bool(),

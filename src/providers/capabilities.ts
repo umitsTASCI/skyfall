@@ -1,5 +1,7 @@
-import type { SkyfallConfig } from "../config/schema.ts";
+import type { ProviderProfile, SkyfallConfig } from "../config/schema.ts";
 import { getProviderBlockers, type RunBlocker } from "../desktop/policy.ts";
+import { GatewayPlannerProvider, gatewayProviderId } from "./gateway.ts";
+import { findOpenCodeBinary, type OpenCodeRunner } from "./opencode-cli.ts";
 import { OpenAICompatibleProvider } from "./openai-compatible.ts";
 import { ProviderError } from "./types.ts";
 
@@ -37,15 +39,22 @@ export interface ProbeOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   now?: () => number;
+  /** Injectable OpenCode CLI runner for gateway transport probes/tests. */
+  gatewayRunner?: OpenCodeRunner;
+  gatewayBinary?: string | null;
+  gatewaySleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_GATEWAY_TIMEOUT_MS = 20000;
 const MIN_STEP_TIMEOUT_MS = 100;
 const TEXT_PROBE_SYSTEM = "You are a connection probe. Follow the instruction exactly.";
 const TEXT_PROBE_USER = "Reply with the single word: OK";
 // 1x1 transparent PNG generated for the probe. It is never a user frame.
 const PROBE_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const PROBE_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const VISION_UNSUPPORTED =
   /(image|vision|multimodal|multi-modal|image_url|content[-_ ]?type|only supports? text|text[- ]only|unsupported content|invalid.*content)/i;
 
@@ -130,6 +139,10 @@ export async function probeProviderCapabilities(
       blockers,
       errors: blockers.map((blocker) => blocker.message),
     });
+  }
+
+  if (profile.transport === "gateway") {
+    return await probeGatewayCapabilities(options, profile, checkedAt, now);
   }
 
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -316,4 +329,178 @@ export async function probeProviderCapabilities(
   result.ok = result.reachable === true && result.textOk;
   result.durationMs = Math.max(0, Math.round(now() - checkedAt));
   return result;
+}
+
+function recordGatewayProbeError(
+  result: ProviderCapabilityResult,
+  error: unknown,
+  fallback: string,
+): string {
+  const message = errorMessage(error, fallback);
+  const status = error instanceof ProviderError ? error.status : undefined;
+  if (status !== undefined) {
+    result.reachable = true;
+    if (status === 401 || status === 403) result.authOk = false;
+    else if (result.authOk === null) result.authOk = true;
+    if (status === 404 && result.modelListed === null) result.modelListed = false;
+  } else if (result.reachable === null) {
+    result.reachable = false;
+  }
+  result.errors.push(message);
+  return message;
+}
+
+// Gateway probe: same fixed text probe and synthetic 1x1 PNG as the direct
+// probe, but routed through the OpenCode CLI gateway. No Skyfall API key is
+// involved; OpenCode owns its provider credentials.
+async function probeGatewayCapabilities(
+  options: ProbeOptions,
+  profile: ProviderProfile,
+  checkedAt: number,
+  now: () => number,
+): Promise<ProviderCapabilityResult> {
+  const result = baseResult(options.providerId, profile.model, checkedAt, now, {});
+  const finish = (): ProviderCapabilityResult => ({
+    ...result,
+    durationMs: Math.max(0, Math.round(now() - checkedAt)),
+  });
+  const binary =
+    options.gatewayBinary === undefined ? findOpenCodeBinary() : options.gatewayBinary;
+  if (!binary) {
+    result.reachable = false;
+    result.errors.push(
+      "OpenCode CLI bulunamadı; ağ geçidi aktarımı için OpenCode kurulu olmalı.",
+    );
+    return finish();
+  }
+  const gatewayId = gatewayProviderId(options.providerId, profile);
+  const budget = Math.max(MIN_STEP_TIMEOUT_MS, options.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS);
+  const deadline = checkedAt + budget;
+  const remaining = (): number => Math.max(MIN_STEP_TIMEOUT_MS, deadline - now());
+  const outOfTime = (): boolean => now() >= deadline;
+  const runnerOptions = options.gatewayRunner ? { runner: options.gatewayRunner } : {};
+  const sleepOptions = options.gatewaySleep ? { sleep: options.gatewaySleep } : {};
+
+  // 1. Fixed text probe through the real gateway adapter.
+  {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new Error("Gateway text probe timeout")),
+      remaining(),
+    );
+    timer.unref?.();
+    try {
+      const provider = new GatewayPlannerProvider({
+        id: gatewayId,
+        model: profile.model,
+        supportsVision: false,
+        binary,
+        ...runnerOptions,
+        ...sleepOptions,
+        timeoutMs: remaining(),
+        callTimeoutMs: Math.min(remaining(), 20000),
+        pollIntervalMs: 100,
+      });
+      let text = "";
+      let textChars = 0;
+      const started = now();
+      for await (const chunk of provider.stream({
+        system: TEXT_PROBE_SYSTEM,
+        user: TEXT_PROBE_USER,
+        signal: controller.signal,
+      })) {
+        if (result.latencyMs === null) result.latencyMs = Math.max(0, Math.round(now() - started));
+        textChars += chunk.length;
+        if (text.length < 512) text += chunk;
+      }
+      if (controller.signal.aborted) {
+        result.errors.push("Yetkinlik testi zaman aşımına uğradı.");
+      } else {
+        result.reachable = true;
+        result.authOk = true;
+        if (text.trim().length > 0 && textChars > 0) {
+          result.textOk = true;
+          result.modelListed = true;
+        } else {
+          result.errors.push("Sağlayıcı boş yanıt döndürdü.");
+        }
+      }
+    } catch (error) {
+      if (controller.signal.aborted) {
+        result.errors.push("Yetkinlik testi zaman aşımına uğradı.");
+      } else {
+        recordGatewayProbeError(result, error, "Metin testi başarısız.");
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (result.authOk === false) {
+    result.errors.push("Kimlik doğrulama sağlayıcı tarafından reddedildi.");
+    return finish();
+  }
+  if (!result.textOk) return finish();
+
+  // 2. Vision probe: synthetic 1x1 PNG through a private, deleted session.
+  if (outOfTime()) {
+    result.visionError = "Görüntü kontrolünden önce yetkinlik testi zaman aşımına uğradı.";
+    result.ok = result.reachable === true && result.textOk;
+    return finish();
+  }
+  {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new Error("Gateway vision probe timeout")),
+      remaining(),
+    );
+    timer.unref?.();
+    try {
+      const provider = new GatewayPlannerProvider({
+        id: gatewayId,
+        model: profile.model,
+        supportsVision: true,
+        binary,
+        ...runnerOptions,
+        ...sleepOptions,
+        timeoutMs: remaining(),
+        callTimeoutMs: Math.min(remaining(), 20000),
+        pollIntervalMs: 100,
+      });
+      let chars = 0;
+      for await (const chunk of provider.stream({
+        system: TEXT_PROBE_SYSTEM,
+        user: TEXT_PROBE_USER,
+        images: [{ mimeType: "image/png", dataBase64: PROBE_PNG_BASE64 }],
+        signal: controller.signal,
+      })) {
+        chars += chunk.length;
+      }
+      if (controller.signal.aborted) {
+        result.visionError = "Görüntü testi zaman aşımına uğradı.";
+      } else if (chars > 0) {
+        result.visionSupported = true;
+      } else {
+        result.visionError = "Sağlayıcı boş görüntü yanıtı döndürdü.";
+      }
+    } catch (error) {
+      if (controller.signal.aborted) {
+        result.visionError = "Görüntü testi zaman aşımına uğradı.";
+      } else {
+        const message = errorMessage(error, "Görüntü testi başarısız.");
+        const status = error instanceof ProviderError ? error.status : undefined;
+        result.visionError = message;
+        // An auth rejection was already ruled out by the text probe; anything
+        // else only proves "no vision" when the provider names the content.
+        if (status !== 401 && status !== 403) {
+          result.visionSupported = VISION_UNSUPPORTED.test(message) ? false : null;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  result.ok = result.reachable === true && result.textOk;
+  return finish();
 }

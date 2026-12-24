@@ -238,10 +238,15 @@ test("policy: a local profile pointing at a remote host is treated as cloud", ()
   });
   const profile = spoofed.providers.profiles.ollama!;
   assert.equal(isLocalProfile(profile), false);
-  assert.deepEqual(getProviderBlockers("ollama", spoofed, false), []);
+  // Once treated as cloud, the direct transport requires its own key too.
+  assert.deepEqual(
+    getProviderBlockers("ollama", spoofed, false).map((item) => item.code),
+    ["missing_api_key"],
+  );
+  assert.deepEqual(getProviderBlockers("ollama", spoofed, true), []);
   const noConsent = mergeConfig(spoofed, { privacy: { providerConsent: { ollama: false } } });
   assert.deepEqual(
-    getProviderBlockers("ollama", noConsent, false).map((item) => item.code),
+    getProviderBlockers("ollama", noConsent, true).map((item) => item.code),
     ["consent_required"],
   );
 });

@@ -283,6 +283,21 @@ function registerIpc(): void {
     if (!host) return { ok: false, errors: ["Host not ready."] };
     return await host.testProvider(providerId);
   });
+  ipcMain.handle("skyfall:select-provider", (event, providerId: unknown) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return host.selectProvider(providerId);
+  });
+  ipcMain.handle("skyfall:select-model", (event, providerId: unknown, modelId: unknown) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return host.selectModel(providerId, modelId);
+  });
+  ipcMain.handle("skyfall:refresh-catalog", async (event) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.refreshCatalog();
+  });
   ipcMain.handle("skyfall:get-integration-token", async (event) => {
     assertSender(event);
     if (!host) return { ok: false, errors: ["Host not ready."] };
@@ -544,6 +559,7 @@ async function finishSmoke(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   let bridgeOk = false;
+  let paletteOk = false;
   let tabCount = 0;
   let title = "";
   try {
@@ -563,6 +579,33 @@ async function finishSmoke(): Promise<void> {
       tabCount = info.tabs;
       title = info.title;
       await captureSettingsShots();
+      // Close settings and verify the separate Skydive-style command palette surface.
+      await win.webContents.executeJavaScript(
+        "(() => { document.getElementById('settings-button')?.click(); return true; })()",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const paletteInfo = (await win.webContents.executeJavaScript(
+        "(() => { const task = document.getElementById('task-input'); if (task) task.value = 'Mail app — Open'; document.getElementById('palette-button')?.click(); const p = document.getElementById('command-palette'); const list = document.getElementById('palette-list'); const input = document.getElementById('palette-command'); return { open: !!p && !p.hidden, layer: document.getElementById('palette-layer')?.hidden === false, rows: list ? list.querySelectorAll('.palette-row').length : 0, command: input ? input.value : '', settingsClosed: document.getElementById('settings-drawer')?.hidden === true }; })()",
+      )) as {
+        open: boolean;
+        layer: boolean;
+        rows: number;
+        command: string;
+        settingsClosed: boolean;
+      };
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      await captureSmokeScreenshot("palette.png");
+      const paletteClosed =
+        (await win.webContents.executeJavaScript(
+          "(() => { document.getElementById('palette-close')?.click(); return document.getElementById('command-palette')?.hidden === true; })()",
+        )) === true;
+      paletteOk =
+        paletteInfo.open &&
+        paletteInfo.layer &&
+        paletteInfo.rows > 0 &&
+        paletteInfo.settingsClosed &&
+        paletteInfo.command === "Mail app — Open" &&
+        paletteClosed;
     }
   } catch (error) {
     rendererErrors.push(error instanceof Error ? error.message : "Smoke script failed.");
@@ -575,6 +618,7 @@ async function finishSmoke(): Promise<void> {
     onboardingSteps,
     onboardingOk,
     bridgeOk,
+    paletteOk,
     tabCount,
     title,
     vaultOk,
@@ -584,6 +628,7 @@ async function finishSmoke(): Promise<void> {
   const ok =
     onboardingOk &&
     bridgeOk &&
+    paletteOk &&
     tabCount >= 10 &&
     rendererErrors.length === 0 &&
     base.configLoadError === null &&
@@ -680,6 +725,10 @@ if (!gotLock) {
     registerIpc();
     host = await startHost();
     mainWindow = createWindow();
+    // Populate the provider catalog from the local OpenCode install in the
+    // background; startup never blocks on CLI discovery and smoke runs stay
+    // hermetic against their temporary config.
+    if (!SMOKE && host) void host.refreshCatalog();
 
     if (SMOKE) {
       smokeTimer = setTimeout(() => {
