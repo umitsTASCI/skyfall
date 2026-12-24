@@ -76,18 +76,25 @@ stays in memory for the session and the UI says so.
 
 ### Install for all users (Start Menu)
 
-Run from an elevated PowerShell (UAC) after `npm run build` and
-`npm run build:helper`:
+`npm run setup` is the one-step machine-wide setup. It builds the native helper
+and the app, asks for UAC once, then copies the packaged Electron runtime
+(`Skyfall.exe`), the built app and the native helper to `C:\Program Files\Skyfall`
+and refreshes `Skyfall.lnk` in the all-users Start Menu
+(`C:\ProgramData\Microsoft\Windows\Start Menu\Programs`), so every Windows account
+on the PC sees Skyfall in the Start Menu. Run it again after any change to update
+the installed copy. Nothing is deleted; the installed files are overwritten in
+place, so close a running Skyfall first.
+
+```powershell
+npm run setup
+```
+
+To reinstall without rebuilding, run `scripts\install-windows.ps1` from an
+elevated PowerShell:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 ```
-
-This copies the packaged Electron runtime (`Skyfall.exe`), the built app and the
-native helper to `C:\Program Files\Skyfall`, and creates `Skyfall.lnk` in the
-all-users Start Menu (`C:\ProgramData\Microsoft\Windows\Start Menu\Programs`), so
-every Windows account on the PC sees Skyfall in the Start Menu. Re-run it after
-rebuilding to update the installed copy.
 
 ## Commands
 
@@ -100,6 +107,7 @@ rebuilding to update the installed copy.
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
+| `npm run setup` | Builds helper + app, asks for UAC, installs Skyfall for all users (`C:\Program Files\Skyfall`) and refreshes the all-users Start Menu shortcut |
 | `node src/native/bench-capture.ts 0.5 120` | Benchmarks capture at 0.5 scale (960×540 from 1920×1080) |
 
 `npm run smoke` sets `SKYFALL_SMOKE_SCREENSHOT=<dir>` to save PNGs of the main
