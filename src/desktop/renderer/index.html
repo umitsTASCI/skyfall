@@ -96,6 +96,20 @@
               spellcheck="false"
               aria-label="Görev"
             ></textarea>
+            <div id="voice-live" class="voice-live" hidden aria-live="polite">
+              <span class="voice-wave" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i>
+              </span>
+              <span class="voice-live-body">
+                <span class="voice-live-head">
+                  <span id="voice-phase" class="voice-phase">Dinliyor</span>
+                  <span id="voice-mode-tag" class="voice-mode-tag">CANLI</span>
+                </span>
+                <span id="voice-partial" class="voice-partial" hidden></span>
+                <span id="voice-whisper" class="voice-whisper" hidden></span>
+                <progress id="voice-whisper-bar" class="voice-progress" max="100" value="0" hidden></progress>
+              </span>
+            </div>
             <div id="run-blockers" class="blockers" hidden></div>
             <div id="composer-error" class="composer-error" hidden role="alert"></div>
             <div class="composer-foot">

@@ -11,7 +11,10 @@ import type {
   SkyfallBridge,
   TestProviderResult,
   VoiceActionResult,
+  VoiceCaptureCommand,
+  VoiceCaptureEvent,
 } from "./bridge.ts";
+import type { TtsVoiceInfo } from "../voice/tts.ts";
 
 const invoke = ipcRenderer.invoke.bind(ipcRenderer);
 
@@ -45,6 +48,12 @@ const api: SkyfallBridge = {
   startListening: () => invoke("skyfall:voice-listen") as Promise<VoiceActionResult>,
   stopListening: () => invoke("skyfall:voice-stop") as Promise<void>,
   speak: (text: string) => invoke("skyfall:voice-speak", text) as Promise<VoiceActionResult>,
+  installWhisper: () => invoke("skyfall:voice-whisper-install") as Promise<VoiceActionResult>,
+  listTtsVoices: () => invoke("skyfall:voice-voices") as Promise<TtsVoiceInfo[]>,
+  voiceCaptureReady: () => invoke("skyfall:voice-capture-ready") as Promise<void>,
+  sendVoiceCaptureEvent: (event: VoiceCaptureEvent) => {
+    ipcRenderer.send("skyfall:voice-capture-event", event);
+  },
   approve: (requestId: string, approved: boolean) =>
     invoke("skyfall:approve", requestId, approved) as Promise<void>,
   armHelper: () => invoke("skyfall:arm-helper") as Promise<ConfigUpdateResult>,
@@ -78,6 +87,15 @@ const api: SkyfallBridge = {
   onOpenSettings: (cb: (tab?: string) => void) => {
     ipcRenderer.on("skyfall:open-settings", (_event, tab: unknown) =>
       cb(typeof tab === "string" ? tab : undefined),
+    );
+  },
+  onVoiceCaptureCommand: (cb: (command: VoiceCaptureCommand) => void) => {
+    ipcRenderer.on("skyfall:voice-capture", (_event, command: VoiceCaptureCommand) => cb(command));
+  },
+  onVoiceLevel: (cb: (level: { rms: number; peak: number; speaking: boolean }) => void) => {
+    ipcRenderer.on(
+      "skyfall:voice-level",
+      (_event, level: { rms: number; peak: number; speaking: boolean }) => cb(level),
     );
   },
   uiReady: () => invoke("skyfall:ui-ready") as Promise<void>,

@@ -1,8 +1,26 @@
 # Skyfall local speech-to-text bridge (Windows PowerShell 5.1, stdio JSON lines).
-# Uses the built-in System.Speech (SAPI) desktop recognizer with a dictation
-# grammar on the default audio input. Audio is processed in memory only: it is
-# never written to disk and never sent over the network. The recognizer is only
-# bound to the microphone while a listen request is active.
+# Uses the built-in System.Speech (SAPI) desktop recognizer on the default audio
+# input. Audio is processed in memory only: never written to disk, never sent
+# over the network.
+#
+# Protocol (one JSON object per line):
+#   -> {"id":"1","op":"ping"}
+#   <- {"id":"1","ok":true,"result":{...}}
+#   -> {"id":"2","op":"listen","startTimeoutMs":8000,"maxMs":15000}
+#   <- {"id":"2","ok":true,"result":{text,reason,confidence,elapsedMs,...}}
+#   -> {"id":"3","op":"start","startTimeoutMs":0,"maxMs":0}   (continuous session)
+#   <- {"id":"3","ok":true,"result":{"started":true,...}}
+#   <- {"event":"stt","session":"3","type":"speech"|"partial"|"final"|"rejected"|"stopped"|"error",...}
+#   -> {"id":"4","op":"stop"}
+#   <- {"id":"4","ok":true,"result":{"stopped":true,...}}
+#
+# Design notes:
+# - SpeechRecognitionRejected never ends a continuous session; noise or an
+#   unrecognized phrase simply resets the utterance state and keeps listening.
+# - Cancellation waits for RecognizeCompleted (with a hard fallback that
+#   recreates the recognizer) so a new RecognizeAsync call never races a busy
+#   engine ("Cannot start recognition while another session is active").
+# - Events are written from SAPI callback threads through a single output lock.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Speech
@@ -23,11 +41,10 @@ namespace SkyfallStt
     public static class Bridge
     {
         static readonly object outputLock = new object();
+        static readonly object stateLock = new object();
         static readonly JavaScriptSerializer json = new JavaScriptSerializer();
         static readonly BlockingCollection<string> lines = new BlockingCollection<string>();
-        static readonly object stateLock = new object();
-        static readonly ManualResetEventSlim completed = new ManualResetEventSlim(false);
-        static readonly List<string> deferred = new List<string>();
+        static readonly ManualResetEventSlim recognizeCompleted = new ManualResetEventSlim(false);
 
         static SpeechRecognitionEngine engine;
         static string initError;
@@ -35,12 +52,21 @@ namespace SkyfallStt
         static string recognizerId = "";
         static bool audioBound;
 
-        static string recognizedText;
-        static double recognizedConfidence;
-        static bool phraseDone;
-        static string phraseReason;
+        // Session state shared with the SAPI callback threads.
+        static bool sessionActive;
+        static bool continuous;
+        static string sessionId;
+        static DateTime sessionStart;
         static bool speechDetected;
+        static DateTime lastPartialAt = DateTime.MinValue;
+        static string lastPartialText = "";
+        static string finalText;
+        static double finalConfidence;
+        static bool singleDone;
+        static string singleReason;
+        static bool cancelRequested;
 
+        // Single-shot listen loop control (main thread only).
         static volatile bool stopRequested;
         static string stopId;
 
@@ -93,11 +119,8 @@ namespace SkyfallStt
 
             try
             {
-                if (engine != null)
-                {
-                    try { engine.RecognizeAsyncCancel(); } catch { }
-                    engine.Dispose();
-                }
+                CancelSessionAndWait(800);
+                if (engine != null) engine.Dispose();
             }
             catch { }
         }
@@ -124,63 +147,227 @@ namespace SkyfallStt
                 }
                 language = chosen.Culture.Name;
                 recognizerId = chosen.Id;
-                engine = new SpeechRecognitionEngine(chosen);
-                engine.LoadGrammar(new DictationGrammar());
-                // Device binding is deferred to the first listen so the app does
-                // not hold the microphone open while idle.
-                engine.SpeechDetected += delegate (object s, SpeechDetectedEventArgs e)
-                {
-                    lock (stateLock) { speechDetected = true; }
-                };
-                engine.SpeechHypothesized += delegate (object s, SpeechHypothesizedEventArgs e)
-                {
-                    lock (stateLock) { speechDetected = true; }
-                };
-                engine.SpeechRecognized += delegate (object s, SpeechRecognizedEventArgs e)
-                {
-                    lock (stateLock)
-                    {
-                        if (recognizedText == null && e.Result != null)
-                        {
-                            string text = (e.Result.Text ?? "").Trim();
-                            if (text.Length > 0)
-                            {
-                                if (text.Length > 1000) text = text.Substring(0, 1000);
-                                recognizedText = text;
-                                recognizedConfidence = e.Result.Confidence;
-                                phraseReason = "recognized";
-                                phraseDone = true;
-                                return;
-                            }
-                        }
-                        if (recognizedText == null)
-                        {
-                            phraseReason = "rejected";
-                            phraseDone = true;
-                        }
-                    }
-                };
-                engine.SpeechRecognitionRejected += delegate (object s, SpeechRecognitionRejectedEventArgs e)
-                {
-                    lock (stateLock)
-                    {
-                        if (recognizedText == null)
-                        {
-                            phraseReason = "rejected";
-                            phraseDone = true;
-                        }
-                    }
-                };
-                engine.RecognizeCompleted += delegate (object s, RecognizeCompletedEventArgs e)
-                {
-                    try { completed.Set(); } catch { }
-                };
+                CreateEngine(chosen);
             }
             catch (Exception ex)
             {
                 initError = ex.Message;
-                try { if (engine != null) engine.Dispose(); } catch { }
+                TryDisposeEngine();
+            }
+        }
+
+        static void CreateEngine(RecognizerInfo info)
+        {
+            TryDisposeEngine();
+            var next = new SpeechRecognitionEngine(info);
+            next.LoadGrammar(new DictationGrammar());
+            next.SpeechDetected += OnSpeechDetected;
+            next.SpeechHypothesized += OnSpeechHypothesized;
+            next.SpeechRecognized += OnSpeechRecognized;
+            next.SpeechRecognitionRejected += OnSpeechRejected;
+            next.RecognizeCompleted += OnRecognizeCompleted;
+            engine = next;
+            audioBound = false;
+        }
+
+        static void TryDisposeEngine()
+        {
+            try
+            {
+                if (engine != null)
+                {
+                    try { engine.RecognizeAsyncCancel(); } catch { }
+                    engine.Dispose();
+                }
+            }
+            catch { }
+            engine = null;
+            audioBound = false;
+        }
+
+        static void RecreateEngine()
+        {
+            var infos = SpeechRecognitionEngine.InstalledRecognizers();
+            if (infos == null || infos.Count == 0)
+            {
+                initError = "No Windows speech recognizer is installed.";
+                return;
+            }
+            RecognizerInfo chosen = infos[0];
+            foreach (var info in infos)
+            {
+                if (string.Equals(info.Culture.Name, language, StringComparison.OrdinalIgnoreCase))
+                {
+                    chosen = info;
+                    break;
+                }
+            }
+            try
+            {
+                CreateEngine(chosen);
+            }
+            catch (Exception ex)
+            {
+                initError = ex.Message;
                 engine = null;
+                audioBound = false;
+            }
+        }
+
+        static void OnSpeechDetected(object s, SpeechDetectedEventArgs e)
+        {
+            bool emit = false;
+            string sid = null;
+            lock (stateLock)
+            {
+                if (!sessionActive) return;
+                if (!speechDetected)
+                {
+                    speechDetected = true;
+                    emit = true;
+                    sid = sessionId;
+                }
+            }
+            if (emit)
+            {
+                EmitEvent(sid, "speech", null, 0, "speech");
+            }
+        }
+
+        static void OnSpeechHypothesized(object s, SpeechHypothesizedEventArgs e)
+        {
+            string text = "";
+            try
+            {
+                if (e.Result != null) text = (e.Result.Text ?? "").Trim();
+            }
+            catch { return; }
+            if (text.Length == 0) return;
+            if (text.Length > 1000) text = text.Substring(0, 1000);
+            bool emit = false;
+            string sid = null;
+            lock (stateLock)
+            {
+                if (!sessionActive) return;
+                speechDetected = true;
+                double since = (DateTime.UtcNow - lastPartialAt).TotalMilliseconds;
+                if (!string.Equals(text, lastPartialText, StringComparison.Ordinal) && since >= 90)
+                {
+                    lastPartialAt = DateTime.UtcNow;
+                    lastPartialText = text;
+                    emit = true;
+                    sid = sessionId;
+                }
+            }
+            if (emit)
+            {
+                EmitEvent(sid, "partial", text, 0, "partial");
+            }
+        }
+
+        static void OnSpeechRecognized(object s, SpeechRecognizedEventArgs e)
+        {
+            string text = "";
+            double confidence = 0;
+            try
+            {
+                if (e.Result != null)
+                {
+                    text = (e.Result.Text ?? "").Trim();
+                    confidence = e.Result.Confidence;
+                }
+            }
+            catch { }
+            if (text.Length > 1000) text = text.Substring(0, 1000);
+
+            bool emitFinal = false;
+            bool singleRejected = false;
+            string sid = null;
+            lock (stateLock)
+            {
+                if (!sessionActive) return;
+                sid = sessionId;
+                if (text.Length > 0)
+                {
+                    if (continuous)
+                    {
+                        speechDetected = false;
+                        lastPartialText = "";
+                        emitFinal = true;
+                    }
+                    else if (finalText == null)
+                    {
+                        finalText = text;
+                        finalConfidence = confidence;
+                        singleReason = "recognized";
+                        singleDone = true;
+                    }
+                }
+                else if (!continuous && finalText == null)
+                {
+                    singleReason = "rejected";
+                    singleDone = true;
+                    singleRejected = true;
+                }
+            }
+            if (emitFinal)
+            {
+                EmitEvent(sid, "final", text, confidence, "recognized");
+            }
+            else if (singleRejected)
+            {
+                EmitEvent(sid, "rejected", "", 0, "rejected");
+            }
+        }
+
+        static void OnSpeechRejected(object s, SpeechRecognitionRejectedEventArgs e)
+        {
+            bool emitRejected = false;
+            string sid = null;
+            lock (stateLock)
+            {
+                if (!sessionActive) return;
+                sid = sessionId;
+                if (continuous)
+                {
+                    // Noise or an unrecognized phrase: keep the session alive.
+                    speechDetected = false;
+                    lastPartialText = "";
+                    emitRejected = true;
+                }
+                else if (finalText == null)
+                {
+                    singleReason = "rejected";
+                    singleDone = true;
+                }
+            }
+            if (emitRejected)
+            {
+                EmitEvent(sid, "rejected", "", 0, "rejected");
+            }
+        }
+
+        static void OnRecognizeCompleted(object s, RecognizeCompletedEventArgs e)
+        {
+            try { recognizeCompleted.Set(); } catch { }
+            bool emitError = false;
+            string sid = null;
+            string message = null;
+            lock (stateLock)
+            {
+                if (sessionActive && !cancelRequested)
+                {
+                    // Recognition ended without a stop request (device removed,
+                    // audio problem, ...). Tell the host so it can restart.
+                    sessionActive = false;
+                    emitError = true;
+                    sid = sessionId;
+                    if (e != null && e.Error != null) message = e.Error.Message;
+                }
+            }
+            if (emitError)
+            {
+                EmitEvent(sid, "error", null, 0, "stt_stream_ended", message ?? "Speech recognition stream ended.");
             }
         }
 
@@ -202,6 +389,7 @@ namespace SkyfallStt
             {
                 var info = new Dictionary<string, object>();
                 info["engine"] = "system.speech";
+                info["backend"] = "windows-speech";
                 info["language"] = language;
                 info["recognizer"] = recognizerId;
                 info["available"] = initError == null;
@@ -211,10 +399,26 @@ namespace SkyfallStt
             }
             if (op == "stop")
             {
-                var stopped = new Dictionary<string, object>();
-                stopped["stopped"] = true;
-                stopped["idle"] = true;
-                WriteResult(id, stopped);
+                StopSession(id);
+                return;
+            }
+            if (op == "start")
+            {
+                string errorCode;
+                string errorMessage;
+                bool started = StartSession(id, true, 0, 0, out errorCode, out errorMessage);
+                if (!started)
+                {
+                    SendFailure(id, errorCode, errorMessage);
+                    return;
+                }
+                var ack = new Dictionary<string, object>();
+                ack["started"] = true;
+                ack["engine"] = "system.speech";
+                ack["backend"] = "windows-speech";
+                ack["language"] = language;
+                ack["recognizer"] = recognizerId;
+                WriteResult(id, ack);
                 return;
             }
             if (op != "listen")
@@ -224,132 +428,186 @@ namespace SkyfallStt
             }
             int startTimeoutMs = Clamp(GetInt(req, "startTimeoutMs", 6000), 500, 60000);
             int maxMs = Clamp(GetInt(req, "maxMs", 15000), 500, 120000);
-            RunListen(id, startTimeoutMs, maxMs);
+            RunSingleListen(id, startTimeoutMs, maxMs);
         }
 
-        static void RunListen(string id, int startTimeoutMs, int maxMs)
+        static void StopSession(string replyId)
         {
-            stopRequested = false;
-            stopId = null;
-            deferred.Clear();
-            string errorCode;
-            string errorMessage;
-            var result = Listen(startTimeoutMs, maxMs, out errorCode, out errorMessage);
-            if (errorCode != null)
+            bool hadSession;
+            string sid;
+            lock (stateLock)
             {
-                SendFailure(id, errorCode, errorMessage);
+                hadSession = sessionActive;
+                sid = sessionId;
             }
-            else
+            bool cancelled = CancelSessionAndWait(1200);
+            if (hadSession)
             {
-                WriteResult(id, result);
+                EmitEvent(sid, "stopped", null, 0, "stopped");
             }
-            if (stopId != null)
-            {
-                var stopped = new Dictionary<string, object>();
-                stopped["stopped"] = true;
-                WriteResult(stopId, stopped);
-                stopId = null;
-            }
-            stopRequested = false;
-            if (deferred.Count > 0)
-            {
-                var pending = new List<string>(deferred);
-                deferred.Clear();
-                foreach (var raw in pending) ProcessLine(raw);
-            }
+            var stopped = new Dictionary<string, object>();
+            stopped["stopped"] = true;
+            stopped["idle"] = !hadSession;
+            stopped["clean"] = cancelled;
+            WriteResult(replyId, stopped);
         }
 
-        static void PollControl()
-        {
-            while (true)
-            {
-                string raw;
-                try
-                {
-                    if (!lines.TryTake(out raw, 0)) return;
-                }
-                catch (InvalidOperationException)
-                {
-                    // stdin closed (host shutting down): treat as stop.
-                    stopRequested = true;
-                    return;
-                }
-                if (raw == null)
-                {
-                    stopRequested = true;
-                    return;
-                }
-                if (raw.Trim().Length == 0) continue;
-                var req = Parse(raw);
-                if (req == null)
-                {
-                    deferred.Add(raw);
-                    continue;
-                }
-                string op = GetString(req, "op");
-                if (op == "stop")
-                {
-                    stopRequested = true;
-                    if (stopId == null) stopId = GetString(req, "id");
-                }
-                else
-                {
-                    deferred.Add(raw);
-                }
-            }
-        }
-
-        static Dictionary<string, object> Listen(int startTimeoutMs, int maxMs, out string errorCode, out string errorMessage)
+        static bool StartSession(string id, bool isContinuous, int startTimeoutMs, int maxMs, out string errorCode, out string errorMessage)
         {
             errorCode = null;
             errorMessage = null;
-            if (initError != null)
+            if (initError != null || engine == null)
             {
-                errorCode = "stt_unavailable";
-                errorMessage = initError;
-                return null;
+                // One recovery attempt: a prior cancellation may have disposed
+                // the recognizer. Recreate it before giving up.
+                if (initError == null)
+                {
+                    RecreateEngine();
+                }
+                if (initError != null || engine == null)
+                {
+                    errorCode = "stt_unavailable";
+                    errorMessage = initError ?? "Speech recognizer is not initialized.";
+                    return false;
+                }
             }
-            if (engine == null)
+
+            bool busy;
+            lock (stateLock) { busy = sessionActive; }
+            if (busy)
             {
-                errorCode = "stt_unavailable";
-                errorMessage = "Speech recognizer is not initialized.";
-                return null;
+                CancelSessionAndWait(1200);
             }
-            if (!audioBound)
+
+            bool recognizeStarted = false;
+            for (int attempt = 0; attempt < 2 && !recognizeStarted; attempt++)
             {
+                if (engine == null)
+                {
+                    RecreateEngine();
+                    if (engine == null) break;
+                }
+                if (!audioBound)
+                {
+                    try
+                    {
+                        engine.SetInputToDefaultAudioDevice();
+                        audioBound = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        errorCode = "stt_audio_unavailable";
+                        errorMessage = "Default microphone is unavailable: " + ex.Message;
+                        return false;
+                    }
+                }
+                recognizeCompleted.Reset();
+                lock (stateLock)
+                {
+                    sessionId = id;
+                    continuous = isContinuous;
+                    sessionStart = DateTime.UtcNow;
+                    speechDetected = false;
+                    lastPartialAt = DateTime.MinValue;
+                    lastPartialText = "";
+                    finalText = null;
+                    finalConfidence = 0;
+                    singleDone = false;
+                    singleReason = null;
+                    cancelRequested = false;
+                    sessionActive = true;
+                }
                 try
                 {
-                    engine.SetInputToDefaultAudioDevice();
-                    audioBound = true;
+                    engine.RecognizeAsync(RecognizeMode.Multiple);
+                    recognizeStarted = true;
                 }
                 catch (Exception ex)
                 {
-                    errorCode = "stt_audio_unavailable";
-                    errorMessage = "Default microphone is unavailable: " + ex.Message;
-                    return null;
+                    lock (stateLock) { sessionActive = false; }
+                    if (attempt == 0)
+                    {
+                        // A busy/invalid engine state is recovered by a fresh
+                        // recognizer instead of failing the listen request.
+                        RecreateEngine();
+                        if (engine != null && language.Length > 0)
+                        {
+                            // RecreateEngine keeps handlers; audio must be bound again.
+                            audioBound = false;
+                        }
+                        errorCode = "stt_failed";
+                        errorMessage = ex.Message;
+                    }
+                    else
+                    {
+                        errorCode = "stt_failed";
+                        errorMessage = ex.Message;
+                    }
                 }
             }
+            if (!recognizeStarted) return false;
+            errorCode = null;
+            errorMessage = null;
+            return true;
+        }
+
+        static bool CancelSessionAndWait(int waitMs)
+        {
+            SpeechRecognitionEngine current;
+            bool wasActive;
             lock (stateLock)
             {
-                recognizedText = null;
-                recognizedConfidence = 0;
-                phraseDone = false;
-                phraseReason = null;
-                speechDetected = false;
+                wasActive = sessionActive;
+                cancelRequested = true;
+                current = engine;
+                sessionActive = false;
             }
-            completed.Reset();
-            try
+            if (current == null) return true;
+            if (!wasActive)
             {
-                engine.RecognizeAsync(RecognizeMode.Multiple);
+                // Nothing is running; make sure a stale engine is not mid-start.
+                return true;
             }
-            catch (Exception ex)
+            try { current.RecognizeAsyncCancel(); } catch { }
+            bool settled = false;
+            try { settled = recognizeCompleted.Wait(waitMs); } catch { }
+            if (!settled)
             {
-                errorCode = "stt_failed";
-                errorMessage = ex.Message;
-                return null;
+                // The engine did not acknowledge cancellation in time. Drop it
+                // so the next session starts on a fresh recognizer instead of
+                // racing a busy one.
+                lock (stateLock) { engine = null; }
+                try { current.Dispose(); } catch { }
+                audioBound = false;
+                return false;
+            }
+            return true;
+        }
+
+        static void RunSingleListen(string id, int startTimeoutMs, int maxMs)
+        {
+            stopRequested = false;
+            stopId = null;
+            string errorCode;
+            string errorMessage;
+            bool started = StartSession(id, false, startTimeoutMs, maxMs, out errorCode, out errorMessage);
+            Dictionary<string, object> result = null;
+            if (!started)
+            {
+                SendFailure(id, errorCode, errorMessage);
+                if (stopId != null)
+                {
+                    var stoppedAck = new Dictionary<string, object>();
+                    stoppedAck["stopped"] = true;
+                    stoppedAck["idle"] = true;
+                    WriteResult(stopId, stoppedAck);
+                    stopId = null;
+                }
+                stopRequested = false;
+                return;
             }
 
-            var started = DateTime.UtcNow;
+            var begin = DateTime.UtcNow;
             string reason = "timeout";
             int effectiveStart = Math.Min(startTimeoutMs, maxMs);
             while (true)
@@ -361,10 +619,10 @@ namespace SkyfallStt
                 string textNow;
                 lock (stateLock)
                 {
-                    done = phraseDone;
+                    done = singleDone;
                     detected = speechDetected;
-                    doneReason = phraseReason;
-                    textNow = recognizedText;
+                    doneReason = singleReason;
+                    textNow = finalText;
                 }
                 if (done)
                 {
@@ -376,7 +634,7 @@ namespace SkyfallStt
                     reason = textNow != null ? "recognized" : "stopped";
                     break;
                 }
-                double elapsed = (DateTime.UtcNow - started).TotalMilliseconds;
+                double elapsed = (DateTime.UtcNow - begin).TotalMilliseconds;
                 if (elapsed >= maxMs)
                 {
                     reason = textNow != null ? "recognized" : "timeout";
@@ -390,19 +648,16 @@ namespace SkyfallStt
                 Thread.Sleep(20);
             }
 
-            try { engine.RecognizeAsyncCancel(); } catch { }
-            // Give the engine a brief moment to settle the cancellation; the
-            // next RecognizeAsync call fails if the previous one is still active.
-            try { completed.Wait(80); } catch { }
+            CancelSessionAndWait(1200);
 
-            string finalText = "";
+            string text = "";
             double confidence = 0;
             lock (stateLock)
             {
-                if (recognizedText != null)
+                if (finalText != null)
                 {
-                    finalText = recognizedText;
-                    confidence = recognizedConfidence;
+                    text = finalText;
+                    confidence = finalConfidence;
                     reason = "recognized";
                 }
                 else if (reason == "recognized")
@@ -411,16 +666,94 @@ namespace SkyfallStt
                 }
             }
             PollControl();
-            var result = new Dictionary<string, object>();
+            result = new Dictionary<string, object>();
             result["engine"] = "system.speech";
             result["backend"] = "windows-speech";
             result["language"] = language;
             result["recognizer"] = recognizerId;
-            result["text"] = finalText;
+            result["text"] = text;
             result["confidence"] = Math.Round(confidence, 4);
             result["reason"] = reason;
-            result["elapsedMs"] = Math.Round((DateTime.UtcNow - started).TotalMilliseconds, 2);
-            return result;
+            result["elapsedMs"] = Math.Round((DateTime.UtcNow - begin).TotalMilliseconds, 2);
+            WriteResult(id, result);
+
+            if (stopId != null)
+            {
+                var stopped = new Dictionary<string, object>();
+                stopped["stopped"] = true;
+                stopped["idle"] = false;
+                WriteResult(stopId, stopped);
+                stopId = null;
+            }
+            stopRequested = false;
+        }
+
+        static void PollControl()
+        {
+            while (true)
+            {
+                string raw;
+                try
+                {
+                    if (!lines.TryTake(out raw, 0)) return;
+                }
+                catch (InvalidOperationException)
+                {
+                    stopRequested = true;
+                    return;
+                }
+                if (raw == null)
+                {
+                    stopRequested = true;
+                    return;
+                }
+                if (raw.Trim().Length == 0) continue;
+                var req = Parse(raw);
+                if (req == null) continue;
+                string op = GetString(req, "op");
+                if (op == "stop")
+                {
+                    stopRequested = true;
+                    if (stopId == null) stopId = GetString(req, "id");
+                }
+                else if (op == "ping")
+                {
+                    var info = new Dictionary<string, object>();
+                    info["engine"] = "system.speech";
+                    info["backend"] = "windows-speech";
+                    info["language"] = language;
+                    info["recognizer"] = recognizerId;
+                    info["available"] = initError == null;
+                    WriteResult(GetString(req, "id"), info);
+                }
+                // Other requests (start/listen) are intentionally ignored while
+                // a single-shot listen is active; Node serializes listen calls.
+            }
+        }
+
+        static void EmitEvent(string session, string type, string text, double confidence, string reason)
+        {
+            EmitEvent(session, type, text, confidence, reason, null);
+        }
+
+        static void EmitEvent(string session, string type, string text, double confidence, string reason, string message)
+        {
+            var payload = new Dictionary<string, object>();
+            payload["event"] = "stt";
+            payload["session"] = session;
+            payload["type"] = type;
+            payload["engine"] = "system.speech";
+            payload["backend"] = "windows-speech";
+            payload["language"] = language;
+            if (text != null) payload["text"] = text;
+            if (type == "final") payload["confidence"] = Math.Round(confidence, 4);
+            if (reason != null) payload["reason"] = reason;
+            if (message != null) payload["message"] = message;
+            if (sessionStart != default(DateTime) && (type == "final" || type == "rejected"))
+            {
+                payload["elapsedMs"] = Math.Round((DateTime.UtcNow - sessionStart).TotalMilliseconds, 2);
+            }
+            WriteLine(payload);
         }
 
         static void WriteResult(string id, Dictionary<string, object> result)
@@ -452,8 +785,12 @@ namespace SkyfallStt
             string line = json.Serialize(obj);
             lock (outputLock)
             {
-                Console.Out.WriteLine(line);
-                Console.Out.Flush();
+                try
+                {
+                    Console.Out.WriteLine(line);
+                    Console.Out.Flush();
+                }
+                catch { }
             }
         }
 

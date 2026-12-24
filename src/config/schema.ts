@@ -60,12 +60,25 @@ export interface SkyfallConfig {
   };
   voice: {
     enabled: boolean;
+    liveMode: boolean;
     pushToTalk: boolean;
+    bargeIn: boolean;
+    effects: boolean;
     hotkey: string;
     wakeWord: string;
     stt: "local_whisper" | "provider" | "off";
     tts: "system" | "local" | "off";
     localWhisperModel: string;
+    language: string;
+    silenceMs: number;
+    minSpeechMs: number;
+    maxUtteranceMs: number;
+    followUpMs: number;
+    livePartials: boolean;
+    whisperThreads: number;
+    ttsVoice: string;
+    ttsRate: number;
+    ttsVolume: number;
   };
   agent: {
     mode: AgentMode;
@@ -199,12 +212,25 @@ export function createDefaultConfig(): SkyfallConfig {
     },
     voice: {
       enabled: true,
+      liveMode: true,
       pushToTalk: true,
+      bargeIn: true,
+      effects: true,
       hotkey: "Ctrl+Shift+Space",
       wakeWord: "skyfall",
       stt: "local_whisper",
       tts: "system",
       localWhisperModel: "base",
+      language: "auto",
+      silenceMs: 850,
+      minSpeechMs: 250,
+      maxUtteranceMs: 15000,
+      followUpMs: 12000,
+      livePartials: true,
+      whisperThreads: 4,
+      ttsVoice: "",
+      ttsRate: 0,
+      ttsVolume: 100,
     },
     agent: {
       mode: "dry_run",
@@ -338,12 +364,25 @@ const CONFIG_SPEC = obj({
   }),
   voice: obj({
     enabled: bool(),
+    liveMode: bool(),
     pushToTalk: bool(),
+    bargeIn: bool(),
+    effects: bool(),
     hotkey: str(),
     wakeWord: str(),
     stt: str(["local_whisper", "provider", "off"]),
     tts: str(["system", "local", "off"]),
     localWhisperModel: str(),
+    language: str(),
+    silenceMs: num(300, 3000, true),
+    minSpeechMs: num(100, 1500, true),
+    maxUtteranceMs: num(2000, 30000, true),
+    followUpMs: num(0, 120000, true),
+    livePartials: bool(),
+    whisperThreads: num(1, 32, true),
+    ttsVoice: str(),
+    ttsRate: num(-10, 10, true),
+    ttsVolume: num(0, 100, true),
   }),
   agent: obj({
     mode: str(["dry_run", "guide", "background", "drive", "live"]),

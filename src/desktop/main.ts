@@ -10,8 +10,10 @@ import {
   protocol,
   safeStorage,
   screen,
+  session,
   Tray,
   type IpcMainInvokeEvent,
+  type WebContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -29,7 +31,11 @@ import type {
   HostChannel,
   HostState,
 } from "./bridge.ts";
-import { AgentHost, MAX_CONFIG_IMPORT_BYTES } from "./host.ts";
+import {
+  AgentHost,
+  MAX_CONFIG_IMPORT_BYTES,
+  type VoiceCaptureController,
+} from "./host.ts";
 import {
   clampPanelBounds,
   loginItemLaunch,
@@ -477,10 +483,6 @@ function createPanelWindow(): BrowserWindow {
   win.removeMenu();
   win.setMenuBarVisibility(false);
 
-  const ses = win.webContents.session;
-  ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-  ses.setPermissionCheckHandler(() => false);
-
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (details) => {
     if (details.url !== PANEL_URL) details.preventDefault();
@@ -589,7 +591,7 @@ function registerProtocol(): void {
   });
 }
 
-function senderRole(event: IpcMainInvokeEvent): "main" | "panel" | null {
+function senderRole(event: { sender: WebContents }): "main" | "panel" | null {
   if (
     mainWindow &&
     !mainWindow.isDestroyed() &&
@@ -607,6 +609,60 @@ function senderRole(event: IpcMainInvokeEvent): "main" | "panel" | null {
     return "panel";
   }
   return null;
+}
+
+function isAppOrigin(url: string | undefined): boolean {
+  return typeof url === "string" && (url === APP_ORIGIN || url.startsWith(`${APP_ORIGIN}/`));
+}
+
+// Registered once on the shared default session before any window exists.
+// Only Skyfall's own secure scheme may use the microphone, and only audio:
+// video, notifications and every other permission stay denied.
+function configureMediaPermissions(): void {
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const detailsRecord = details as unknown as {
+      requestingUrl?: string;
+      mediaTypes?: string[];
+    };
+    const requestingUrl =
+      typeof detailsRecord?.requestingUrl === "string"
+        ? detailsRecord.requestingUrl
+        : webContents?.getURL?.();
+    const mediaTypes = Array.isArray(detailsRecord?.mediaTypes) ? detailsRecord.mediaTypes : [];
+    if (
+      permission === "media" &&
+      isAppOrigin(requestingUrl) &&
+      mediaTypes.includes("audio") &&
+      !mediaTypes.includes("video")
+    ) {
+      callback(true);
+      return;
+    }
+    callback(false);
+  });
+  ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
+    return permission === "media" && isAppOrigin(requestingOrigin);
+  });
+}
+
+// Main-process side of the live voice loop: relays capture commands to the
+// hidden-capable main window renderer, which is the single microphone owner.
+function createRendererCapture(): VoiceCaptureController {
+  return {
+    start: (settings) => {
+      sendToRendererWindow(mainWindow, "skyfall:voice-capture", { op: "start", settings });
+    },
+    update: (settings) => {
+      sendToRendererWindow(mainWindow, "skyfall:voice-capture", { op: "update", settings });
+    },
+    stop: () => {
+      sendToRendererWindow(mainWindow, "skyfall:voice-capture", { op: "stop" });
+    },
+    ttsSpeaking: (speaking) => {
+      sendToRendererWindow(mainWindow, "skyfall:voice-capture", { op: "tts", speaking });
+    },
+  };
 }
 
 function assertSender(event: IpcMainInvokeEvent): void {
@@ -760,6 +816,25 @@ function registerIpc(): void {
     }
     return await host.speak(text);
   });
+  ipcMain.handle("skyfall:voice-whisper-install", async (event) => {
+    assertAnySender(event);
+    if (!host) return { ok: false, code: "host_not_ready", message: "Host not ready." };
+    return await host.installWhisper();
+  });
+  ipcMain.handle("skyfall:voice-voices", async (event) => {
+    assertAnySender(event);
+    if (!host) return [];
+    return await host.listTtsVoices();
+  });
+  ipcMain.handle("skyfall:voice-capture-ready", (event) => {
+    assertSender(event);
+    return true;
+  });
+  // Renderer microphone capture events (main window is the only capture owner).
+  ipcMain.on("skyfall:voice-capture-event", (event, payload: unknown) => {
+    if (senderRole(event) !== "main") return;
+    host?.handleVoiceCaptureEvent(payload);
+  });
   ipcMain.handle("skyfall:approve", (event, requestId: unknown, approved: unknown) => {
     assertAnySender(event);
     host?.approve(requestId, approved);
@@ -876,14 +951,13 @@ function createWindow(startMode: StartupWindowMode = "shown"): BrowserWindow {
       spellcheck: false,
       devTools: !app.isPackaged,
       safeDialogs: true,
+      // The hidden-to-tray window still owns the microphone capture loop, so
+      // timers and audio callbacks must keep full speed in the background.
+      backgroundThrottling: false,
     },
   });
   win.removeMenu();
   win.setMenuBarVisibility(false);
-
-  const ses = win.webContents.session;
-  ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-  ses.setPermissionCheckHandler(() => false);
 
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (details) => {
@@ -1354,6 +1428,7 @@ async function startHost(): Promise<AgentHost> {
     appVersion: resolveAppVersion(),
     helperOptions: SMOKE ? { dryRun: true, noHook: true } : undefined,
     emit: emitToRenderer,
+    voice: { createCapture: createRendererCapture },
   });
   void instance.start();
   return instance;
@@ -1370,10 +1445,15 @@ if (!gotLock) {
   void app.whenReady().then(async () => {
     app.setAppUserModelId("com.skyfall.desktop");
     registerProtocol();
+    configureMediaPermissions();
     registerIpc();
     const instance = await startHost();
     host = instance;
     const initialState = instance.getState();
+    // Create the tray before the main window so a start-minimized launch sees
+    // the tray as an existing way back and starts hidden in the tray instead
+    // of minimized on the taskbar.
+    syncTray(initialState);
     mainWindow = createWindow(
       SMOKE ? "shown" : startupWindowMode(initialState.config.general, tray !== null),
     );

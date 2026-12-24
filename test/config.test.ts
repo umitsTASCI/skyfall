@@ -349,3 +349,79 @@ test("coerceConfig fills missing fields, preserves legacy values and enforces ha
   assert.throws(() => coerceConfig(null), ConfigError);
   assert.throws(() => coerceConfig([]), ConfigError);
 });
+
+test("voice live defaults are valid and legacy configs coerce the new voice fields", () => {
+  const base = createDefaultConfig();
+  assert.equal(base.voice.enabled, true);
+  assert.equal(base.voice.liveMode, true);
+  assert.equal(base.voice.pushToTalk, true);
+  assert.equal(base.voice.bargeIn, true);
+  assert.equal(base.voice.effects, true);
+  assert.equal(base.voice.stt, "local_whisper");
+  assert.equal(base.voice.localWhisperModel, "base");
+  assert.equal(base.voice.language, "auto");
+  assert.equal(base.voice.silenceMs, 850);
+  assert.equal(base.voice.minSpeechMs, 250);
+  assert.equal(base.voice.maxUtteranceMs, 15000);
+  assert.equal(base.voice.followUpMs, 12000);
+  assert.equal(base.voice.livePartials, true);
+  assert.equal(base.voice.whisperThreads, 4);
+  assert.equal(base.voice.ttsVoice, "");
+  assert.equal(base.voice.ttsRate, 0);
+  assert.equal(base.voice.ttsVolume, 100);
+
+  const legacy = coerceConfig({
+    voice: { enabled: true, stt: "local_whisper", hotkey: "Ctrl+Space" },
+  });
+  assert.equal(legacy.voice.hotkey, "Ctrl+Space");
+  assert.equal(legacy.voice.liveMode, true);
+  assert.equal(legacy.voice.pushToTalk, true);
+  assert.equal(legacy.voice.bargeIn, true);
+  assert.equal(legacy.voice.effects, true);
+  assert.equal(legacy.voice.followUpMs, 12000);
+  assert.equal(legacy.voice.ttsVolume, 100);
+
+  const tuned = mergeConfig(base, {
+    voice: {
+      liveMode: false,
+      pushToTalk: false,
+      bargeIn: false,
+      effects: false,
+      wakeWord: "merhaba",
+      silenceMs: 300,
+      minSpeechMs: 100,
+      maxUtteranceMs: 30000,
+      followUpMs: 0,
+      livePartials: false,
+      whisperThreads: 32,
+      ttsVoice: "Microsoft Zira Desktop",
+      ttsRate: -10,
+      ttsVolume: 0,
+    },
+  });
+  assert.equal(tuned.voice.liveMode, false);
+  assert.equal(tuned.voice.pushToTalk, false);
+  assert.equal(tuned.voice.bargeIn, false);
+  assert.equal(tuned.voice.effects, false);
+  assert.equal(tuned.voice.wakeWord, "merhaba");
+  assert.equal(tuned.voice.silenceMs, 300);
+  assert.equal(tuned.voice.maxUtteranceMs, 30000);
+  assert.equal(tuned.voice.followUpMs, 0);
+  assert.equal(tuned.voice.livePartials, false);
+  assert.equal(tuned.voice.whisperThreads, 32);
+  assert.equal(tuned.voice.ttsVoice, "Microsoft Zira Desktop");
+  assert.equal(tuned.voice.ttsRate, -10);
+  assert.equal(tuned.voice.ttsVolume, 0);
+  assert.equal(validateConfig(tuned).ok, true);
+
+  assert.throws(() => mergeConfig(base, { voice: { silenceMs: 100 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { minSpeechMs: 2000 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { maxUtteranceMs: 60000 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { followUpMs: -1 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { whisperThreads: 1.5 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { ttsRate: 11 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { ttsVolume: 101 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { stt: "cloud" } as never }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { tts: "cloud" } as never }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { liveMode: "yes" } as never }), ConfigError);
+});

@@ -7,6 +7,7 @@ import type { SessionEvent, SessionStatus } from "../core/session.ts";
 import type { Action } from "../protocol/actions.ts";
 import type { ProviderCapabilityResult } from "../providers/capabilities.ts";
 import type { ProviderCatalog } from "../providers/discovery.ts";
+import type { TtsVoiceInfo } from "../voice/tts.ts";
 
 export interface ProviderSummary {
   id: string;
@@ -86,6 +87,35 @@ export interface VoiceEngineSummary {
   error?: string;
 }
 
+export type VoicePhase =
+  | "off"
+  | "starting"
+  | "listening"
+  | "hearing"
+  | "thinking"
+  | "speaking"
+  | "error";
+
+export interface VoiceLiveSummary {
+  available: boolean;
+  active: boolean;
+  phase: VoicePhase;
+  partial?: string;
+}
+
+export interface WhisperSummary {
+  installed: boolean;
+  ready: boolean;
+  phase: string;
+  percent: number;
+  receivedBytes: number;
+  totalBytes: number;
+  step?: string;
+  model: string;
+  engine: string;
+  error?: string;
+}
+
 export interface VoiceSummary {
   enabled: boolean;
   listening: boolean;
@@ -95,6 +125,12 @@ export interface VoiceSummary {
   wakeWord: string;
   hotkeyRegistered: boolean;
   hotkeyError?: string;
+  liveMode: boolean;
+  bargeIn: boolean;
+  effects: boolean;
+  ttsVoice: string;
+  live: VoiceLiveSummary;
+  whisper: WhisperSummary;
   stt: VoiceEngineSummary;
   tts: VoiceEngineSummary;
 }
@@ -106,10 +142,46 @@ export type VoiceEvent =
       reason: "no_speech" | "stopped" | "timeout" | "rejected" | "wake_word" | "empty" | "disabled";
     }
   | { kind: "transcript"; text: string; wake: boolean; confidence?: number }
+  | { kind: "partial"; text: string }
+  | { kind: "phase"; phase: VoicePhase }
+  | { kind: "barge_in" }
   | { kind: "speech"; chars: number; voice?: string; elapsedMs?: number }
   | { kind: "error"; scope: "stt" | "tts"; code: string; message: string };
 
 export type VoiceActionResult = { ok: true } | { ok: false; code: string; message: string };
+
+// Renderer -> main audio capture events (main window is the single capture
+// owner; audio stays in memory and is base64 WAV over authenticated IPC).
+export type VoiceCaptureEvent =
+  | { type: "started" }
+  | { type: "level"; rms: number; peak: number; speaking: boolean }
+  | { type: "speech_start" }
+  | { type: "partial"; wavBase64: string; durationMs: number }
+  | {
+      type: "utterance";
+      wavBase64: string;
+      durationMs: number;
+      reason: "silence" | "max_duration" | "stop";
+    }
+  | { type: "error"; code: string; message: string }
+  | { type: "stopped" };
+
+export interface VoiceCaptureSettings {
+  silenceMs: number;
+  minSpeechMs: number;
+  maxUtteranceMs: number;
+  partials: boolean;
+  partialIntervalMs: number;
+  bargeIn: boolean;
+  effects: boolean;
+}
+
+// Host -> renderer capture commands.
+export type VoiceCaptureCommand =
+  | { op: "start"; settings: VoiceCaptureSettings }
+  | { op: "update"; settings: VoiceCaptureSettings }
+  | { op: "stop" }
+  | { op: "tts"; speaking: boolean };
 
 export interface HostState {
   appVersion: string;
@@ -128,7 +200,12 @@ export interface HostState {
   configLoadError?: string;
 }
 
-export type HostChannel = "skyfall:state" | "skyfall:agent-event" | "skyfall:kill-switch";
+export type HostChannel =
+  | "skyfall:state"
+  | "skyfall:agent-event"
+  | "skyfall:kill-switch"
+  | "skyfall:voice-capture"
+  | "skyfall:voice-level";
 
 export type ConfigUpdateResult =
   | { ok: true; state: HostState }
@@ -209,6 +286,10 @@ export interface SkyfallBridge {
   startListening(): Promise<VoiceActionResult>;
   stopListening(): Promise<void>;
   speak(text: string): Promise<VoiceActionResult>;
+  installWhisper(): Promise<VoiceActionResult>;
+  listTtsVoices(): Promise<TtsVoiceInfo[]>;
+  voiceCaptureReady(): Promise<void>;
+  sendVoiceCaptureEvent(event: VoiceCaptureEvent): void;
   approve(requestId: string, approved: boolean): Promise<void>;
   armHelper(): Promise<ConfigUpdateResult>;
   minimize(): Promise<void>;
@@ -224,5 +305,7 @@ export interface SkyfallBridge {
   onKillSwitch(cb: (event: { ts: number }) => void): void;
   onPanelBounds(cb: (bounds: { x: number; y: number; width: number; height: number }) => void): void;
   onOpenSettings(cb: (tab?: string) => void): void;
+  onVoiceCaptureCommand(cb: (command: VoiceCaptureCommand) => void): void;
+  onVoiceLevel(cb: (level: { rms: number; peak: number; speaking: boolean }) => void): void;
   uiReady(): Promise<void>;
 }

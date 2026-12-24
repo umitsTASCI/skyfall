@@ -2,6 +2,7 @@ type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
 type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
 type ProviderSummary = import("../bridge.ts").ProviderSummary;
+type VoicePhase = import("../bridge.ts").VoicePhase;
 
 const skyfall = (window as unknown as { skyfall: SkyfallBridge }).skyfall;
 
@@ -39,6 +40,11 @@ const denyButton = byId<HTMLButtonElement>("panel-deny");
 const approveButton = byId<HTMLButtonElement>("panel-approve");
 const killBox = byId<HTMLDivElement>("panel-kill");
 const rearmButton = byId<HTMLButtonElement>("panel-rearm");
+const panelVoice = byId<HTMLDivElement>("panel-voice");
+const panelVoicePhase = byId<HTMLSpanElement>("panel-voice-phase");
+const panelVoicePartial = byId<HTMLSpanElement>("panel-voice-partial");
+const panelVoiceWhisper = byId<HTMLSpanElement>("panel-voice-whisper");
+const panelVoiceBar = byId<HTMLProgressElement>("panel-voice-bar");
 
 const MODE_LABELS: Record<string, string> = {
   dry_run: "DRY RUN",
@@ -55,6 +61,54 @@ let lastOutcome: { label: string; detail?: string; tone: "ok" | "warn" | "danger
 let lastKillTs = 0;
 let lastSubmittedTask = "";
 let lastError = "";
+let liveCaption = "";
+let smoothedVoiceLevel = 0;
+
+function livePhaseShortLabel(phase: VoicePhase): string {
+  switch (phase) {
+    case "starting":
+      return "Hazırlanıyor";
+    case "listening":
+      return "Dinliyor";
+    case "hearing":
+      return "Sizi duyuyorum";
+    case "thinking":
+      return "Düşünüyor";
+    case "speaking":
+      return "Yanıtlıyor";
+    default:
+      return "Hazır";
+  }
+}
+
+function whisperSetupText(whisper: HostState["voice"]["whisper"]): { text: string; active: boolean } {
+  const step = whisper.step === "engine" ? "motor" : whisper.step === "model" ? "model" : "hazırlık";
+  switch (whisper.phase) {
+    case "downloading":
+      return {
+        text: `Yerel Whisper indiriliyor · ${step} · %${Math.round(whisper.percent)}`,
+        active: true,
+      };
+    case "verifying":
+      return { text: "Yerel Whisper doğrulanıyor…", active: true };
+    case "extracting":
+      return { text: "Yerel Whisper açılıyor…", active: true };
+    case "starting":
+      return { text: "Yerel Whisper başlatılıyor…", active: true };
+    case "error":
+      return { text: `Whisper hazır değil: ${whisper.error ?? "bilinmeyen hata"}`, active: false };
+    default:
+      return { text: "", active: false };
+  }
+}
+
+function applyVoiceLevel(level: { rms: number; peak: number; speaking: boolean }): void {
+  const rms = Number.isFinite(level.rms) ? Math.max(0, level.rms) : 0;
+  const target = Math.min(1, Math.sqrt(rms * 5));
+  smoothedVoiceLevel =
+    target > smoothedVoiceLevel ? target : smoothedVoiceLevel * 0.8 + target * 0.2;
+  document.documentElement.style.setProperty("--voice-level", smoothedVoiceLevel.toFixed(3));
+}
 
 function truncate(text: string, max: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
@@ -116,7 +170,9 @@ function render(): void {
     pillLabel = "ONAY";
   } else if (voice.listening) {
     pillTone = "active";
-    pillLabel = "DİNLİYOR";
+    pillLabel = voice.live.active
+      ? livePhaseShortLabel(voice.live.phase).toLocaleUpperCase("tr-TR")
+      : "DİNLİYOR";
   } else if (busy) {
     pillTone = "active";
     pillLabel = "ÇALIŞIYOR";
@@ -183,9 +239,34 @@ function render(): void {
   micButton.title = micDisabled
     ? "Sesli komut kapalı (Ayarlar → Ses)"
     : voice.listening
-      ? "Dinlemeyi durdur"
+      ? voice.live.active
+        ? "Canlı dinlemeyi durdur"
+        : "Dinlemeyi durdur"
       : `Sesli komut başlat${voice.hotkey ? ` · ${voice.hotkey}` : ""}`;
   micButton.setAttribute("aria-label", micButton.title);
+
+  // Live voice bar: phase, partial caption, local Whisper setup progress.
+  const live = voice.live;
+  const phase: VoicePhase = live.active ? live.phase : voice.listening ? "listening" : "off";
+  document.documentElement.dataset.voicePhase = phase;
+  if (phase === "off") {
+    smoothedVoiceLevel = 0;
+    document.documentElement.style.setProperty("--voice-level", "0");
+  }
+  panelVoice.hidden = !live.active;
+  if (live.active) {
+    panelVoicePhase.textContent = livePhaseShortLabel(live.phase);
+    const caption = liveCaption.trim();
+    panelVoicePartial.hidden = caption.length === 0;
+    panelVoicePartial.textContent = caption;
+    const whisper = whisperSetupText(voice.whisper);
+    panelVoiceWhisper.hidden = whisper.text.length === 0;
+    panelVoiceWhisper.textContent = whisper.text;
+    panelVoiceBar.hidden = !whisper.active;
+    if (whisper.active) {
+      panelVoiceBar.value = Math.max(0, Math.min(100, voice.whisper.percent));
+    }
+  }
 
   // Approval card
   approvalBox.hidden = !pendingApproval;
@@ -213,6 +294,7 @@ function tickApproval(): void {
 function applyState(next: HostState): void {
   state = next;
   busy = next.agent.running;
+  liveCaption = next.voice.live.active ? (next.voice.live.partial ?? "") : "";
   document.documentElement.dataset.theme = resolveTheme(next.config.general.theme);
   if (!next.agent.running) {
     pendingApproval = null;
@@ -309,6 +391,16 @@ function handleAgentEvent(event: AgentEventView): void {
       const voiceEvent = event.event;
       if (voiceEvent.kind === "error") {
         lastError = voiceEvent.message;
+      } else if (voiceEvent.kind === "partial") {
+        liveCaption = voiceEvent.text;
+      } else if (
+        voiceEvent.kind === "listening" ||
+        voiceEvent.kind === "stopped" ||
+        voiceEvent.kind === "transcript" ||
+        voiceEvent.kind === "phase" ||
+        voiceEvent.kind === "barge_in"
+      ) {
+        liveCaption = "";
       }
       render();
       return;
@@ -496,6 +588,7 @@ async function init(): Promise<void> {
   skyfall.onState((next) => applyState(next));
   skyfall.onAgentEvent((event) => handleAgentEvent(event));
   skyfall.onKillSwitch((payload) => showKill(payload.ts));
+  skyfall.onVoiceLevel((level) => applyVoiceLevel(level));
   window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
     if (state) document.documentElement.dataset.theme = resolveTheme(state.config.general.theme);
   });

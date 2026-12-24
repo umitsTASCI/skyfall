@@ -16,6 +16,7 @@ import {
 } from "../config/store.ts";
 import type { SecretVault } from "../config/vault.ts";
 import { randomBytes } from "node:crypto";
+import { dirname } from "node:path";
 import { SafetyGate } from "../core/safety.ts";
 import { AgentSession } from "../core/session.ts";
 import {
@@ -74,7 +75,20 @@ import {
   type SttResult,
   type SttStopReason,
 } from "../voice/stt.ts";
-import { createTtsEngine, type TtsEngine } from "../voice/tts.ts";
+import {
+  SapiTtsEngine,
+  createTtsEngine,
+  type SapiTtsOptions,
+  type TtsEngine,
+  type TtsVoiceInfo,
+} from "../voice/tts.ts";
+import {
+  WHISPER_ENGINE,
+  WhisperService,
+  resolveWhisperModel,
+  type WhisperProgress,
+  type WhisperStatus,
+} from "../voice/whisper.ts";
 import type {
   AgentEventView,
   CatalogRefreshResult,
@@ -89,7 +103,11 @@ import type {
   RunAccepted,
   TestProviderResult,
   VoiceActionResult,
+  VoiceCaptureEvent,
+  VoiceCaptureSettings,
+  VoicePhase,
   VoiceSummary,
+  WhisperSummary,
 } from "./bridge.ts";
 import {
   canSendFramesToProvider,
@@ -113,9 +131,47 @@ export interface ProviderFactoryInput {
   apiKey?: string;
 }
 
+// Main process -> renderer microphone capture bridge. The main window renderer
+// owns the microphone; commands travel over authenticated IPC and nothing is
+// recorded to disk.
+export interface VoiceCaptureController {
+  start(settings: VoiceCaptureSettings): void;
+  update(settings: VoiceCaptureSettings): void;
+  stop(): void;
+  ttsSpeaking(speaking: boolean): void;
+}
+
+// Minimal surface of the local whisper.cpp manager used by the live loop.
+export interface WhisperLike {
+  isInstalled(): boolean;
+  status(): WhisperStatus;
+  install(): Promise<void>;
+  ensureReady(): Promise<unknown>;
+  transcribe(
+    wav: Buffer,
+    options?: { language?: string; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<{ text: string; elapsedMs?: number }>;
+  configure?(options: { threads?: number; model?: string }): Promise<void>;
+  stop(): Promise<void>;
+  dispose(): Promise<void>;
+}
+
+export interface WhisperFactoryOptions {
+  dataDir: string;
+  model: string;
+  threads: number;
+  onProgress: (progress: WhisperProgress) => void;
+}
+
 export interface AgentHostVoiceFactories {
-  createTts?: (mode: SkyfallConfig["voice"]["tts"]) => TtsEngine | null;
+  createTts?: (
+    mode: SkyfallConfig["voice"]["tts"],
+    options?: SapiTtsOptions,
+  ) => TtsEngine | null;
   createStt?: (mode: SkyfallConfig["voice"]["stt"]) => SttEngine | null;
+  /** Present only when a renderer microphone capture owner is available. */
+  createCapture?: () => VoiceCaptureController | null;
+  createWhisper?: (options: WhisperFactoryOptions) => WhisperLike;
 }
 
 export interface AgentHostOptions {
@@ -153,6 +209,25 @@ interface PendingApproval {
 }
 
 const GATEWAY_PROVIDER_IDS = new Set(["anthropic", "google", "cloudflare-workers-ai"]);
+
+const MAX_CAPTURE_WAV_BYTES = 4 * 1024 * 1024;
+
+// Validates base64 PCM16 WAV utterances arriving from the renderer capture
+// owner. Rejects anything oversized or not a RIFF/WAVE container.
+function decodeAudioPayload(raw: unknown): Buffer | null {
+  if (typeof raw !== "string" || raw.length < 64 || raw.length > 8 * 1024 * 1024) return null;
+  let buffer: Buffer;
+  try {
+    buffer = Buffer.from(raw, "base64");
+  } catch {
+    return null;
+  }
+  if (buffer.byteLength <= 44 || buffer.byteLength > MAX_CAPTURE_WAV_BYTES) return null;
+  if (buffer.toString("ascii", 0, 4) !== "RIFF" || buffer.toString("ascii", 8, 12) !== "WAVE") {
+    return null;
+  }
+  return buffer;
+}
 
 // Loopback providers are plain local OpenAI-compatible servers; known
 // non-OpenAI-compatible providers and providers without a direct URL are
@@ -288,8 +363,33 @@ export class AgentHost {
   private readonly perceptionOverrides: PerceptionOverrides;
   private readonly capabilityFetchImpl: typeof fetch | undefined;
   private readonly capabilityTimeoutMs: number | undefined;
-  private readonly createTts: (mode: SkyfallConfig["voice"]["tts"]) => TtsEngine | null;
+  private readonly createTts: (
+    mode: SkyfallConfig["voice"]["tts"],
+    options?: SapiTtsOptions,
+  ) => TtsEngine | null;
   private readonly createStt: (mode: SkyfallConfig["voice"]["stt"]) => SttEngine | null;
+  private readonly createCaptureFactory: (() => VoiceCaptureController | null) | null;
+  private readonly createWhisper: (options: WhisperFactoryOptions) => WhisperLike;
+  private readonly hasCaptureFactory: boolean;
+  private captureController: VoiceCaptureController | null = null;
+  private whisperService: WhisperLike | null = null;
+  private whisperKey: string | null = null;
+  // Live voice loop state: always-listening capture + local whisper + TTS.
+  private liveActive = false;
+  private liveSessionToken = 0;
+  private livePhase: VoicePhase = "off";
+  private livePartial: string | undefined;
+  private liveFollowUpUntil = 0;
+  private liveQueue: Promise<void> = Promise.resolve();
+  private livePendingFinals = 0;
+  private livePartialBusy = false;
+  private livePartialAbort: AbortController | null = null;
+  private liveFinalAborts = new Set<AbortController>();
+  private pendingCaptureStart: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+    timer: NodeJS.Timeout;
+  } | null = null;
   private ttsEngine: TtsEngine | null = null;
   private ttsMode: SkyfallConfig["voice"]["tts"] | null = null;
   private sttEngine: SttEngine | null = null;
@@ -351,8 +451,13 @@ export class AgentHost {
     this.perceptionOverrides = options.perceptionOptions ?? {};
     this.capabilityFetchImpl = options.capabilityFetchImpl;
     this.capabilityTimeoutMs = options.capabilityTimeoutMs;
-    this.createTts = options.voice?.createTts ?? ((mode) => createTtsEngine(mode));
+    this.createTts =
+      options.voice?.createTts ?? ((mode, ttsOptions) => createTtsEngine(mode, ttsOptions ?? {}));
     this.createStt = options.voice?.createStt ?? ((mode) => createSttEngine(mode));
+    this.createCaptureFactory = options.voice?.createCapture ?? null;
+    this.hasCaptureFactory = typeof this.createCaptureFactory === "function";
+    this.createWhisper =
+      options.voice?.createWhisper ?? ((whisperOptions) => new WhisperService(whisperOptions));
 
     try {
       this.config = loadConfig(this.configPath);
@@ -1289,6 +1394,7 @@ export class AgentHost {
         }
         for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
         this.pendingApprovals.clear();
+        this.onRunSettled();
         this.emitState();
       });
 
@@ -1298,6 +1404,13 @@ export class AgentHost {
   cancel(): void {
     this.stopSpeakingInternal();
     this.cancelInternal();
+    if (this.liveActive) {
+      if (this.livePhase !== "hearing" && this.livePhase !== "starting") {
+        this.setLivePhase("listening");
+      } else {
+        this.emitState();
+      }
+    }
   }
 
   approve(requestId: unknown, approved: unknown): void {
@@ -1310,6 +1423,8 @@ export class AgentHost {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.liveSessionToken++;
+    this.teardownLiveSession();
     this.stopListeningSilently();
     this.stopSpeakingInternal();
     this.cancelInternal();
@@ -1320,6 +1435,7 @@ export class AgentHost {
     this.disposeOcrEngine();
     this.disposeSttEngine();
     this.disposeTtsEngine();
+    this.disposeWhisperService();
     this.helper?.stop();
     void this.queueIntegrationSync();
   }
@@ -1358,13 +1474,24 @@ export class AgentHost {
     if (mode === "off") {
       return { ok: false, code: "stt_off", message: "Konuşma tanıma kapalı (Ayarlar → Ses)." };
     }
-    if (this.listening) return { ok: true };
+    if (this.listening || this.liveActive) return { ok: true };
     if (mode === "provider") {
       this.sttError = PROVIDER_STT_UNAVAILABLE_MESSAGE;
       this.emitVoiceError("stt", "stt_backend_unavailable", PROVIDER_STT_UNAVAILABLE_MESSAGE);
       this.emitState();
       return { ok: false, code: "stt_backend_unavailable", message: PROVIDER_STT_UNAVAILABLE_MESSAGE };
     }
+    if (this.shouldUseLiveLoop()) return this.startLiveSession(source);
+    return this.startLegacyListening(source, true);
+  }
+
+  // Single-shot Windows Speech path: one listen(), one run(), then TTS. Used
+  // when liveMode is off, when no renderer microphone capture bridge exists
+  // (tests/headless), or as the automatic fallback when whisper.cpp cannot run.
+  private startLegacyListening(
+    source: "hotkey" | "button",
+    emitListeningEvent: boolean,
+  ): VoiceActionResult {
     let engine: SttEngine | null;
     try {
       engine = this.ensureSttEngine();
@@ -1382,7 +1509,9 @@ export class AgentHost {
     const token = ++this.listenToken;
     this.listening = true;
     this.sttError = undefined;
-    this.emitAgent({ type: "voice", event: { kind: "listening", source }, at: this.now() });
+    if (emitListeningEvent) {
+      this.emitAgent({ type: "voice", event: { kind: "listening", source }, at: this.now() });
+    }
     this.emitState();
     void engine
       .listen()
@@ -1392,6 +1521,10 @@ export class AgentHost {
   }
 
   stopListening(): void {
+    if (this.liveActive) {
+      this.stopLiveSession("stopped");
+      return;
+    }
     if (!this.listening) return;
     this.listenToken++;
     this.listening = false;
@@ -1432,10 +1565,12 @@ export class AgentHost {
     }
     this.pendingSpeaks++;
     this.ttsError = undefined;
+    this.syncLiveSpeechState();
     this.emitState();
     try {
       const result = await engine.speak(clean);
       this.pendingSpeaks = Math.max(0, this.pendingSpeaks - 1);
+      this.syncLiveSpeechState();
       if (!this.disposed) {
         this.emitAgent({
           type: "voice",
@@ -1452,11 +1587,54 @@ export class AgentHost {
       return { ok: true };
     } catch (error) {
       this.pendingSpeaks = Math.max(0, this.pendingSpeaks - 1);
+      this.syncLiveSpeechState();
       const code = error instanceof VoiceError ? error.code : "tts_failed";
       const message = error instanceof Error ? error.message : "Seslendirme başarısız.";
       const intentional = code === "tts_stopped" || code === "tts_disposed";
       if (!intentional) this.ttsError = message;
       if (!this.disposed && !intentional) this.emitVoiceError("tts", code, message);
+      if (!this.disposed) this.emitState();
+      return { ok: false, code, message };
+    }
+  }
+
+  // Lists installed SAPI voices for the settings picker; never throws upward.
+  async listTtsVoices(): Promise<TtsVoiceInfo[]> {
+    if (this.disposed) return [];
+    try {
+      const existing = this.ttsEngine;
+      if (existing instanceof SapiTtsEngine) return await existing.listVoices();
+      const temp = this.createTts("system", this.ttsOptions());
+      if (!(temp instanceof SapiTtsEngine)) {
+        temp?.dispose();
+        return [];
+      }
+      try {
+        return await temp.listVoices();
+      } finally {
+        temp.dispose();
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  // Manual "install local Whisper now" action from Settings; the live loop
+  // also triggers this automatically when a session starts without it.
+  async installWhisper(): Promise<VoiceActionResult> {
+    if (this.disposed) {
+      return { ok: false, code: "disposed", message: "Skyfall kapanıyor." };
+    }
+    try {
+      const whisper = this.ensureWhisperService();
+      await whisper.install();
+      if (!this.disposed) this.emitState();
+      return { ok: true };
+    } catch (error) {
+      const code = error instanceof VoiceError ? error.code : "whisper_install_failed";
+      const message = error instanceof Error ? error.message : "Yerel Whisper kurulamadı.";
+      this.sttError = message;
+      this.emitVoiceError("stt", code, message);
       if (!this.disposed) this.emitState();
       return { ok: false, code, message };
     }
@@ -1468,6 +1646,457 @@ export class AgentHost {
     const clean = normalizeSpeechText(text ?? "", 1200);
     if (!clean) return;
     void this.speak(clean).catch(() => {});
+  }
+
+  /* ---------- Continuous live voice loop ---------- */
+
+  private shouldUseLiveLoop(): boolean {
+    const voice = this.config.voice;
+    if (!voice.liveMode) return false;
+    if (voice.stt !== "local_whisper") return false;
+    return this.liveCaptureAvailable();
+  }
+
+  private liveCaptureAvailable(): boolean {
+    if (this.captureController) return true;
+    if (!this.createCaptureFactory) return false;
+    try {
+      this.captureController = this.createCaptureFactory();
+    } catch {
+      this.captureController = null;
+    }
+    return this.captureController !== null;
+  }
+
+  private captureSettings(): VoiceCaptureSettings {
+    const voice = this.config.voice;
+    return {
+      silenceMs: voice.silenceMs,
+      minSpeechMs: voice.minSpeechMs,
+      maxUtteranceMs: voice.maxUtteranceMs,
+      partials: voice.livePartials,
+      partialIntervalMs: 850,
+      bargeIn: voice.bargeIn,
+      effects: voice.effects,
+    };
+  }
+
+  private startLiveSession(source: "hotkey" | "button"): VoiceActionResult {
+    const token = ++this.liveSessionToken;
+    this.liveActive = true;
+    this.livePartial = undefined;
+    this.liveFollowUpUntil = 0;
+    this.livePhase = "off";
+    this.emitAgent({ type: "voice", event: { kind: "listening", source }, at: this.now() });
+    this.setLivePhase("starting", token);
+    void this.prepareLiveSession(token);
+    return { ok: true };
+  }
+
+  private async prepareLiveSession(token: number): Promise<void> {
+    try {
+      const whisper = this.ensureWhisperService();
+      if (!whisper.isInstalled()) {
+        this.emitState();
+        await whisper.install();
+      }
+      if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+      await whisper.ensureReady();
+      if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+      const capture = this.captureController;
+      if (!capture) throw new VoiceError("mic_unavailable", "Mikrofon yakalama kullanılamıyor.");
+      const started = this.awaitCaptureStarted();
+      capture.start(this.captureSettings());
+      await started;
+      if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+      this.setLivePhase("listening", token);
+    } catch (error) {
+      if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+      this.handleLiveSetupFailure(error);
+    }
+  }
+
+  private awaitCaptureStarted(): Promise<void> {
+    this.settlePendingCaptureStart(new VoiceError("stt_stopped", "Canlı oturum yenilendi."));
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingCaptureStart?.timer === timer) this.pendingCaptureStart = null;
+        reject(new VoiceError("mic_start_timeout", "Mikrofon başlatılamadı (zaman aşımı)."));
+      }, 15000);
+      timer.unref?.();
+      this.pendingCaptureStart = { resolve, reject, timer };
+    });
+  }
+
+  private settlePendingCaptureStart(error: Error | null): void {
+    const pending = this.pendingCaptureStart;
+    if (!pending) return;
+    this.pendingCaptureStart = null;
+    clearTimeout(pending.timer);
+    if (error) pending.reject(error);
+    else pending.resolve();
+  }
+
+  private handleLiveSetupFailure(error: unknown): void {
+    const code = error instanceof VoiceError ? error.code : "stt_failed";
+    const message = error instanceof Error ? error.message : "Canlı ses başlatılamadı.";
+    this.sttError = message;
+    this.emitVoiceError("stt", code, message);
+    const isMicError =
+      code === "mic_denied" ||
+      code === "mic_not_found" ||
+      code === "mic_busy" ||
+      code === "mic_failed" ||
+      code === "mic_unavailable" ||
+      code === "mic_start_timeout";
+    this.liveSessionToken++;
+    this.teardownLiveSession();
+    this.emitAgent({ type: "voice", event: { kind: "phase", phase: "off" }, at: this.now() });
+    if (!isMicError) {
+      // whisper.cpp could not be installed/started: keep voice usable through
+      // the single-shot Windows Speech path (no duplicate "listening" event).
+      const fallback = this.startLegacyListening("button", false);
+      if (fallback.ok) return;
+    }
+    this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "rejected" }, at: this.now() });
+    this.emitState();
+  }
+
+  private teardownLiveSession(): void {
+    this.liveActive = false;
+    this.livePartial = undefined;
+    this.liveFollowUpUntil = 0;
+    this.livePartialBusy = false;
+    this.livePendingFinals = 0;
+    const partialAbort = this.livePartialAbort;
+    this.livePartialAbort = null;
+    if (partialAbort) partialAbort.abort();
+    for (const abort of this.liveFinalAborts) abort.abort();
+    this.liveFinalAborts.clear();
+    this.settlePendingCaptureStart(new VoiceError("stt_stopped", "Canlı oturum durduruldu."));
+    const capture = this.captureController;
+    if (capture) {
+      try {
+        capture.ttsSpeaking(false);
+        capture.stop();
+      } catch {
+        // Capture bridge teardown is best effort.
+      }
+    }
+    this.livePhase = "off";
+  }
+
+  private stopLiveSession(reason: "stopped" | "disabled" | "rejected"): void {
+    if (!this.liveActive) return;
+    this.liveSessionToken++;
+    this.teardownLiveSession();
+    this.emitAgent({ type: "voice", event: { kind: "phase", phase: "off" }, at: this.now() });
+    this.emitAgent({ type: "voice", event: { kind: "stopped", reason }, at: this.now() });
+    this.emitState();
+  }
+
+  private setLivePhase(phase: VoicePhase, token = this.liveSessionToken): void {
+    if (this.disposed || !this.liveActive) return;
+    if (token !== this.liveSessionToken) return;
+    if (this.livePhase === phase) return;
+    this.livePhase = phase;
+    this.emitAgent({ type: "voice", event: { kind: "phase", phase }, at: this.now() });
+    this.emitState();
+  }
+
+  private notifyTtsSpeaking(speaking: boolean): void {
+    const capture = this.captureController;
+    if (!capture) return;
+    try {
+      capture.ttsSpeaking(speaking);
+    } catch {
+      // Capture bridge errors must never break speech.
+    }
+  }
+
+  // Drives the speaking phase and tells the renderer VAD when TTS audio is
+  // playing so barge-in thresholds can adapt.
+  private syncLiveSpeechState(): void {
+    const speaking = this.pendingSpeaks > 0;
+    this.notifyTtsSpeaking(speaking);
+    if (!this.liveActive || this.disposed) return;
+    if (speaking) {
+      this.setLivePhase("speaking");
+    } else if (this.livePhase === "speaking" && !this.running) {
+      this.setLivePhase("listening");
+    }
+  }
+
+  private onRunSettled(): void {
+    if (!this.liveActive || this.disposed) return;
+    if (this.pendingSpeaks > 0) {
+      this.setLivePhase("speaking");
+      return;
+    }
+    if (this.livePhase === "thinking" || this.livePhase === "speaking") {
+      this.setLivePhase("listening");
+    }
+  }
+
+  // Authenticated IPC entry point for renderer microphone capture events.
+  handleVoiceCaptureEvent(raw: unknown): void {
+    if (this.disposed || !raw || typeof raw !== "object") return;
+    const event = raw as Record<string, unknown>;
+    const type = event.type;
+    if (type === "started") {
+      this.settlePendingCaptureStart(null);
+      return;
+    }
+    if (type === "error") {
+      const code = typeof event.code === "string" && event.code ? event.code.slice(0, 48) : "mic_failed";
+      const message =
+        typeof event.message === "string" && event.message
+          ? event.message.slice(0, 300)
+          : "Mikrofon hatası.";
+      if (this.pendingCaptureStart) {
+        this.settlePendingCaptureStart(new VoiceError(code, message));
+        return;
+      }
+      if (this.liveActive) {
+        this.sttError = message;
+        this.emitVoiceError("stt", code, message);
+        this.stopLiveSession("rejected");
+      }
+      return;
+    }
+    if (type === "stopped") {
+      if (this.liveActive && this.livePhase !== "starting") this.stopLiveSession("stopped");
+      return;
+    }
+    if (type === "level") {
+      if (!this.liveActive) return;
+      const rms =
+        typeof event.rms === "number" && Number.isFinite(event.rms)
+          ? Math.min(1, Math.max(0, event.rms))
+          : 0;
+      const peak =
+        typeof event.peak === "number" && Number.isFinite(event.peak)
+          ? Math.min(1, Math.max(0, event.peak))
+          : 0;
+      this.emit("skyfall:voice-level", { rms, peak, speaking: event.speaking === true });
+      return;
+    }
+    if (type === "speech_start") {
+      if (!this.liveActive || this.livePhase === "starting" || this.livePhase === "off") return;
+      const voice = this.config.voice;
+      if (!voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) return;
+      if (voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) {
+        // Barge-in: silence TTS, drop the active run and start a fresh turn.
+        if (this.pendingSpeaks > 0) this.stopSpeakingInternal();
+        if (this.running) this.cancelInternal();
+        this.notifyTtsSpeaking(false);
+        this.emitAgent({ type: "voice", event: { kind: "barge_in" }, at: this.now() });
+      }
+      this.livePartial = undefined;
+      this.setLivePhase("hearing");
+      return;
+    }
+    if (type === "partial") {
+      if (!this.liveActive || !this.config.voice.livePartials) return;
+      if (this.livePhase !== "hearing" && this.livePhase !== "listening") return;
+      if (this.livePendingFinals > 0 || this.livePartialBusy) return;
+      const wav = decodeAudioPayload(event.wavBase64);
+      if (!wav) return;
+      void this.runLivePartial(wav, this.liveSessionToken);
+      return;
+    }
+    if (type === "utterance") {
+      if (!this.liveActive || this.livePhase === "starting" || this.livePhase === "off") return;
+      if (!this.config.voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) return;
+      const wav = decodeAudioPayload(event.wavBase64);
+      if (!wav) return;
+      const durationMs =
+        typeof event.durationMs === "number" && Number.isFinite(event.durationMs)
+          ? Math.min(60000, Math.max(0, Math.round(event.durationMs)))
+          : 0;
+      const token = this.liveSessionToken;
+      const partialAbort = this.livePartialAbort;
+      if (partialAbort) partialAbort.abort();
+      this.livePartial = undefined;
+      this.livePendingFinals++;
+      this.liveQueue = this.liveQueue
+        .then(() => this.processLiveUtterance(wav, durationMs, token))
+        .catch(() => {})
+        .finally(() => {
+          this.livePendingFinals = Math.max(0, this.livePendingFinals - 1);
+        });
+    }
+  }
+
+  private async runLivePartial(wav: Buffer, token: number): Promise<void> {
+    if (this.livePartialBusy) return;
+    const whisper = this.whisperService;
+    if (!whisper) return;
+    this.livePartialBusy = true;
+    const abort = new AbortController();
+    this.livePartialAbort = abort;
+    try {
+      const result = await whisper.transcribe(wav, {
+        language: this.config.voice.language,
+        signal: abort.signal,
+      });
+      if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+      if (this.livePhase !== "hearing" && this.livePhase !== "listening") return;
+      const text = normalizeSpeechText(result.text, 400);
+      if (!text) return;
+      this.livePartial = text;
+      this.emitAgent({ type: "voice", event: { kind: "partial", text }, at: this.now() });
+      this.emitState();
+    } catch {
+      // Partial captions are best effort and never surface as errors.
+    } finally {
+      if (this.livePartialAbort === abort) {
+        this.livePartialAbort = null;
+        this.livePartialBusy = false;
+      }
+    }
+  }
+
+  private async processLiveUtterance(
+    wav: Buffer,
+    durationMs: number,
+    token: number,
+  ): Promise<void> {
+    if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+    const voice = this.config.voice;
+    if (!voice.enabled || voice.stt === "off" || voice.stt === "provider") return;
+    if (this.running && voice.bargeIn) {
+      // A barge-in cancelled the previous run; wait briefly for its abort to
+      // settle before admitting the new command.
+      const deadline = Date.now() + 3000;
+      while (
+        this.running &&
+        !this.disposed &&
+        this.liveActive &&
+        token === this.liveSessionToken &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+    }
+    this.livePartial = undefined;
+    this.setLivePhase("thinking", token);
+    let text = "";
+    try {
+      const whisper = this.ensureWhisperService();
+      const abort = new AbortController();
+      this.liveFinalAborts.add(abort);
+      const timeout = setTimeout(
+        () => abort.abort(),
+        Math.max(15000, durationMs * 2 + 12000),
+      );
+      timeout.unref?.();
+      try {
+        const result = await whisper.transcribe(wav, {
+          language: voice.language,
+          signal: abort.signal,
+        });
+        text = normalizeSpeechText(result.text, 1000);
+      } finally {
+        clearTimeout(timeout);
+        this.liveFinalAborts.delete(abort);
+      }
+    } catch (error) {
+      if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+      const code = error instanceof VoiceError ? error.code : "stt_failed";
+      if (code === "stt_stopped" || code === "whisper_cancelled") return;
+      const message = error instanceof Error ? error.message : "Konuşma tanınamadı.";
+      this.sttError = message;
+      this.emitVoiceError("stt", code, message);
+      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      return;
+    }
+    if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+    const current = this.config.voice;
+    const now = this.now();
+    if (!text) {
+      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      return;
+    }
+    const extracted = extractWakeCommand(text, current.wakeWord);
+    const gated = !current.pushToTalk && current.wakeWord.trim().length > 0;
+    const followUp = gated && now <= this.liveFollowUpUntil;
+    if (gated && !extracted.hadWakeWord && !followUp) {
+      // Ambient speech without the wake word is dropped and never logged.
+      this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "wake_word" }, at: now });
+      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      this.emitState();
+      return;
+    }
+    const command = extracted.command;
+    if (!command) {
+      this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "empty" }, at: now });
+      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      this.emitState();
+      return;
+    }
+    if (gated) {
+      this.liveFollowUpUntil = now + Math.max(0, current.followUpMs);
+    }
+    this.sttError = undefined;
+    this.emitAgent({
+      type: "voice",
+      event: { kind: "transcript", text: command, wake: extracted.hadWakeWord },
+      at: now,
+    });
+    const accepted = this.run(command);
+    if (!accepted.accepted) {
+      this.emitVoiceError("stt", accepted.code, accepted.message);
+      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      this.emitState();
+      return;
+    }
+    this.emitState();
+  }
+
+  private ensureWhisperService(): WhisperLike {
+    const voice = this.config.voice;
+    const dataDir = dirname(this.configPath);
+    const model = voice.localWhisperModel.trim() || "base";
+    const key = `${dataDir}|${model}`;
+    if (this.whisperService && this.whisperKey === key) return this.whisperService;
+    if (this.whisperService) {
+      try {
+        void this.whisperService.dispose().catch(() => {});
+      } catch {
+        // Old service disposal is best effort.
+      }
+    }
+    this.whisperService = null;
+    this.whisperKey = null;
+    const created = this.createWhisper({
+      dataDir,
+      model,
+      threads: voice.whisperThreads,
+      onProgress: () => this.onWhisperProgress(),
+    });
+    this.whisperService = created;
+    this.whisperKey = key;
+    return created;
+  }
+
+  private onWhisperProgress(): void {
+    if (this.disposed) return;
+    this.emitState();
+  }
+
+  private disposeWhisperService(): void {
+    const whisper = this.whisperService;
+    this.whisperService = null;
+    this.whisperKey = null;
+    if (whisper) {
+      try {
+        void whisper.dispose().catch(() => {});
+      } catch {
+        // Disposal must never break shutdown.
+      }
+    }
   }
 
   private onListenResult(token: number, result: SttResult): void {
@@ -1538,12 +2167,22 @@ export class AgentHost {
     this.emitAgent({ type: "voice", event: { kind: "error", scope, code, message }, at: this.now() });
   }
 
+  private ttsOptions(): SapiTtsOptions {
+    const voice = this.config.voice;
+    const voiceName = voice.ttsVoice.trim();
+    return {
+      ...(voiceName ? { voice: voiceName } : {}),
+      rate: voice.ttsRate,
+      volume: voice.ttsVolume,
+    };
+  }
+
   private ensureTtsEngine(): TtsEngine | null {
     const mode = this.config.voice.tts;
     if (!this.config.voice.enabled || mode === "off") return null;
     if (this.ttsEngine && this.ttsMode === mode) return this.ttsEngine;
     this.disposeTtsEngine();
-    const engine = this.createTts(mode);
+    const engine = this.createTts(mode, this.ttsOptions());
     this.ttsEngine = engine;
     this.ttsMode = engine ? mode : null;
     return engine;
@@ -1589,6 +2228,7 @@ export class AgentHost {
   private stopSpeakingInternal(): void {
     const engine = this.ttsEngine;
     this.pendingSpeaks = 0;
+    this.notifyTtsSpeaking(false);
     if (!engine) return;
     try {
       engine.stop();
@@ -1608,13 +2248,21 @@ export class AgentHost {
   }
 
   private syncVoiceOnConfigChange(previous: SkyfallConfig, next: SkyfallConfig): void {
-    const disabledNow = previous.voice.enabled && !next.voice.enabled;
-    if (previous.voice.tts !== next.voice.tts || disabledNow) {
+    const prevVoice = previous.voice;
+    const nextVoice = next.voice;
+    const disabledNow = prevVoice.enabled && !nextVoice.enabled;
+    const ttsChanged =
+      prevVoice.tts !== nextVoice.tts ||
+      prevVoice.ttsVoice !== nextVoice.ttsVoice ||
+      prevVoice.ttsRate !== nextVoice.ttsRate ||
+      prevVoice.ttsVolume !== nextVoice.ttsVolume ||
+      disabledNow;
+    if (ttsChanged) {
       this.stopSpeakingInternal();
       this.disposeTtsEngine();
       this.ttsError = undefined;
     }
-    if (previous.voice.stt !== next.voice.stt || disabledNow) {
+    if (prevVoice.stt !== nextVoice.stt || disabledNow) {
       const wasListening = this.listening;
       this.stopListeningSilently();
       if (wasListening) {
@@ -1627,26 +2275,118 @@ export class AgentHost {
       this.disposeSttEngine();
       this.sttError = undefined;
     }
+    if (this.liveActive) {
+      const liveStopped =
+        disabledNow ||
+        prevVoice.stt !== nextVoice.stt ||
+        prevVoice.liveMode !== nextVoice.liveMode ||
+        !nextVoice.liveMode ||
+        nextVoice.stt !== "local_whisper";
+      if (liveStopped) {
+        this.stopLiveSession(disabledNow ? "disabled" : "stopped");
+      } else {
+        const captureChanged =
+          prevVoice.silenceMs !== nextVoice.silenceMs ||
+          prevVoice.minSpeechMs !== nextVoice.minSpeechMs ||
+          prevVoice.maxUtteranceMs !== nextVoice.maxUtteranceMs ||
+          prevVoice.livePartials !== nextVoice.livePartials ||
+          prevVoice.bargeIn !== nextVoice.bargeIn ||
+          prevVoice.effects !== nextVoice.effects;
+        if (captureChanged) {
+          try {
+            this.captureController?.update(this.captureSettings());
+          } catch {
+            // Capture bridge update is best effort.
+          }
+        }
+      }
+    }
+    if (prevVoice.whisperThreads !== nextVoice.whisperThreads && this.whisperService) {
+      try {
+        void this.whisperService
+          .configure?.({ threads: nextVoice.whisperThreads })
+          .catch(() => {});
+      } catch {
+        // Thread reconfiguration is best effort.
+      }
+    }
+    if (disabledNow) this.liveFollowUpUntil = 0;
+  }
+
+  private defaultWhisperSummary(): WhisperSummary {
+    const model = resolveWhisperModel(this.config.voice.localWhisperModel);
+    return {
+      installed: false,
+      ready: false,
+      phase: "idle",
+      percent: 0,
+      receivedBytes: 0,
+      totalBytes: WHISPER_ENGINE.bytes + model.bytes,
+      step: "engine",
+      model: model.id,
+      engine: "whisper.cpp",
+    };
+  }
+
+  private whisperSummary(): WhisperSummary {
+    let status: WhisperStatus | null = null;
+    try {
+      status = this.whisperService?.status() ?? null;
+    } catch {
+      status = null;
+    }
+    if (!status) return this.defaultWhisperSummary();
+    return {
+      installed: status.installed,
+      ready: status.ready,
+      phase: status.phase,
+      percent: status.percent,
+      receivedBytes: status.receivedBytes,
+      totalBytes: status.totalBytes,
+      ...(status.step === undefined ? {} : { step: status.step }),
+      model: status.model,
+      engine: status.engine,
+      ...(status.error === undefined ? {} : { error: status.error }),
+    };
   }
 
   private buildVoiceSummary(): VoiceSummary {
     const voice = this.config.voice;
     const sttBackend =
       this.sttEngine?.backend ??
-      (voice.stt === "off" ? "off" : voice.stt === "provider" ? "provider" : "windows-speech");
+      (voice.stt === "off"
+        ? "off"
+        : voice.stt === "provider"
+          ? "provider"
+          : this.whisperService
+            ? "whisper.cpp"
+            : "windows-speech");
     const ttsBackend =
       this.ttsEngine?.backend ?? (voice.tts === "off" ? "off" : "sapi");
     const sttError =
       voice.stt === "provider" ? PROVIDER_STT_UNAVAILABLE_MESSAGE : this.sttError;
+    const liveAvailable =
+      voice.enabled && voice.liveMode && voice.stt === "local_whisper" && this.hasCaptureFactory;
     return {
       enabled: voice.enabled,
-      listening: this.listening,
+      listening: this.listening || this.liveActive,
       speaking: this.pendingSpeaks > 0,
       hotkey: voice.hotkey,
       pushToTalk: voice.pushToTalk,
       wakeWord: voice.wakeWord,
       hotkeyRegistered: this.hotkeyRegistered,
       ...(this.hotkeyError === undefined ? {} : { hotkeyError: this.hotkeyError }),
+      liveMode: voice.liveMode,
+      bargeIn: voice.bargeIn,
+      effects: voice.effects,
+      ttsVoice: voice.ttsVoice,
+      live: {
+        available: liveAvailable,
+        active: this.liveActive,
+        phase: this.liveActive ? this.livePhase : "off",
+        ...(this.livePartial === undefined ? {} : { partial: this.livePartial }),
+      },
+      whisper: this.whisperSummary(),
       stt: {
         mode: voice.stt,
         backend: sttBackend,

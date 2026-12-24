@@ -22,6 +22,13 @@ export interface TtsSpeakOptions {
   timeoutMs?: number;
 }
 
+export interface TtsVoiceInfo {
+  name: string;
+  culture: string;
+  gender: string;
+  enabled: boolean;
+}
+
 export interface TtsEngine {
   readonly backend: string;
   speak(text: string, options?: TtsSpeakOptions): Promise<TtsResult>;
@@ -51,24 +58,50 @@ function timeoutFor(textLength: number, configured?: number): number {
   return Math.min(120000, Math.max(DEFAULT_TIMEOUT_MS, Math.round(textLength * 120)));
 }
 
-interface PendingSpeak {
-  resolve: (value: TtsResult) => void;
+interface PendingRequest {
+  resolve: (record: Record<string, unknown>) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
   startedAt: number;
-  textLength: number;
-  generation: number;
+}
+
+function errorFromRecord(record: Record<string, unknown>, fallbackCode: string, fallbackMessage: string): VoiceError {
+  const error = record.error as { code?: unknown; message?: unknown } | undefined;
+  return new VoiceError(
+    typeof error?.code === "string" && error.code ? error.code : fallbackCode,
+    typeof error?.message === "string" && error.message ? error.message : fallbackMessage,
+  );
+}
+
+function sanitizeVoices(raw: unknown): TtsVoiceInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const voices: TtsVoiceInfo[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.name !== "string" || !record.name) continue;
+    voices.push({
+      name: record.name.slice(0, 160),
+      culture: typeof record.culture === "string" ? record.culture.slice(0, 24) : "",
+      gender: typeof record.gender === "string" ? record.gender.slice(0, 24) : "",
+      enabled: record.enabled !== false,
+    });
+  }
+  return voices;
 }
 
 // Local-only text-to-speech engine backed by the built-in Windows SAPI
 // synthesizer (System.Speech). A single Windows PowerShell 5.1 child process is
 // kept warm and receives one JSON request per line; text never leaves the
 // machine. Requests are serialized because SAPI speaks one utterance at a time.
+// The bridge speaks asynchronously, so stop() cancels the active utterance
+// through the protocol without tearing the child down (barge-in keeps the
+// next reply fast).
 export class SapiTtsEngine implements TtsEngine {
   readonly backend = "sapi";
   private readonly options: SapiTtsOptions;
   private child: ChildProcessWithoutNullStreams | null = null;
-  private readonly pending = new Map<string, PendingSpeak>();
+  private readonly pending = new Map<string, PendingRequest>();
   private stdoutBuffer = "";
   private stderrTail = "";
   private nextId = 1;
@@ -95,14 +128,64 @@ export class SapiTtsEngine implements TtsEngine {
     }
     const generation = this.generation;
     const timeoutMs = timeoutFor(clean.length, options.timeoutMs ?? this.options.timeoutMs);
-    const run = this.queue.then(() => {
+    const textLength = clean.length;
+    const run = this.queue.then(async () => {
       if (this.disposed) {
         throw new VoiceError("tts_disposed", "TTS engine has been disposed.");
       }
       if (generation !== this.generation) {
         throw new VoiceError("tts_stopped", "Speech was interrupted.");
       }
-      return this.send(clean, timeoutMs, generation);
+      const request: Record<string, unknown> = { id: "", op: "speak", text: clean };
+      if (this.options.voice) request.voice = this.options.voice;
+      if (this.options.volume !== undefined) request.volume = this.options.volume;
+      if (this.options.rate !== undefined) request.rate = this.options.rate;
+      const record = await this.send(request, timeoutMs, generation);
+      if (generation !== this.generation) {
+        throw new VoiceError("tts_stopped", "Speech was interrupted.");
+      }
+      const result =
+        typeof record.result === "object" && record.result !== null
+          ? (record.result as Record<string, unknown>)
+          : {};
+      const reported =
+        typeof result.elapsedMs === "number" && Number.isFinite(result.elapsedMs) && result.elapsedMs >= 0
+          ? result.elapsedMs
+          : 0;
+      return {
+        backend: "sapi",
+        ...(typeof result.voice === "string" && result.voice ? { voice: result.voice } : {}),
+        elapsedMs: Math.round(reported * 100) / 100,
+        skipped: result.skipped === true,
+        textLength,
+      } satisfies TtsResult;
+    });
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  // Lists installed SAPI voices (for the settings voice picker). Never spawns
+  // the bridge just to answer: if no bridge is warm, a short-lived one is
+  // started through the normal request path.
+  listVoices(timeoutMs = 8000): Promise<TtsVoiceInfo[]> {
+    if (this.disposed) {
+      return Promise.reject(new VoiceError("tts_disposed", "TTS engine has been disposed."));
+    }
+    const generation = this.generation;
+    const run = this.queue.then(async () => {
+      if (this.disposed) {
+        throw new VoiceError("tts_disposed", "TTS engine has been disposed.");
+      }
+      const request: Record<string, unknown> = { id: "", op: "voices" };
+      const record = await this.send(request, timeoutMs, generation);
+      const result =
+        typeof record.result === "object" && record.result !== null
+          ? (record.result as Record<string, unknown>)
+          : {};
+      return sanitizeVoices(result.voices);
     });
     this.queue = run.then(
       () => undefined,
@@ -113,24 +196,19 @@ export class SapiTtsEngine implements TtsEngine {
 
   stop(): void {
     if (this.disposed) return;
-    // SAPI Speak is synchronous, so a warm child cannot be interrupted through
-    // the stdio protocol. Drop queued work, tear the child down and let the
-    // next speak() spawn a fresh one.
     this.generation++;
     const child = this.child;
-    this.child = null;
+    const hadPending = this.pending.size > 0;
     this.rejectAll(new VoiceError("tts_stopped", "Speech was interrupted."));
-    if (child) {
-      try {
-        child.stdin.end();
-      } catch {
-        // Ignore closed pipe.
-      }
-      try {
-        child.kill();
-      } catch {
-        // Ignore already exited process.
-      }
+    if (!child || !hadPending) return;
+    // Ask the bridge to cancel the active SpeakAsync; the child stays warm so
+    // the next utterance starts immediately. Response is ignored (no pending
+    // entry): the caller's promise was already rejected above.
+    const id = `stop-${this.nextId++}`;
+    try {
+      child.stdin.write(`${JSON.stringify({ id, op: "stop" })}\n`, "utf8", () => undefined);
+    } catch {
+      // The bridge may have exited; the next speak() spawns a fresh child.
     }
   }
 
@@ -172,6 +250,9 @@ export class SapiTtsEngine implements TtsEngine {
     this.stderrTail = "";
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
+    // Writes racing a bridge exit surface as EPIPE in the request callback;
+    // swallow the stream-level error so it can never crash the host process.
+    child.stdin.on("error", () => {});
     child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
     child.stderr.on("data", (chunk: string) => {
       // Diagnostics only; keep a short tail for exit errors, never log secrets.
@@ -199,11 +280,15 @@ export class SapiTtsEngine implements TtsEngine {
     return child;
   }
 
-  private send(text: string, timeoutMs: number, generation: number): Promise<TtsResult> {
+  private send(
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+    generation: number,
+  ): Promise<Record<string, unknown>> {
     if (this.disposed) {
       return Promise.reject(new VoiceError("tts_disposed", "TTS engine has been disposed."));
     }
-    if (generation !== this.generation) {
+    if (payload.op === "speak" && generation !== this.generation) {
       return Promise.reject(new VoiceError("tts_stopped", "Speech was interrupted."));
     }
     let child: ChildProcessWithoutNullStreams;
@@ -214,7 +299,7 @@ export class SapiTtsEngine implements TtsEngine {
     }
     const id = String(this.nextId++);
     const startedAt = performance.now();
-    return new Promise<TtsResult>((resolve, reject) => {
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         const entry = this.pending.get(id);
         if (!entry) return;
@@ -231,18 +316,8 @@ export class SapiTtsEngine implements TtsEngine {
         entry.reject(new VoiceError("tts_timeout", "TTS request timed out."));
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, {
-        resolve,
-        reject,
-        timer,
-        startedAt,
-        textLength: text.length,
-        generation,
-      });
-      const request: Record<string, unknown> = { id, op: "speak", text };
-      if (this.options.voice) request.voice = this.options.voice;
-      if (this.options.volume !== undefined) request.volume = this.options.volume;
-      if (this.options.rate !== undefined) request.rate = this.options.rate;
+      this.pending.set(id, { resolve, reject, timer, startedAt });
+      const request = { ...payload, id };
       const writeFailed = (error?: Error | null) => {
         if (!error) return;
         const entry = this.pending.get(id);
@@ -282,34 +357,11 @@ export class SapiTtsEngine implements TtsEngine {
     if (!entry) return;
     clearTimeout(entry.timer);
     this.pending.delete(record.id);
-    const elapsed = Math.max(0, performance.now() - entry.startedAt);
     if (record.ok !== true) {
-      const error = record.error as { code?: unknown; message?: unknown } | undefined;
-      entry.reject(
-        new VoiceError(
-          typeof error?.code === "string" ? error.code : "tts_failed",
-          typeof error?.message === "string" && error.message
-            ? error.message
-            : "Local speech synthesis failed.",
-        ),
-      );
+      entry.reject(errorFromRecord(record, "tts_failed", "Local speech synthesis failed."));
       return;
     }
-    const result =
-      typeof record.result === "object" && record.result !== null
-        ? (record.result as Record<string, unknown>)
-        : {};
-    const reported =
-      typeof result.elapsedMs === "number" && Number.isFinite(result.elapsedMs) && result.elapsedMs >= 0
-        ? result.elapsedMs
-        : elapsed;
-    entry.resolve({
-      backend: "sapi",
-      ...(typeof result.voice === "string" && result.voice ? { voice: result.voice } : {}),
-      elapsedMs: Math.round(reported * 100) / 100,
-      skipped: result.skipped === true,
-      textLength: entry.textLength,
-    });
+    entry.resolve(record);
   }
 
   private rejectAll(error: Error): void {

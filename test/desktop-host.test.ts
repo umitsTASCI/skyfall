@@ -6,7 +6,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createDefaultConfig, mergeConfig } from "../src/config/schema.ts";
 import { FileSecretVault, type VaultCipher } from "../src/config/vault.ts";
-import { AgentHost, MAX_CONFIG_IMPORT_BYTES, type ProviderFactoryInput } from "../src/desktop/host.ts";
+import {
+  AgentHost,
+  MAX_CONFIG_IMPORT_BYTES,
+  type ProviderFactoryInput,
+  type VoiceCaptureController,
+  type WhisperFactoryOptions,
+  type WhisperLike,
+} from "../src/desktop/host.ts";
 import {
   canSendFramesToProvider,
   getProviderBlockers,
@@ -15,7 +22,7 @@ import {
   isLocalProfile,
   providerRequiresKey,
 } from "../src/desktop/policy.ts";
-import type { AgentEventView, HostChannel, HostState } from "../src/desktop/bridge.ts";
+import type { AgentEventView, HostChannel, HostState, VoiceCaptureSettings } from "../src/desktop/bridge.ts";
 import type {
   NativeHelperClient,
   HelperEvent,
@@ -27,6 +34,8 @@ import type { PlannerProvider } from "../src/providers/types.ts";
 import type { SkyfallConfig } from "../src/config/schema.ts";
 import type { SttEngine } from "../src/voice/stt.ts";
 import type { TtsEngine } from "../src/voice/tts.ts";
+import { VoiceError } from "../src/voice/common.ts";
+import type { WhisperPhase, WhisperStep } from "../src/voice/whisper.ts";
 import { createTestCipher } from "./support.ts";
 
 function testConfigPath(): string {
@@ -1508,4 +1517,1081 @@ test("host: voice modes fail closed, provider STT is unavailable and config chan
   } finally {
     host.dispose();
   }
+});
+
+/* ---------- Live voice loop (renderer capture + whisper + TTS) ---------- */
+
+function makeLiveWavBase64(ms = 120, sampleRate = 16000): string {
+  const samples = Math.max(1, Math.round((sampleRate * ms) / 1000));
+  const dataSize = samples * 2;
+  const buffer = Buffer.alloc(44 + dataSize);
+  buffer.write("RIFF", 0, "ascii");
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write("WAVE", 8, "ascii");
+  buffer.write("fmt ", 12, "ascii");
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(sampleRate * 2, 28);
+  buffer.writeUInt16LE(2, 32);
+  buffer.writeUInt16LE(16, 34);
+  buffer.write("data", 36, "ascii");
+  buffer.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < samples; i++) {
+    buffer.writeInt16LE(
+      Math.round(Math.sin((i / sampleRate) * 2 * Math.PI * 440) * 4000),
+      44 + i * 2,
+    );
+  }
+  return buffer.toString("base64");
+}
+
+const LIVE_WAV = makeLiveWavBase64();
+
+function liveEmitSink(): {
+  emit: (channel: HostChannel, payload: unknown) => void;
+  events: AgentEventView[];
+  levels: Array<{ rms: number; peak: number; speaking: boolean }>;
+  stateEmits: () => number;
+} {
+  const events: AgentEventView[] = [];
+  const levels: Array<{ rms: number; peak: number; speaking: boolean }> = [];
+  let stateEmits = 0;
+  return {
+    events,
+    levels,
+    stateEmits: () => stateEmits,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+      if (channel === "skyfall:voice-level") {
+        levels.push(payload as { rms: number; peak: number; speaking: boolean });
+      }
+      if (channel === "skyfall:state") stateEmits++;
+    },
+  };
+}
+
+function fakeLiveCapture(): {
+  controller: VoiceCaptureController;
+  starts: VoiceCaptureSettings[];
+  updates: VoiceCaptureSettings[];
+  stops: () => number;
+  tts: boolean[];
+} {
+  const starts: VoiceCaptureSettings[] = [];
+  const updates: VoiceCaptureSettings[] = [];
+  const tts: boolean[] = [];
+  let stops = 0;
+  const controller: VoiceCaptureController = {
+    start(settings) {
+      starts.push(settings);
+    },
+    update(settings) {
+      updates.push(settings);
+    },
+    stop() {
+      stops++;
+    },
+    ttsSpeaking(speaking) {
+      tts.push(speaking);
+    },
+  };
+  return { controller, starts, updates, tts, stops: () => stops };
+}
+
+type FakeWhisperText = string | ((wav: Buffer, signal?: AbortSignal) => Promise<string> | string);
+
+function fakeLiveWhisper(
+  options: { installed?: boolean; installError?: Error; readyError?: Error; texts?: FakeWhisperText[] } = {},
+): {
+  service: WhisperLike;
+  transcribeCalls: Array<{ wav: Buffer; language?: string; signal?: AbortSignal }>;
+  configureCalls: Array<{ threads?: number; model?: string }>;
+  attach: (factory: WhisperFactoryOptions) => void;
+  setText: (text: string) => void;
+  setProgress: (patch: Partial<{
+    installed: boolean;
+    ready: boolean;
+    phase: WhisperPhase;
+    percent: number;
+    receivedBytes: number;
+    totalBytes: number;
+    step: WhisperStep | undefined;
+    error: string | undefined;
+  }>) => void;
+  installCalls: () => number;
+  readyCalls: () => number;
+  disposeCalls: () => number;
+  stopCalls: () => number;
+} {
+  const state = {
+    installed: options.installed ?? true,
+    ready: false,
+    phase: "idle" as WhisperPhase,
+    percent: options.installed === false ? 0 : 100,
+    receivedBytes: 0,
+    totalBytes: 100,
+    step: "engine" as WhisperStep | undefined,
+    error: undefined as string | undefined,
+  };
+  const queue: FakeWhisperText[] = [...(options.texts ?? [])];
+  let last = "";
+  let installCalls = 0;
+  let readyCalls = 0;
+  let disposeCalls = 0;
+  let stopCalls = 0;
+  let factoryOptions: WhisperFactoryOptions | null = null;
+  const transcribeCalls: Array<{ wav: Buffer; language?: string; signal?: AbortSignal }> = [];
+  const configureCalls: Array<{ threads?: number; model?: string }> = [];
+  const service: WhisperLike = {
+    isInstalled: () => state.installed,
+    status: () => ({
+      installed: state.installed,
+      ready: state.ready,
+      phase: state.phase,
+      percent: state.percent,
+      receivedBytes: state.receivedBytes,
+      totalBytes: state.totalBytes,
+      ...(state.step === undefined ? {} : { step: state.step }),
+      model: "base",
+      engine: "whisper.cpp",
+      ...(state.error === undefined ? {} : { error: state.error }),
+    }),
+    async install() {
+      installCalls++;
+      if (options.installError) {
+        state.phase = "error";
+        state.error = options.installError.message;
+        throw options.installError;
+      }
+      state.installed = true;
+      state.phase = "idle";
+      state.percent = 100;
+      state.receivedBytes = state.totalBytes;
+      state.error = undefined;
+    },
+    async ensureReady() {
+      readyCalls++;
+      if (options.readyError) {
+        state.phase = "error";
+        state.error = options.readyError.message;
+        throw options.readyError;
+      }
+      state.ready = true;
+      state.phase = "ready";
+      return {};
+    },
+    async transcribe(wav, opts = {}) {
+      transcribeCalls.push({
+        wav,
+        ...(opts.language === undefined ? {} : { language: opts.language }),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      });
+      if (opts.signal?.aborted) throw new VoiceError("stt_stopped", "Konuşma tanıma durduruldu.");
+      const next = queue.length > 1 ? queue.shift()! : (queue[0] ?? last);
+      const value = typeof next === "function" ? await next(wav, opts.signal) : next;
+      last = value ?? "";
+      return { text: last, elapsedMs: 1 };
+    },
+    async configure(configureOptions) {
+      configureCalls.push(configureOptions);
+    },
+    async stop() {
+      stopCalls++;
+      state.ready = false;
+      if (state.phase === "ready") state.phase = "idle";
+    },
+    async dispose() {
+      disposeCalls++;
+      state.ready = false;
+    },
+  };
+  return {
+    service,
+    transcribeCalls,
+    configureCalls,
+    attach: (factory) => {
+      factoryOptions = factory;
+    },
+    setText: (text) => {
+      queue.length = 0;
+      queue.push(text);
+    },
+    setProgress: (patch) => {
+      Object.assign(state, patch);
+      factoryOptions?.onProgress({ ...state } as never);
+    },
+    installCalls: () => installCalls,
+    readyCalls: () => readyCalls,
+    disposeCalls: () => disposeCalls,
+    stopCalls: () => stopCalls,
+  };
+}
+
+function fakeLiveTts(options: { hold?: boolean } = {}): {
+  engine: TtsEngine;
+  spoken: string[];
+  stops: () => number;
+  disposes: () => number;
+  pendingCount: () => number;
+  setHold: (value: boolean) => void;
+  finishNext: () => void;
+} {
+  const spoken: string[] = [];
+  let stops = 0;
+  let disposes = 0;
+  let hold = options.hold === true;
+  const pending: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+  const engine: TtsEngine = {
+    backend: "fake-tts",
+    speak(text) {
+      spoken.push(text);
+      const result = {
+        backend: "fake-tts",
+        voice: "Fake Voice",
+        elapsedMs: 1,
+        skipped: false,
+        textLength: text.length,
+      };
+      if (!hold) return Promise.resolve(result);
+      return new Promise((resolve, reject) => {
+        pending.push({ resolve: () => resolve(result), reject });
+      });
+    },
+    stop() {
+      stops++;
+      const items = pending.splice(0);
+      for (const item of items) item.reject(new VoiceError("tts_stopped", "Seslendirme durduruldu."));
+    },
+    dispose() {
+      disposes++;
+    },
+  };
+  return {
+    engine,
+    spoken,
+    stops: () => stops,
+    disposes: () => disposes,
+    pendingCount: () => pending.length,
+    setHold: (value) => {
+      hold = value;
+    },
+    finishNext: () => {
+      pending.shift()?.resolve();
+    },
+  };
+}
+
+function fakeLegacyStt(text = ""): {
+  stt: SttEngine;
+  listenCalls: () => number;
+  stopped: () => number;
+  disposed: () => number;
+} {
+  let listenCalls = 0;
+  let stopped = 0;
+  let disposed = 0;
+  const stt: SttEngine = {
+    backend: "fake-stt",
+    async listen() {
+      listenCalls++;
+      return {
+        backend: "fake-stt",
+        text,
+        reason: text ? "recognized" : "no_speech",
+        confidence: 0.9,
+        elapsedMs: 1,
+      };
+    },
+    async stop() {
+      stopped++;
+    },
+    dispose() {
+      disposed++;
+    },
+  };
+  return { stt, listenCalls: () => listenCalls, stopped: () => stopped, disposed: () => disposed };
+}
+
+function configureLiveHost(host: AgentHost, voice: Record<string, unknown> = {}): void {
+  const updated = host.updateConfig({
+    providers: { active: "ollama", profiles: { ollama: { model: "test-model", vision: false } } },
+    agent: { mode: "dry_run", reflexEnabled: false },
+    voice: {
+      pushToTalk: true,
+      wakeWord: "skyfall",
+      liveMode: true,
+      stt: "local_whisper",
+      bargeIn: true,
+      effects: true,
+      livePartials: true,
+      ...voice,
+    },
+  });
+  assert.equal(updated.ok, true);
+}
+
+test("host: live voice loop transcribes, runs and speaks back to listening", async () => {
+  const sink = liveEmitSink();
+  const capture = fakeLiveCapture();
+  const whisper = fakeLiveWhisper({ installed: true, texts: ["merhaba"] });
+  const tts = fakeLiveTts({ hold: true });
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    emit: sink.emit,
+    providerFactory: scriptedFactory('{"action":"say","text":"Merhaba"}\n{"action":"done","message":"Tamam"}\n'),
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      createWhisper: (options) => {
+        whisper.attach(options);
+        return whisper.service;
+      },
+    },
+  });
+  try {
+    configureLiveHost(host);
+    const initial = host.getState().voice;
+    assert.equal(initial.liveMode, true);
+    assert.equal(initial.bargeIn, true);
+    assert.equal(initial.effects, true);
+    assert.equal(initial.ttsVoice, "");
+    assert.equal(initial.live.available, true);
+    assert.equal(initial.live.active, false);
+    assert.equal(initial.live.phase, "off");
+    assert.equal(initial.whisper.installed, false);
+
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    assert.equal(host.getState().voice.live.active, true);
+    assert.equal(host.getState().voice.live.phase, "starting");
+    assert.equal(host.getState().voice.listening, true);
+    await waitFor(() => capture.starts.length === 1);
+    assert.deepEqual(capture.starts[0], {
+      silenceMs: 850,
+      minSpeechMs: 250,
+      maxUtteranceMs: 15000,
+      partials: true,
+      partialIntervalMs: 850,
+      bargeIn: true,
+      effects: true,
+    });
+    assert.equal(whisper.installCalls(), 0);
+    assert.equal(whisper.readyCalls(), 1);
+    host.handleVoiceCaptureEvent({ type: "started" });
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+    assert.equal(host.getState().voice.whisper.installed, true);
+    assert.equal(host.getState().voice.stt.backend, "whisper.cpp");
+
+    host.handleVoiceCaptureEvent({ type: "level", rms: 0.42, peak: 0.8, speaking: true });
+    host.handleVoiceCaptureEvent({ type: "level", rms: 7, peak: -2, speaking: false });
+    host.handleVoiceCaptureEvent({ type: "level", rms: Number.NaN, peak: Number.POSITIVE_INFINITY, speaking: "yes" });
+    assert.deepEqual(sink.levels, [
+      { rms: 0.42, peak: 0.8, speaking: true },
+      { rms: 1, peak: 0, speaking: false },
+      { rms: 0, peak: 0, speaking: false },
+    ]);
+
+    host.handleVoiceCaptureEvent({ type: "speech_start" });
+    await waitFor(() => host.getState().voice.live.phase === "hearing");
+    host.handleVoiceCaptureEvent({ type: "partial", wavBase64: LIVE_WAV, durationMs: 300 });
+    await waitFor(() => host.getState().voice.live.partial === "merhaba");
+    assert.ok(
+      sink.events.some(
+        (event) =>
+          event.type === "voice" && event.event.kind === "partial" && event.event.text === "merhaba",
+      ),
+    );
+    assert.equal(host.getState().voice.live.phase, "hearing");
+    assert.equal(whisper.transcribeCalls.length, 1);
+
+    whisper.setText("skyfall not defterini aç");
+    host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 1200, reason: "silence" });
+    await waitFor(() => tts.spoken.length >= 1);
+    assert.equal(host.getState().voice.live.partial, undefined);
+    const transcript = sink.events.find((event) => event.type === "voice" && event.event.kind === "transcript");
+    assert.ok(transcript && transcript.type === "voice" && transcript.event.kind === "transcript");
+    assert.equal(transcript.event.text, "not defterini aç");
+    assert.equal(transcript.event.wake, true);
+    const started = sink.events.find((event) => event.type === "run_started");
+    assert.ok(started && started.type === "run_started");
+    assert.equal(started.task, "not defterini aç");
+    assert.equal(whisper.transcribeCalls.length, 2);
+    assert.equal(whisper.transcribeCalls[1]?.language, "auto");
+
+    assert.equal(tts.spoken[0], "Merhaba");
+    await waitFor(() => host.getState().voice.live.phase === "speaking");
+    assert.equal(host.getState().voice.speaking, true);
+    assert.equal(capture.tts.includes(true), true);
+    assert.equal(tts.pendingCount() >= 1, true);
+
+    await waitFor(() => sink.events.some((event) => event.type === "finished"));
+    await waitFor(() => tts.spoken.length === 2);
+    assert.deepEqual(tts.spoken, ["Merhaba", "Tamam"]);
+    assert.equal(host.getState().agent.running, false);
+    assert.equal(host.getState().voice.live.phase, "speaking");
+    assert.equal(tts.pendingCount(), 2);
+    // Resolving the first reply keeps the speaking phase while the second plays.
+    tts.finishNext();
+    await waitFor(() => tts.pendingCount() === 1);
+    assert.equal(host.getState().voice.live.phase, "speaking");
+    assert.equal(host.getState().voice.speaking, true);
+    tts.finishNext();
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+    assert.equal(host.getState().voice.speaking, false);
+    assert.equal(host.getState().voice.live.active, true);
+    assert.equal(capture.tts.at(-1), false);
+    const phaseTrail = sink.events.flatMap((event) =>
+      event.type === "voice" && event.event.kind === "phase" ? [event.event.phase] : [],
+    );
+    assert.deepEqual(phaseTrail, ["starting", "listening", "hearing", "thinking", "speaking", "listening"]);
+
+    host.stopListening();
+    assert.equal(host.getState().voice.live.active, false);
+    assert.equal(host.getState().voice.live.phase, "off");
+    assert.equal(host.getState().voice.listening, false);
+    assert.ok(capture.stops() >= 1);
+    assert.ok(
+      sink.events.some(
+        (event) => event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "stopped",
+      ),
+    );
+    const levelsBefore = sink.levels.length;
+    host.handleVoiceCaptureEvent({ type: "level", rms: 0.5, peak: 0.5, speaking: true });
+    host.handleVoiceCaptureEvent({ type: "speech_start" });
+    assert.equal(sink.levels.length, levelsBefore);
+    assert.equal(host.getState().voice.live.phase, "off");
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: live voice auto-installs whisper with progress and falls back to legacy STT on setup failure", async () => {
+  // Missing whisper triggers install, progress reaches the summary, then capture starts.
+  {
+    const sink = liveEmitSink();
+    const capture = fakeLiveCapture();
+    const whisper = fakeLiveWhisper({ installed: false });
+    const legacy = fakeLegacyStt("");
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: null,
+      emit: sink.emit,
+      providerFactory: scriptedFactory('{"action":"done","message":"tamam"}\n'),
+      voice: {
+        createTts: () => fakeLiveTts().engine,
+        createStt: () => legacy.stt,
+        createCapture: () => capture.controller,
+        createWhisper: (options) => {
+          whisper.attach(options);
+          return whisper.service;
+        },
+      },
+    });
+    try {
+      configureLiveHost(host);
+      assert.deepEqual(host.startListening("button"), { ok: true });
+      assert.equal(whisper.installCalls(), 1);
+      await waitFor(() => capture.starts.length === 1);
+      whisper.setProgress({
+        phase: "downloading",
+        step: "model",
+        percent: 42,
+        receivedBytes: 42,
+        totalBytes: 100,
+      });
+      const state = host.getState().voice;
+      assert.equal(state.whisper.phase, "downloading");
+      assert.equal(state.whisper.percent, 42);
+      assert.equal(state.whisper.receivedBytes, 42);
+      assert.equal(state.whisper.installed, true);
+      assert.equal(state.live.phase, "starting");
+      host.handleVoiceCaptureEvent({ type: "started" });
+      await waitFor(() => host.getState().voice.live.phase === "listening");
+      assert.equal(whisper.readyCalls(), 1);
+      assert.equal(legacy.listenCalls(), 0);
+      host.stopListening();
+    } finally {
+      host.dispose();
+    }
+  }
+
+  // Install failure falls back to single-shot Windows Speech without "rejected".
+  {
+    const sink = liveEmitSink();
+    const capture = fakeLiveCapture();
+    const whisper = fakeLiveWhisper({
+      installed: false,
+      installError: new VoiceError("whisper_install_failed", "Whisper indirilemedi."),
+    });
+    const legacy = fakeLegacyStt("merhaba");
+    let legacyFactoryCalls = 0;
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: null,
+      emit: sink.emit,
+      providerFactory: scriptedFactory('{"action":"done","message":"tamam"}\n'),
+      voice: {
+        createTts: () => fakeLiveTts().engine,
+        createStt: () => {
+          legacyFactoryCalls++;
+          return legacy.stt;
+        },
+        createCapture: () => capture.controller,
+        createWhisper: (options) => {
+          whisper.attach(options);
+          return whisper.service;
+        },
+      },
+    });
+    try {
+      configureLiveHost(host);
+      assert.deepEqual(host.startListening("button"), { ok: true });
+      await waitFor(() => legacy.listenCalls() === 1);
+      assert.equal(legacyFactoryCalls, 1);
+      assert.equal(capture.starts.length, 0);
+      assert.equal(whisper.readyCalls(), 0);
+      assert.equal(host.getState().voice.live.active, false);
+      assert.equal(host.getState().voice.live.phase, "off");
+      assert.ok(
+        sink.events.some(
+          (event) =>
+            event.type === "voice" &&
+            event.event.kind === "error" &&
+            event.event.scope === "stt" &&
+            event.event.code === "whisper_install_failed",
+        ),
+      );
+      assert.equal(
+        sink.events.some(
+          (event) =>
+            event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "rejected",
+        ),
+        false,
+      );
+      await waitFor(() => sink.events.some((event) => event.type === "run_started"));
+      assert.ok(
+        sink.events.some(
+          (event) =>
+            event.type === "voice" && event.event.kind === "transcript" && event.event.text === "merhaba",
+        ),
+      );
+      await waitFor(() => sink.events.some((event) => event.type === "finished"));
+      await waitFor(() => host.getState().voice.listening === false);
+    } finally {
+      host.dispose();
+    }
+  }
+
+  // Server startup failure also falls back to legacy STT.
+  {
+    const sink = liveEmitSink();
+    const capture = fakeLiveCapture();
+    const whisper = fakeLiveWhisper({
+      installed: true,
+      readyError: new VoiceError("whisper_start_failed", "Whisper başlatılamadı."),
+    });
+    const legacy = fakeLegacyStt("");
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: null,
+      emit: sink.emit,
+      providerFactory: scriptedFactory('{"action":"done","message":"tamam"}\n'),
+      voice: {
+        createTts: () => fakeLiveTts().engine,
+        createStt: () => legacy.stt,
+        createCapture: () => capture.controller,
+        createWhisper: (options) => {
+          whisper.attach(options);
+          return whisper.service;
+        },
+      },
+    });
+    try {
+      configureLiveHost(host);
+      assert.deepEqual(host.startListening("button"), { ok: true });
+      await waitFor(() => legacy.listenCalls() === 1);
+      assert.equal(capture.starts.length, 0);
+      assert.equal(whisper.installCalls(), 0);
+      assert.equal(whisper.readyCalls(), 1);
+      assert.equal(host.getState().voice.live.active, false);
+      assert.ok(
+        sink.events.some(
+          (event) =>
+            event.type === "voice" &&
+            event.event.kind === "error" &&
+            event.event.code === "whisper_start_failed",
+        ),
+      );
+      await waitFor(() => host.getState().voice.listening === false);
+    } finally {
+      host.dispose();
+    }
+  }
+
+  // Microphone errors never fall back: the session stops with reason "rejected".
+  {
+    const sink = liveEmitSink();
+    const capture = fakeLiveCapture();
+    const whisper = fakeLiveWhisper({ installed: true });
+    let sttFactoryCalls = 0;
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: null,
+      emit: sink.emit,
+      providerFactory: scriptedFactory('{"action":"done","message":"tamam"}\n'),
+      voice: {
+        createTts: () => fakeLiveTts().engine,
+        createStt: () => {
+          sttFactoryCalls++;
+          return fakeLegacyStt("x").stt;
+        },
+        createCapture: () => capture.controller,
+        createWhisper: (options) => {
+          whisper.attach(options);
+          return whisper.service;
+        },
+      },
+    });
+    try {
+      configureLiveHost(host);
+      assert.deepEqual(host.startListening("button"), { ok: true });
+      await waitFor(() => capture.starts.length === 1);
+      host.handleVoiceCaptureEvent({ type: "error", code: "mic_denied", message: "Mikrofon izni reddedildi." });
+      await waitFor(() =>
+        sink.events.some(
+          (event) => event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "rejected",
+        ),
+      );
+      assert.equal(sttFactoryCalls, 0);
+      assert.equal(host.getState().voice.live.active, false);
+      assert.equal(host.getState().voice.live.phase, "off");
+      assert.equal(host.getState().voice.stt.error, "Mikrofon izni reddedildi.");
+      assert.ok(
+        sink.events.some(
+          (event) =>
+            event.type === "voice" && event.event.kind === "error" && event.event.code === "mic_denied",
+        ),
+      );
+
+      // An asynchronous capture error after start stops the live session too.
+      sink.events.length = 0;
+      assert.deepEqual(host.startListening("button"), { ok: true });
+      await waitFor(() => capture.starts.length === 2);
+      host.handleVoiceCaptureEvent({ type: "started" });
+      await waitFor(() => host.getState().voice.live.phase === "listening");
+      host.handleVoiceCaptureEvent({ type: "error", code: "mic_busy", message: "Mikrofon meşgul." });
+      await waitFor(() => host.getState().voice.live.active === false);
+      assert.equal(sttFactoryCalls, 0);
+      assert.equal(host.getState().voice.live.phase, "off");
+      assert.ok(capture.stops() >= 1);
+      assert.ok(
+        sink.events.some(
+          (event) =>
+            event.type === "voice" && event.event.kind === "error" && event.event.code === "mic_busy",
+        ),
+      );
+      assert.ok(
+        sink.events.some(
+          (event) =>
+            event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "rejected",
+        ),
+      );
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
+test("host: live voice gates ambient speech behind wake word and honours follow-up window", async () => {
+  const sink = liveEmitSink();
+  const capture = fakeLiveCapture();
+  const whisper = fakeLiveWhisper({ installed: true });
+  const tts = fakeLiveTts();
+  let clock = 1_000_000;
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    now: () => clock,
+    emit: sink.emit,
+    providerFactory: scriptedFactory('{"action":"done","message":"tamam"}\n'),
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      createWhisper: (options) => {
+        whisper.attach(options);
+        return whisper.service;
+      },
+    },
+  });
+  try {
+    configureLiveHost(host, { pushToTalk: false, wakeWord: "skyfall", followUpMs: 5000 });
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    await waitFor(() => capture.starts.length === 1);
+    host.handleVoiceCaptureEvent({ type: "started" });
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+
+    const say = (text: string) => {
+      whisper.setText(text);
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 800, reason: "silence" });
+    };
+    const waitIdle = async () => {
+      await waitFor(
+        () =>
+          host.getState().voice.live.phase === "listening" &&
+          !host.getState().agent.running &&
+          !host.getState().voice.speaking,
+      );
+    };
+
+    await say("hava güzel");
+    await waitFor(() =>
+      sink.events.some(
+        (event) => event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "wake_word",
+      ),
+    );
+    assert.equal(sink.events.some((event) => event.type === "run_started"), false);
+    assert.equal(JSON.stringify(sink.events).includes("hava güzel"), false);
+    await waitIdle();
+
+    await say("skyfall kaydet");
+    await waitFor(() => sink.events.some((event) => event.type === "finished"));
+    await waitIdle();
+    const wakeTranscript = sink.events.find(
+      (event) => event.type === "voice" && event.event.kind === "transcript",
+    );
+    assert.ok(wakeTranscript && wakeTranscript.type === "voice" && wakeTranscript.event.kind === "transcript");
+    assert.equal(wakeTranscript.event.text, "kaydet");
+    assert.equal(wakeTranscript.event.wake, true);
+
+    // Follow-up window: a bare command is accepted without the wake word.
+    clock += 1000;
+    await say("not defterini aç");
+    await waitFor(() =>
+      sink.events.some((event) => event.type === "run_started" && event.task === "not defterini aç"),
+    );
+    await waitIdle();
+
+    // After followUpMs expires, ambient speech is dropped again.
+    clock += 6000;
+    await say("başka şey");
+    await waitFor(
+      () =>
+        sink.events.filter(
+          (event) => event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "wake_word",
+        ).length === 2,
+    );
+    await waitIdle();
+    const runTasks = sink.events.flatMap((event) => (event.type === "run_started" ? [event.task] : []));
+    assert.deepEqual(runTasks, ["kaydet", "not defterini aç"]);
+    const transcripts = sink.events.flatMap((event) =>
+      event.type === "voice" && event.event.kind === "transcript" ? [[event.event.text, event.event.wake]] : [],
+    );
+    assert.deepEqual(transcripts, [
+      ["kaydet", true],
+      ["not defterini aç", false],
+    ]);
+    assert.equal(JSON.stringify(sink.events).includes("başka şey"), false);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: live voice barge-in stops TTS and cancels an active run; barge-in off ignores speech during output", async () => {
+  // Barge-in enabled.
+  {
+    const sink = liveEmitSink();
+    const capture = fakeLiveCapture();
+    const whisper = fakeLiveWhisper({ installed: true });
+    const tts = fakeLiveTts({ hold: true });
+    let prompts = 0;
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: null,
+      emit: sink.emit,
+      providerFactory: (input) => ({
+        id: input.id,
+        model: input.profile.model,
+        supportsVision: input.profile.vision,
+        async *stream(prompt) {
+          prompts++;
+          if (prompts === 1) {
+            await new Promise<void>((resolve) => {
+              if (prompt.signal?.aborted) resolve();
+              else prompt.signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+            return;
+          }
+          yield '{"action":"done","message":"ikinci tamam"}\n';
+        },
+      }),
+      voice: {
+        createTts: () => tts.engine,
+        createCapture: () => capture.controller,
+        createWhisper: (options) => {
+          whisper.attach(options);
+          return whisper.service;
+        },
+      },
+    });
+    try {
+      configureLiveHost(host, { bargeIn: true });
+      assert.deepEqual(host.startListening("button"), { ok: true });
+      await waitFor(() => capture.starts.length === 1);
+      host.handleVoiceCaptureEvent({ type: "started" });
+      await waitFor(() => host.getState().voice.live.phase === "listening");
+
+      whisper.setText("ilk görev");
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 900, reason: "silence" });
+      await waitFor(() => host.getState().agent.running === true);
+      await waitFor(() => sink.events.some((event) => event.type === "run_started"));
+
+      // Speaking over a running task cancels it and moves to hearing.
+      host.handleVoiceCaptureEvent({ type: "speech_start" });
+      await waitFor(() =>
+        sink.events.some((event) => event.type === "voice" && event.event.kind === "barge_in"),
+      );
+      assert.equal(host.getState().voice.live.phase, "hearing");
+      await waitFor(() => sink.events.some((event) => event.type === "finished" && event.status === "aborted"));
+      await waitFor(() => host.getState().agent.running === false);
+      assert.equal(capture.tts.at(-1), false);
+
+      // The next utterance runs the fresh command and speaks its reply.
+      whisper.setText("ikinci görev");
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 900, reason: "silence" });
+      await waitFor(() =>
+        sink.events.some((event) => event.type === "run_started" && event.task === "ikinci görev"),
+      );
+      await waitFor(() => tts.spoken.includes("ikinci tamam"));
+      await waitFor(() => host.getState().voice.live.phase === "speaking");
+      assert.equal(host.getState().voice.speaking, true);
+      assert.equal(tts.pendingCount() >= 1, true);
+
+      // Speaking while TTS plays stops the speech and returns to hearing.
+      host.handleVoiceCaptureEvent({ type: "speech_start" });
+      await waitFor(() => host.getState().voice.live.phase === "hearing");
+      assert.ok(tts.stops() >= 1);
+      assert.equal(host.getState().voice.speaking, false);
+      assert.equal(capture.tts.at(-1), false);
+      const bargeEvents = sink.events.filter(
+        (event) => event.type === "voice" && event.event.kind === "barge_in",
+      );
+      assert.equal(bargeEvents.length, 2);
+      await waitFor(() => host.getState().agent.running === false);
+    } finally {
+      host.dispose();
+    }
+  }
+
+  // Barge-in disabled: speech and utterances during output are ignored.
+  {
+    const sink = liveEmitSink();
+    const capture = fakeLiveCapture();
+    const whisper = fakeLiveWhisper({ installed: true, texts: ["merhaba"] });
+    const tts = fakeLiveTts({ hold: true });
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: null,
+      emit: sink.emit,
+      providerFactory: scriptedFactory('{"action":"say","text":"bekle"}\n{"action":"done","message":"bitti"}\n'),
+      voice: {
+        createTts: () => tts.engine,
+        createCapture: () => capture.controller,
+        createWhisper: (options) => {
+          whisper.attach(options);
+          return whisper.service;
+        },
+      },
+    });
+    try {
+      configureLiveHost(host, { bargeIn: false });
+      assert.deepEqual(host.startListening("button"), { ok: true });
+      await waitFor(() => capture.starts.length === 1);
+      assert.equal(capture.starts[0]?.bargeIn, false);
+      host.handleVoiceCaptureEvent({ type: "started" });
+      await waitFor(() => host.getState().voice.live.phase === "listening");
+
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 900, reason: "silence" });
+      await waitFor(() => tts.spoken.includes("bekle"));
+      await waitFor(() => sink.events.some((event) => event.type === "finished"));
+      await waitFor(() => tts.spoken.includes("bitti"));
+      assert.equal(tts.pendingCount(), 2);
+      await waitFor(() => host.getState().voice.live.phase === "speaking");
+      const transcribeBefore = whisper.transcribeCalls.length;
+
+      host.handleVoiceCaptureEvent({ type: "speech_start" });
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 500, reason: "silence" });
+      host.handleVoiceCaptureEvent({ type: "partial", wavBase64: LIVE_WAV, durationMs: 200 });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(whisper.transcribeCalls.length, transcribeBefore);
+      assert.equal(host.getState().voice.live.phase, "speaking");
+      assert.equal(tts.stops(), 0);
+      assert.equal(
+        sink.events.some((event) => event.type === "voice" && event.event.kind === "barge_in"),
+        false,
+      );
+      assert.equal(capture.tts.includes(true), true);
+
+      tts.finishNext();
+      tts.finishNext();
+      await waitFor(() => host.getState().voice.live.phase === "listening");
+      assert.equal(host.getState().voice.speaking, false);
+      assert.equal(capture.tts.at(-1), false);
+
+      // After output ends, speech_start moves to hearing with no barge-in side effects.
+      host.handleVoiceCaptureEvent({ type: "speech_start" });
+      await waitFor(() => host.getState().voice.live.phase === "hearing");
+      assert.equal(tts.stops(), 0);
+      assert.equal(
+        sink.events.some((event) => event.type === "voice" && event.event.kind === "barge_in"),
+        false,
+      );
+      assert.equal(capture.tts.at(-1), false);
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
+test("host: live voice summary, config updates, manual whisper install and disposal", async () => {
+  const sink = liveEmitSink();
+  const capture = fakeLiveCapture();
+  const whisper = fakeLiveWhisper({ installed: false });
+  const tts = fakeLiveTts();
+  const legacy = fakeLegacyStt("");
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    emit: sink.emit,
+    providerFactory: scriptedFactory('{"action":"done","message":"tamam"}\n'),
+    voice: {
+      createTts: () => tts.engine,
+      createStt: () => legacy.stt,
+      createCapture: () => capture.controller,
+      createWhisper: (options) => {
+        whisper.attach(options);
+        return whisper.service;
+      },
+    },
+  });
+
+  const initial = host.getState().voice;
+  assert.equal(initial.liveMode, true);
+  assert.equal(initial.bargeIn, true);
+  assert.equal(initial.effects, true);
+  assert.equal(initial.ttsVoice, "");
+  assert.equal(initial.live.available, true);
+  assert.equal(initial.live.active, false);
+  assert.equal(initial.whisper.installed, false);
+  assert.equal(initial.whisper.model, "base");
+  assert.equal(initial.whisper.engine, "whisper.cpp");
+
+  configureLiveHost(host, {
+    pushToTalk: true,
+    bargeIn: true,
+    effects: false,
+    livePartials: false,
+    silenceMs: 600,
+    ttsVoice: "Microsoft Zira Desktop",
+    followUpMs: 3000,
+  });
+  const tuned = host.getState().voice;
+  assert.equal(tuned.ttsVoice, "Microsoft Zira Desktop");
+  assert.equal(tuned.effects, false);
+  assert.equal(tuned.bargeIn, true);
+
+  // Manual install works before live start and reports through the summary.
+  assert.deepEqual(await host.listTtsVoices(), []);
+  assert.deepEqual(await host.installWhisper(), { ok: true });
+  assert.equal(whisper.installCalls(), 1);
+  const installedState = host.getState().voice;
+  assert.equal(installedState.whisper.installed, true);
+  assert.equal(installedState.whisper.model, "base");
+
+  assert.deepEqual(host.startListening("button"), { ok: true });
+  await waitFor(() => capture.starts.length === 1);
+  assert.deepEqual(capture.starts[0], {
+    silenceMs: 600,
+    minSpeechMs: 250,
+    maxUtteranceMs: 15000,
+    partials: false,
+    partialIntervalMs: 850,
+    bargeIn: true,
+    effects: false,
+  });
+  host.handleVoiceCaptureEvent({ type: "started" });
+  await waitFor(() => host.getState().voice.live.phase === "listening");
+
+  // Live timing changes are pushed into the running capture without stopping.
+  let updated = host.updateConfig({
+    voice: {
+      silenceMs: 700,
+      effects: true,
+      bargeIn: false,
+      livePartials: true,
+      maxUtteranceMs: 20000,
+      minSpeechMs: 300,
+    },
+  });
+  assert.equal(updated.ok, true);
+  assert.equal(capture.updates.length, 1);
+  assert.deepEqual(capture.updates[0], {
+    silenceMs: 700,
+    minSpeechMs: 300,
+    maxUtteranceMs: 20000,
+    partials: true,
+    partialIntervalMs: 850,
+    bargeIn: false,
+    effects: true,
+  });
+  assert.equal(host.getState().voice.live.active, true);
+  assert.equal(host.getState().voice.bargeIn, false);
+  assert.equal(host.getState().voice.effects, true);
+
+  // Whisper thread changes reconfigure the local service.
+  updated = host.updateConfig({ voice: { whisperThreads: 8 } });
+  assert.equal(updated.ok, true);
+  await waitFor(() => whisper.configureCalls.length === 1);
+  assert.deepEqual(whisper.configureCalls[0], { threads: 8 });
+
+  // Turning live mode off stops the live session and returns to legacy STT.
+  updated = host.updateConfig({ voice: { liveMode: false } });
+  assert.equal(updated.ok, true);
+  await waitFor(() => host.getState().voice.live.active === false);
+  assert.ok(capture.stops() >= 1);
+  assert.equal(host.getState().voice.live.phase, "off");
+  assert.equal(host.getState().voice.live.available, false);
+  assert.equal(host.getState().voice.liveMode, false);
+  assert.ok(
+    sink.events.some(
+      (event) => event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "stopped",
+    ),
+  );
+  assert.deepEqual(host.startListening("button"), { ok: true });
+  await waitFor(() => legacy.listenCalls() === 1);
+  assert.equal(capture.starts.length, 1);
+  assert.equal(host.getState().voice.live.active, false);
+  await waitFor(() => host.getState().voice.listening === false);
+
+  // Disposing stops capture and disposes the whisper service.
+  updated = host.updateConfig({ voice: { liveMode: true } });
+  assert.equal(updated.ok, true);
+  assert.deepEqual(host.startListening("button"), { ok: true });
+  await waitFor(() => capture.starts.length === 2);
+  host.handleVoiceCaptureEvent({ type: "started" });
+  await waitFor(() => host.getState().voice.live.phase === "listening");
+  host.dispose();
+  assert.ok(capture.stops() >= 2);
+  assert.ok(whisper.disposeCalls() >= 1);
+  const afterDispose = host.getState().voice;
+  assert.equal(afterDispose.live.active, false);
+  assert.equal(afterDispose.live.phase, "off");
+  assert.deepEqual(host.startListening("button"), {
+    ok: false,
+    code: "disposed",
+    message: "Skyfall kapanıyor.",
+  });
+  assert.equal((await host.installWhisper()).ok, false);
+  assert.deepEqual(await host.listTtsVoices(), []);
 });

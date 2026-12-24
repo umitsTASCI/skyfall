@@ -9,10 +9,14 @@ import {
   tabMinLevel,
   type ConfigLevel,
 } from "./config-ux.ts";
+import { VoiceAudioEngine, type VoiceAudioSettings } from "./audio.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
 type VoiceEvent = Extract<AgentEventView, { type: "voice" }>["event"];
+type VoicePhase = import("../bridge.ts").VoicePhase;
+type VoiceCaptureCommand = import("../bridge.ts").VoiceCaptureCommand;
+type TtsVoiceInfo = import("../../voice/tts.ts").TtsVoiceInfo;
 type HelperSummary = import("../bridge.ts").HelperSummary;
 type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
 type ProviderSummary = import("../bridge.ts").ProviderSummary;
@@ -66,6 +70,12 @@ const composerError = byId<HTMLDivElement>("composer-error");
 const runButton = byId<HTMLButtonElement>("run-button");
 const micButton = byId<HTMLButtonElement>("mic-button");
 const sessionStatus = byId<HTMLSpanElement>("session-status");
+const voiceLive = byId<HTMLDivElement>("voice-live");
+const voicePhase = byId<HTMLSpanElement>("voice-phase");
+const voiceModeTag = byId<HTMLSpanElement>("voice-mode-tag");
+const voicePartial = byId<HTMLSpanElement>("voice-partial");
+const voiceWhisper = byId<HTMLSpanElement>("voice-whisper");
+const voiceWhisperBar = byId<HTMLProgressElement>("voice-whisper-bar");
 const clearLogButton = byId<HTMLButtonElement>("clear-log-button");
 const activity = byId<HTMLDivElement>("activity");
 const activityEmpty = byId<HTMLDivElement>("activity-empty");
@@ -233,6 +243,13 @@ let lastCommand = "";
 let paletteActions: PaletteAction[] = [];
 let paletteItems: PaletteItem[] = [];
 let paletteSelectedIndex = 0;
+let liveCaption = "";
+let voiceNotice: { text: string; tone: "ok" | "error" } | null = null;
+let whisperInstallBusy = false;
+let ttsVoices: TtsVoiceInfo[] | null = null;
+let ttsVoicesBusy = false;
+let voiceAudioEngine: VoiceAudioEngine | null = null;
+let smoothedVoiceLevel = 0;
 
 const ONBOARDING_STEPS = [
   {
@@ -477,6 +494,62 @@ function showComposerError(message: string | null): void {
   composerError.textContent = message;
 }
 
+function livePhaseLabel(phase: VoicePhase): string {
+  switch (phase) {
+    case "starting":
+      return "Hazırlanıyor…";
+    case "listening":
+      return "Dinliyor — konuşabilirsiniz";
+    case "hearing":
+      return "Sizi duyuyorum…";
+    case "thinking":
+      return "Düşünüyor…";
+    case "speaking":
+      return "Yanıtlıyor…";
+    case "error":
+      return "Ses hatası";
+    default:
+      return "Canlı ses kapalı";
+  }
+}
+
+function livePhaseShort(phase: VoicePhase): string {
+  switch (phase) {
+    case "starting":
+      return "HAZIRLANIYOR";
+    case "listening":
+    case "hearing":
+      return "DİNLİYOR";
+    case "thinking":
+      return "DÜŞÜNÜYOR";
+    case "speaking":
+      return "KONUŞUYOR";
+    default:
+      return "HAZIR";
+  }
+}
+
+function whisperSetupText(whisper: HostState["voice"]["whisper"]): { text: string; active: boolean } {
+  const step = whisper.step === "engine" ? "motor" : whisper.step === "model" ? "model" : "hazırlık";
+  switch (whisper.phase) {
+    case "downloading":
+      return {
+        text: `Yerel Whisper indiriliyor · ${step} · %${Math.round(whisper.percent)}`,
+        active: true,
+      };
+    case "verifying":
+      return { text: "Yerel Whisper doğrulanıyor (SHA-256)…", active: true };
+    case "extracting":
+      return { text: "Yerel Whisper açılıyor…", active: true };
+    case "starting":
+      return { text: "Yerel Whisper başlatılıyor…", active: true };
+    case "error":
+      return { text: `Whisper hazır değil: ${whisper.error ?? "bilinmeyen hata"}`, active: false };
+    default:
+      return { text: "", active: false };
+  }
+}
+
 function renderComposer(): void {
   if (!state) return;
   const blockers = computeBlockers();
@@ -490,22 +563,149 @@ function renderComposer(): void {
   runButton.className = busy ? "btn btn-danger" : "btn btn-primary";
 
   const voice = state.voice;
+  const live = voice.live;
+  const phase: VoicePhase = live.active ? live.phase : voice.listening ? "listening" : "off";
+  document.documentElement.dataset.voicePhase = phase;
+  if (phase === "off") {
+    smoothedVoiceLevel = 0;
+    document.documentElement.style.setProperty("--voice-level", "0");
+  }
+
   micButton.disabled = !voice.enabled || voice.stt.mode === "off";
-  micButton.className = voice.listening ? "btn btn-ghost btn-listening" : "btn btn-ghost";
+  micButton.className = voice.listening
+    ? live.active
+      ? "btn btn-ghost btn-listening btn-live"
+      : "btn btn-ghost btn-listening"
+    : "btn btn-ghost";
   micButton.setAttribute("aria-pressed", String(voice.listening));
-  micButton.textContent = voice.listening ? "Dinliyorum…" : "Sesli komut";
+  let micLabel = "Sesli komut";
+  if (voice.listening) {
+    if (live.active) {
+      switch (live.phase) {
+        case "starting":
+          micLabel = "Hazırlanıyor…";
+          break;
+        case "thinking":
+          micLabel = "Düşünüyor…";
+          break;
+        case "speaking":
+          micLabel = "Konuşuyor…";
+          break;
+        default:
+          micLabel = "Dinliyorum…";
+      }
+    } else {
+      micLabel = "Dinliyorum…";
+    }
+  }
+  micButton.textContent = micLabel;
   micButton.title = !voice.enabled
     ? "Sesli komut kapalı (Ayarlar → Ses)"
     : voice.stt.mode === "off"
       ? "Konuşma tanıma kapalı (Ayarlar → Ses)"
       : voice.stt.mode === "provider"
-        ? "Sağlayıcı konuşma tanıma bağlı değil; yerel Windows tanımayı seçin"
+        ? "Sağlayıcı konuşma tanıma bağlı değil; yerel Whisper'ı seçin"
         : voice.listening
-          ? "Dinlemeyi durdur"
+          ? live.active
+            ? "Canlı dinlemeyi durdur"
+            : "Dinlemeyi durdur"
           : `Sesli komut başlat · ${voice.hotkey}`;
 
+  // Live voice bar: phase, waveform (level driven from host IPC), partial
+  // caption and local Whisper setup progress.
+  voiceLive.hidden = !live.active;
+  if (live.active) {
+    voicePhase.textContent = livePhaseLabel(live.phase);
+    voiceModeTag.textContent = "CANLI";
+    const caption = liveCaption.trim();
+    voicePartial.hidden = caption.length === 0;
+    voicePartial.textContent = caption;
+    const whisper = whisperSetupText(voice.whisper);
+    voiceWhisper.hidden = whisper.text.length === 0;
+    voiceWhisper.textContent = whisper.text;
+    voiceWhisperBar.hidden = !whisper.active;
+    if (whisper.active) {
+      voiceWhisperBar.value = Math.max(0, Math.min(100, voice.whisper.percent));
+    }
+  }
+
   taskInput.disabled = busy;
-  sessionStatus.textContent = busy ? "ÇALIŞIYOR" : voice.listening ? "DİNLİYOR" : "HAZIR";
+  sessionStatus.textContent = busy
+    ? "ÇALIŞIYOR"
+    : live.active
+      ? livePhaseShort(live.phase)
+      : voice.listening
+        ? "DİNLİYOR"
+        : "HAZIR";
+}
+
+function applyVoiceLevel(level: { rms: number; peak: number; speaking: boolean }): void {
+  const rms = Number.isFinite(level.rms) ? Math.max(0, level.rms) : 0;
+  const target = Math.min(1, Math.sqrt(rms * 5));
+  smoothedVoiceLevel =
+    target > smoothedVoiceLevel
+      ? target
+      : smoothedVoiceLevel * 0.8 + target * 0.2;
+  document.documentElement.style.setProperty("--voice-level", smoothedVoiceLevel.toFixed(3));
+}
+
+function ensureVoiceAudioEngine(): VoiceAudioEngine {
+  if (voiceAudioEngine) return voiceAudioEngine;
+  voiceAudioEngine = new VoiceAudioEngine({
+    onLevel: (level) => {
+      skyfall.sendVoiceCaptureEvent({ type: "level", rms: level.rms, peak: level.peak, speaking: level.speaking });
+    },
+    onSpeechStart: () => {
+      skyfall.sendVoiceCaptureEvent({ type: "speech_start" });
+    },
+    onPartial: (wavBase64, durationMs) => {
+      skyfall.sendVoiceCaptureEvent({ type: "partial", wavBase64, durationMs });
+    },
+    onUtterance: (wavBase64, durationMs, reason) => {
+      skyfall.sendVoiceCaptureEvent({ type: "utterance", wavBase64, durationMs, reason });
+    },
+    onError: (code, message) => {
+      skyfall.sendVoiceCaptureEvent({ type: "error", code, message });
+    },
+    onStopped: () => {
+      skyfall.sendVoiceCaptureEvent({ type: "stopped" });
+    },
+  });
+  return voiceAudioEngine;
+}
+
+function handleVoiceCaptureCommand(command: VoiceCaptureCommand): void {
+  const engine = ensureVoiceAudioEngine();
+  switch (command.op) {
+    case "start": {
+      const settings: VoiceAudioSettings = command.settings;
+      void engine.start(settings).then(
+        () => {
+          skyfall.sendVoiceCaptureEvent({ type: "started" });
+        },
+        (error: unknown) => {
+          const code =
+            typeof (error as { code?: unknown } | null)?.code === "string"
+              ? String((error as { code: string }).code)
+              : "mic_failed";
+          // A superseded start (stopped or restarted mid-open) is not an error.
+          if (code === "mic_stopped") return;
+          const message = error instanceof Error ? error.message : "Mikrofon açılamadı.";
+          skyfall.sendVoiceCaptureEvent({ type: "error", code, message });
+        },
+      );
+      return;
+    }
+    case "update":
+      engine.updateSettings(command.settings);
+      return;
+    case "stop":
+      engine.stop();
+      return;
+    case "tts":
+      engine.setTtsSpeaking(command.speaking);
+      return;
+  }
 }
 
 async function runTask(): Promise<void> {
@@ -735,6 +935,7 @@ function applyState(next: HostState): void {
   state = next;
   applyTheme();
   busy = next.agent.running;
+  liveCaption = next.voice.live.partial ?? "";
   if (!next.integrations.enabled) {
     // Hide any revealed token as soon as the bridge is disabled.
     integrationTokenReveal = null;
@@ -794,27 +995,50 @@ function voiceStopReasonLabel(reason: Extract<VoiceEvent, { kind: "stopped" }>["
 function handleVoiceEvent(event: VoiceEvent, at: number): void {
   switch (event.kind) {
     case "listening":
+      liveCaption = "";
       appendActivity(
         "info",
-        "Dinleniyor…",
+        event.source === "hotkey"
+          ? "Dinleniyor…"
+          : state?.voice.live.available
+            ? "Canlı ses başlatıldı."
+            : "Dinleniyor…",
         event.source === "hotkey"
           ? `Kısayol: ${state?.config.voice.hotkey ?? ""}`
-          : "Mikrofon düğmesi",
+          : state?.voice.live.available
+            ? "Mikrofon açık; konuşmaya hazır."
+            : "Mikrofon düğmesi",
         at,
       );
       renderComposer();
       return;
     case "stopped":
+      liveCaption = "";
       appendActivity("info", "Dinleme bitti.", voiceStopReasonLabel(event.reason), at);
       renderComposer();
       return;
     case "transcript":
+      liveCaption = "";
       appendActivity(
         "info",
         "Sesli komut",
         `${event.wake ? "uyandırma kelimesiyle · " : ""}${truncate(event.text, 160)}`,
         at,
       );
+      renderComposer();
+      return;
+    case "partial":
+      liveCaption = event.text;
+      renderComposer();
+      return;
+    case "phase":
+      liveCaption = "";
+      renderComposer();
+      return;
+    case "barge_in":
+      liveCaption = "";
+      appendActivity("info", "Söz kesildi.", "Skyfall sustu; yeni komut dinleniyor.", at);
+      renderComposer();
       return;
     case "speech":
       return;
@@ -1288,6 +1512,7 @@ function isEditingSettings(): boolean {
 function clearIntegrationView(): void {
   integrationTokenReveal = null;
   integrationNotice = null;
+  voiceNotice = null;
 }
 
 function openSettings(tab?: string): void {
@@ -2617,14 +2842,49 @@ function buildVisionTab(panel: HTMLElement): void {
 function buildVoiceTab(panel: HTMLElement): void {
   if (!state) return;
   const voice = state.voice;
+  const live = voice.live;
+  const whisper = voice.whisper;
+  const activeLevel = effectiveSettingsLevel();
   const sttStatus = `${voice.stt.backend} · ${voice.stt.mode}${voice.stt.available ? "" : " · kullanılamıyor"}`;
   const ttsStatus = `${voice.tts.backend} · ${voice.tts.mode}${voice.tts.available ? "" : " · kapalı"}`;
+  const liveStatus = !voice.enabled
+    ? "kapalı"
+    : live.active
+      ? `etkin · ${livePhaseLabel(live.phase).replace("…", "")}`
+      : live.available
+        ? "hazır"
+        : !voice.liveMode
+          ? "kapalı (tek seferlik sesli komut)"
+          : voice.stt.mode !== "local_whisper"
+            ? "yerel Whisper seçili değil"
+            : "kullanılamıyor";
+  const whisperProgress = whisperSetupText(whisper);
+  const whisperStatus = whisper.ready
+    ? `hazır · ${whisper.model}`
+    : whisper.installed
+      ? "kurulu · ilk komutta başlatılır"
+      : whisperProgress.text
+        ? whisperProgress.text.replace("Yerel Whisper ", "")
+        : "kurulu değil (ilk canlı oturumda otomatik kurulur)";
+  const mb = (bytes: number) => (Math.max(0, bytes) / 1048576).toFixed(1);
+
   addIntro(
     panel,
-    "Sesli komut ve seslendirme tamamen yerel Windows System.Speech (SAPI) hattıyla çalışır; mikrofon sesi ve metin bu bilgisayardan çıkmaz.",
+    "Canlı ses tüm modellerde çalışır: mikrofon sesi bu bilgisayarda yerel Whisper ile yazıya çevrilir, ajan yanıtı seslendirilir ve mikrofon açık kaldıkça dinleme kesintisiz sürer. Ses ve metin bu bilgisayardan çıkmaz.",
   );
   const statusFields: FieldDef[] = [
-    fInfo("Dinleme", voice.listening ? "dinliyor" : voice.enabled ? "bekliyor" : "kapalı"),
+    fInfo(
+      "Dinleme",
+      live.active
+        ? livePhaseLabel(live.phase).replace("…", "")
+        : voice.listening
+          ? "dinliyor (tek seferlik)"
+          : voice.enabled
+            ? "bekliyor"
+            : "kapalı",
+    ),
+    fInfo("Canlı ses", liveStatus),
+    fInfo("Yerel Whisper", whisperStatus),
     fInfo("Konuşma tanıma motoru", sttStatus),
     fInfo("Seslendirme motoru", voice.speaking ? `${ttsStatus} · konuşuyor` : ttsStatus),
     fInfo(
@@ -2637,10 +2897,113 @@ function buildVoiceTab(panel: HTMLElement): void {
   if (voice.stt.error) statusFields.push(fInfo("STT hatası", voice.stt.error));
   if (voice.tts.error) statusFields.push(fInfo("TTS hatası", voice.tts.error));
   addGroup(panel, "CANLI DURUM", statusFields);
+
+  addGroup(panel, "CANLI SES", [
+    fToggle("Canlı ses modu (sürekli dinleme)", "voice.liveMode", {
+      help: "Tüm modellerde çalışır: konuşmanız yerel Whisper ile yazıya dökülür, ajan yanıtlar, yanıt seslendirilir ve siz durdurana kadar mikrofon açık kalır.",
+    }),
+    fToggle("Mikrofon açıkken efektler", "voice.effects", {
+      help: "Mikrofon açılışında, konuşma algılanınca ve komut gönderilince yumuşak sesli ipuçları; canlı dalga ve ışık geri bildirimi.",
+    }),
+    fToggle("Söz kesme (barge-in)", "voice.bargeIn", {
+      level: "advanced",
+      help: "Skyfall konuşurken siz konuşmaya başlarsanız seslendirme durur, çalışan görev iptal edilir ve yeni komut dinlenir.",
+    }),
+    fToggle("Anlık altyazı (partial)", "voice.livePartials", {
+      level: "advanced",
+      help: "Konuşurken son 5 saniyeden ara metin yakalanır; yazı akışı canlı görünür.",
+    }),
+  ]);
+
+  const whisperGroupNeeded =
+    levelAtLeast(activeLevel, "advanced") ||
+    !whisper.installed ||
+    whisper.phase === "error" ||
+    whisperProgress.active ||
+    whisperInstallBusy ||
+    voiceNotice !== null;
+  if (whisperGroupNeeded) {
+    const whisperGroup = h("section", "settings-group");
+    whisperGroup.dataset.groupTitle = "YEREL WHISPER (STT)";
+    whisperGroup.append(h("div", "settings-group-title", "YEREL WHISPER (STT)"));
+    const field = h("div", "field field-wide");
+    const info = h("div", "field-info");
+    info.append(
+      h("span", "field-label", "Yerel Whisper motoru ve modeli"),
+      h(
+        "span",
+        "field-help",
+        `${whisper.engine} · ${whisper.model} · ${whisperStatus}. Motor ve model indirildikten sonra SHA-256 ile doğrulanır; ses yalnızca 127.0.0.1 üzerindeki yerel sunucuya gider.`,
+      ),
+    );
+    const row = h("div", "key-row config-transfer-row");
+    const installButton = h(
+      "button",
+      "btn btn-sm",
+      whisperInstallBusy
+        ? "Kuruluyor…"
+        : whisper.installed
+          ? "Yeniden kur / onar"
+          : "Yerel Whisper'ı kur",
+    );
+    installButton.type = "button";
+    installButton.id = "voice-whisper-install";
+    installButton.disabled = whisperInstallBusy;
+    installButton.addEventListener("click", () => {
+      if (whisperInstallBusy) return;
+      whisperInstallBusy = true;
+      voiceNotice = null;
+      renderSettingsTab(true);
+      void skyfall
+        .installWhisper()
+        .then((result) => {
+          whisperInstallBusy = false;
+          voiceNotice = result.ok
+            ? { text: "Yerel Whisper hazır.", tone: "ok" }
+            : { text: `Kurulamadı: ${result.message}`, tone: "error" };
+          renderSettingsTab(true);
+        })
+        .catch((error: unknown) => {
+          whisperInstallBusy = false;
+          voiceNotice = {
+            text: error instanceof Error ? error.message : "Yerel Whisper kurulamadı.",
+            tone: "error",
+          };
+          renderSettingsTab(true);
+        });
+    });
+    row.append(installButton);
+    field.append(info, row);
+    if (whisperProgress.active) {
+      const progress = h("progress", "voice-progress") as HTMLProgressElement;
+      progress.max = 100;
+      progress.value = Math.max(0, Math.min(100, whisper.percent));
+      field.append(progress);
+      field.append(
+        h(
+          "p",
+          "tab-note voice-whisper-progress",
+          `${whisperProgress.text} · ${mb(whisper.receivedBytes)} / ${mb(whisper.totalBytes)} MB`,
+        ),
+      );
+    }
+    if (voiceNotice) {
+      field.append(
+        h(
+          "p",
+          `tab-note ${voiceNotice.tone === "error" ? "integration-error" : "integration-ok"}`,
+          voiceNotice.text,
+        ),
+      );
+    }
+    whisperGroup.append(field);
+    panel.append(whisperGroup);
+  }
+
   addGroup(panel, "GİRİŞ", [
     fToggle("Sesli komut etkin", "voice.enabled"),
     fToggle("Bas-konuş", "voice.pushToTalk", {
-      help: "Bas-konuş kapalıyken her komut uyandırma kelimesiyle başlamalıdır.",
+      help: "Bas-konuş kapalıyken her komut uyandırma kelimesiyle başlamalıdır; canlı modda uyandırma sonrası takip penceresi açılır.",
     }),
     fText("Bas-konuş kısayolu", "voice.hotkey", {
       help: "Örn. Ctrl+Shift+Space (Electron hızlandırıcı biçimi).",
@@ -2650,20 +3013,85 @@ function buildVoiceTab(panel: HTMLElement): void {
       "Konuşma tanıma",
       "voice.stt",
       [
-        { value: "local_whisper", label: "Yerel Windows tanıma (System.Speech)" },
+        { value: "local_whisper", label: "Yerel Whisper (whisper.cpp)" },
         { value: "provider", label: "Sağlayıcı (bulut) — bağlı değil" },
         { value: "off", label: "Kapalı" },
       ],
       {
         level: "advanced",
-        help: "Yerel seçenek Windows'un kendi System.Speech tanıyıcısını kullanır; ses buluta gönderilmez.",
+        help: "Yerel Whisper sesi bu bilgisayarda yazar; motor ve model ilk canlı oturumda otomatik indirilir. Ses buluta gönderilmez.",
       },
     ),
-    fText("Yerel Whisper modeli", "voice.localWhisperModel", {
-      level: "expert",
-      help: "Ayrılmış ayar: yerel Whisper motoru eklendiğinde kullanılır (şu an System.Speech).",
-    }),
   ]);
+
+  addGroup(
+    panel,
+    "WHISPER MOTORU",
+    [
+      fSelect(
+        "Yerel Whisper modeli",
+        "voice.localWhisperModel",
+        [{ value: "base", label: "Base · çok dilli · ~60 MB" }],
+        {
+          help: "Yerel STT modeli; ilk canlı oturumda otomatik indirilir ve SHA-256 ile doğrulanır.",
+        },
+      ),
+      fSelect(
+        "Konuşma dili",
+        "voice.language",
+        [
+          { value: "auto", label: "Otomatik algıla" },
+          { value: "tr", label: "Türkçe" },
+          { value: "en", label: "English" },
+        ],
+        { help: "Whisper için dil ipucu; otomatik algılama çok dillidir." },
+      ),
+      fNumber("Whisper iş parçacığı", "voice.whisperThreads", {
+        min: 1,
+        max: 32,
+        step: 1,
+        help: "Yerel çıkarım için CPU iş parçacığı sayısı.",
+      }),
+    ],
+    { level: "advanced" },
+  );
+
+  addGroup(
+    panel,
+    "ZAMANLAMA VE MİKROFON",
+    [
+      fNumber("Sessizlik eşiği", "voice.silenceMs", {
+        min: 300,
+        max: 3000,
+        step: 50,
+        unit: "ms",
+        help: "Konuşma bittikten sonra komutun tamamlanması için beklenen sessizlik süresi.",
+      }),
+      fNumber("En kısa konuşma", "voice.minSpeechMs", {
+        min: 100,
+        max: 1500,
+        step: 50,
+        unit: "ms",
+        help: "Bundan kısa ses parçaları yok sayılır.",
+      }),
+      fNumber("En uzun komut", "voice.maxUtteranceMs", {
+        min: 2000,
+        max: 30000,
+        step: 500,
+        unit: "ms",
+        help: "Tek komutun azami süresi; dolunca kesilip gönderilir.",
+      }),
+      fNumber("Takip penceresi", "voice.followUpMs", {
+        min: 0,
+        max: 120000,
+        step: 1000,
+        unit: "ms",
+        help: "Uyandırma kelimesinden sonra ek komutların uyandırma kelimesi aranmadan kabul edildiği süre.",
+      }),
+    ],
+    { level: "advanced" },
+  );
+
   addGroup(panel, "ÇIKIŞ", [
     fSelect(
       "Seslendirme",
@@ -2675,10 +3103,105 @@ function buildVoiceTab(panel: HTMLElement): void {
       ],
       { help: "Skyfall yanıtları ve 'say' mesajları yerel SAPI sesiyle okunur." },
     ),
+    fText("Seslendirme sesi (SAPI)", "voice.ttsVoice", {
+      level: "advanced",
+      placeholder: "Varsayılan sistem sesi",
+      help: "Kurulu Windows ses adı; boş bırakılırsa sistem varsayılanı kullanılır. Kurulu sesleri aşağıdaki seçiciden görebilirsiniz.",
+    }),
+    fNumber("Konuşma hızı", "voice.ttsRate", {
+      level: "advanced",
+      min: -10,
+      max: 10,
+      step: 1,
+      help: "-10 en yavaş, +10 en hızlı; 0 normal hızdır.",
+    }),
+    fNumber("Ses düzeyi", "voice.ttsVolume", {
+      level: "advanced",
+      min: 0,
+      max: 100,
+      step: 5,
+      unit: "%",
+      help: "Seslendirme çıkış yüzdesi.",
+    }),
   ]);
+
+  if (levelAtLeast(activeLevel, "advanced")) {
+    const pickerGroup = h("section", "settings-group");
+    pickerGroup.dataset.groupTitle = "SES SEÇİCİ";
+    pickerGroup.append(h("div", "settings-group-title", "SES SEÇİCİ"));
+    const field = h("div", "field field-wide");
+    const info = h("div", "field-info");
+    info.append(
+      h("span", "field-label", "Kurulu SAPI sesleri"),
+      h("span", "field-help", "Seslendirme için Windows'ta kurulu seslerden birini seçin."),
+    );
+    const row = h("div", "key-row config-transfer-row");
+    const loadButton = h(
+      "button",
+      "btn btn-sm",
+      ttsVoicesBusy ? "Getiriliyor…" : ttsVoices ? "Yenile" : "Sesleri listele",
+    );
+    loadButton.type = "button";
+    loadButton.id = "voice-voices-load";
+    loadButton.disabled = ttsVoicesBusy;
+    loadButton.addEventListener("click", () => {
+      if (ttsVoicesBusy) return;
+      ttsVoicesBusy = true;
+      voiceNotice = null;
+      renderSettingsTab(true);
+      void skyfall
+        .listTtsVoices()
+        .then((voices) => {
+          ttsVoicesBusy = false;
+          ttsVoices = voices;
+          renderSettingsTab(true);
+        })
+        .catch(() => {
+          ttsVoicesBusy = false;
+          voiceNotice = { text: "Kurulu sesler alınamadı.", tone: "error" };
+          renderSettingsTab(true);
+        });
+    });
+    row.append(loadButton);
+    field.append(info, row);
+    if (ttsVoices) {
+      const choices = h("div", "voice-choices");
+      const defaultChoice = h("button", "btn btn-sm", "Sistem varsayılanı");
+      defaultChoice.type = "button";
+      defaultChoice.setAttribute("aria-pressed", String(!voice.ttsVoice));
+      if (!voice.ttsVoice) defaultChoice.classList.add("btn-primary");
+      defaultChoice.addEventListener("click", () => {
+        voiceNotice = null;
+        void savePatch({ voice: { ttsVoice: "" } });
+      });
+      choices.append(defaultChoice);
+      if (ttsVoices.length === 0) {
+        choices.append(h("span", "field-help", "Kurulu SAPI sesi bulunamadı."));
+      }
+      for (const item of ttsVoices) {
+        const choice = h(
+          "button",
+          "btn btn-sm",
+          `${item.name}${item.culture ? ` · ${item.culture}` : ""}`,
+        );
+        choice.type = "button";
+        choice.setAttribute("aria-pressed", String(voice.ttsVoice === item.name));
+        if (voice.ttsVoice === item.name) choice.classList.add("btn-primary");
+        choice.addEventListener("click", () => {
+          voiceNotice = null;
+          void savePatch({ voice: { ttsVoice: item.name } });
+        });
+        choices.append(choice);
+      }
+      field.append(choices);
+    }
+    pickerGroup.append(field);
+    panel.append(pickerGroup);
+  }
+
   addNote(
     panel,
-    "Uyandırma kelimesi yalnızca bas-konuş kapalıyken zorunludur. Ses bulutla paylaşılmaz; 'Sağlayıcı (bulut)' seçeneği bu sürümde bilinçli olarak kullanılamaz durumdadır.",
+    "Uyandırma kelimesi yalnızca bas-konuş kapalıyken zorunludur; canlı modda uyandırma sonrası takip penceresi boyunca ek komutlar doğrudan dinlenir. Canlı ses tüm metin tabanlı modellerle çalışır; modelin yerel 'live' ses desteği gerekmez. Ses bulutla paylaşılmaz.",
   );
 }
 
@@ -4581,6 +5104,9 @@ async function init(): Promise<void> {
   skyfall.onAgentEvent((event) => handleAgentEvent(event));
   skyfall.onKillSwitch((payload) => showKillBanner(payload.ts));
   skyfall.onOpenSettings((tab) => openSettings(tab));
+  skyfall.onVoiceCaptureCommand((command) => handleVoiceCaptureCommand(command));
+  skyfall.onVoiceLevel((level) => applyVoiceLevel(level));
+  void skyfall.voiceCaptureReady().catch(() => {});
   const initial = await skyfall.getState();
   if (initial) applyState(initial);
   await skyfall.uiReady();

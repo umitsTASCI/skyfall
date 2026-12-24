@@ -1,0 +1,429 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_VOICE_AUDIO_SETTINGS,
+  VoiceAudioEngine,
+  encodeWavBase64,
+  type VoiceAudioCallbacks,
+  type VoiceAudioSettings,
+} from "../src/desktop/renderer/audio.ts";
+
+function decodeBase64(value: string): Buffer {
+  return Buffer.from(value, "base64");
+}
+
+function parseWav(base64: string): {
+  buffer: Buffer;
+  channels: number;
+  sampleRate: number;
+  bits: number;
+  dataSize: number;
+  samples: Int16Array;
+} {
+  const buffer = decodeBase64(base64);
+  assert.equal(buffer.toString("ascii", 0, 4), "RIFF");
+  assert.equal(buffer.toString("ascii", 8, 12), "WAVE");
+  assert.equal(buffer.toString("ascii", 12, 16), "fmt ");
+  assert.equal(buffer.readUInt32LE(16), 16);
+  assert.equal(buffer.readUInt16LE(20), 1);
+  const channels = buffer.readUInt16LE(22);
+  const sampleRate = buffer.readUInt32LE(24);
+  const bits = buffer.readUInt16LE(34);
+  assert.equal(buffer.toString("ascii", 36, 40), "data");
+  const dataSize = buffer.readUInt32LE(40);
+  assert.equal(buffer.readUInt32LE(4), 36 + dataSize);
+  assert.equal(buffer.readUInt32LE(28), sampleRate * channels * (bits / 8));
+  assert.equal(buffer.readUInt16LE(32), channels * (bits / 8));
+  const samples = new Int16Array(
+    buffer.buffer.slice(buffer.byteOffset + 44, buffer.byteOffset + 44 + dataSize),
+  );
+  return { buffer, channels, sampleRate, bits, dataSize, samples };
+}
+
+test("audio: encodeWavBase64 writes a 16 kHz mono PCM16 WAV header and clamps samples", () => {
+  assert.equal(encodeWavBase64([], 48000), "");
+  assert.equal(encodeWavBase64([new Float32Array(0)], 48000), "");
+
+  const wav = encodeWavBase64([new Float32Array([0, 0.5, -0.5, 2, -2])], 16000);
+  const parsed = parseWav(wav);
+  assert.equal(parsed.channels, 1);
+  assert.equal(parsed.sampleRate, 16000);
+  assert.equal(parsed.bits, 16);
+  assert.equal(parsed.buffer.length, 44 + 5 * 2);
+  assert.deepEqual(Array.from(parsed.samples), [0, 16384, -16384, 32767, -32768]);
+
+  // 48 kHz input is downsampled 3:1 to 16 kHz.
+  const loud = new Float32Array(4800).fill(0.25);
+  const quiet = new Float32Array(4800).fill(-0.25);
+  const down = parseWav(encodeWavBase64([loud, quiet], 48000));
+  assert.equal(down.samples.length, 3200);
+  assert.equal(down.samples[0], Math.round(0.25 * 0x7fff));
+  assert.equal(down.samples[down.samples.length - 1], Math.round(-0.25 * 0x8000));
+
+  // Invalid input rates fall back to the 3:1 ratio instead of dividing by zero.
+  const fallback = parseWav(encodeWavBase64([new Float32Array(30).fill(0.1)], 0));
+  assert.equal(fallback.samples.length, 10);
+});
+
+interface FakeProcessor {
+  onaudioprocess: ((event: { inputBuffer: { getChannelData: (channel: number) => Float32Array } }) => void) | null;
+  connect: () => void;
+  disconnect: () => void;
+}
+
+class FakeAudioContext {
+  static instances: FakeAudioContext[] = [];
+  sampleRate = 48000;
+  state = "running";
+  currentTime = 0;
+  destination = {};
+  processors: FakeProcessor[] = [];
+  closed = false;
+  constructor() {
+    FakeAudioContext.instances.push(this);
+  }
+  async resume(): Promise<void> {
+    this.state = "running";
+  }
+  async close(): Promise<void> {
+    this.closed = true;
+  }
+  createMediaStreamSource() {
+    return { connect() {}, disconnect() {} };
+  }
+  createScriptProcessor() {
+    const processor: FakeProcessor = {
+      onaudioprocess: null,
+      connect() {},
+      disconnect() {},
+    };
+    this.processors.push(processor);
+    return processor;
+  }
+  createGain() {
+    return { gain: { value: 0 }, connect() {}, disconnect() {} };
+  }
+}
+
+interface FakeTrack {
+  stopped: boolean;
+  stop: () => void;
+  addEventListener: (type: string, listener: () => void) => void;
+  removeEventListener: (type: string, listener: () => void) => void;
+  emit: (type: string) => void;
+}
+
+function fakeStream(): { stream: MediaStream; track: FakeTrack } {
+  const listeners = new Map<string, Set<() => void>>();
+  const track: FakeTrack = {
+    stopped: false,
+    stop() {
+      track.stopped = true;
+    },
+    addEventListener(type, listener) {
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type, listener) {
+      listeners.get(type)?.delete(listener);
+    },
+    emit(type) {
+      for (const listener of [...(listeners.get(type) ?? [])]) listener();
+    },
+  };
+  const stream = {
+    getTracks: () => [track],
+    getAudioTracks: () => [track],
+  } as unknown as MediaStream;
+  return { stream, track };
+}
+
+function installBrowserFakes(
+  getUserMedia: (constraints: unknown) => Promise<MediaStream>,
+): () => void {
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "window", {
+    value: { AudioContext: FakeAudioContext },
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    value: { mediaDevices: { getUserMedia } },
+    configurable: true,
+    writable: true,
+  });
+  return () => {
+    if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
+    else delete (globalThis as { window?: unknown }).window;
+    if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
+    else delete (globalThis as { navigator?: unknown }).navigator;
+  };
+}
+
+function makeRecorder(): {
+  callbacks: VoiceAudioCallbacks;
+  events: string[];
+  levels: Array<{ rms: number; peak: number; speaking: boolean }>;
+  partials: Array<{ wav: string; durationMs: number }>;
+  utterances: Array<{ wav: string; durationMs: number; reason: string }>;
+  errors: Array<{ code: string; message: string }>;
+} {
+  const events: string[] = [];
+  const levels: Array<{ rms: number; peak: number; speaking: boolean }> = [];
+  const partials: Array<{ wav: string; durationMs: number }> = [];
+  const utterances: Array<{ wav: string; durationMs: number; reason: string }> = [];
+  const errors: Array<{ code: string; message: string }> = [];
+  const callbacks: VoiceAudioCallbacks = {
+    onLevel(level) {
+      levels.push(level);
+    },
+    onSpeechStart() {
+      events.push("speech_start");
+    },
+    onPartial(wav, durationMs) {
+      partials.push({ wav, durationMs });
+    },
+    onUtterance(wav, durationMs, reason) {
+      utterances.push({ wav, durationMs, reason });
+    },
+    onError(code, message) {
+      errors.push({ code, message });
+    },
+    onStopped() {
+      events.push("stopped");
+    },
+  };
+  return { callbacks, events, levels, partials, utterances, errors };
+}
+
+const TEST_SETTINGS: VoiceAudioSettings = {
+  ...DEFAULT_VOICE_AUDIO_SETTINGS,
+  effects: false,
+  silenceMs: 80,
+  minSpeechMs: 50,
+  partials: false,
+};
+
+function feedChunk(engineContext: FakeAudioContext, amplitude: number): void {
+  const processor = engineContext.processors.at(-1);
+  assert.ok(processor?.onaudioprocess, "audio processor callback is installed");
+  const chunk = new Float32Array(2048).fill(amplitude);
+  processor.onaudioprocess({ inputBuffer: { getChannelData: () => chunk } });
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test("audio: getUserMedia failures map to distinct mic error codes", async () => {
+  const cases: Array<[Error, string]> = [
+    [new DOMException("denied", "NotAllowedError"), "mic_denied"],
+    [new DOMException("missing", "NotFoundError"), "mic_not_found"],
+    [new DOMException("busy", "NotReadableError"), "mic_busy"],
+    [new Error("boom"), "mic_failed"],
+  ];
+  for (const [error, expectedCode] of cases) {
+    const restore = installBrowserFakes(async () => {
+      throw error;
+    });
+    try {
+      const recorder = makeRecorder();
+      const engine = new VoiceAudioEngine(recorder.callbacks);
+      await assert.rejects(
+        engine.start(TEST_SETTINGS),
+        (thrown: unknown) => (thrown as { code?: string }).code === expectedCode,
+      );
+      assert.equal(engine.isActive, false);
+      assert.equal(engine.isSpeaking, false);
+    } finally {
+      restore();
+    }
+  }
+});
+
+test("audio: stop() supersedes an in-flight start and releases the late stream", async () => {
+  let resolveStream: ((stream: MediaStream) => void) | null = null;
+  const { stream, track } = fakeStream();
+  const constraints: unknown[] = [];
+  const restore = installBrowserFakes((input) => {
+    constraints.push(input);
+    return new Promise<MediaStream>((resolve) => {
+      resolveStream = resolve;
+    });
+  });
+  try {
+    const recorder = makeRecorder();
+    const engine = new VoiceAudioEngine(recorder.callbacks);
+    const pending = engine.start({ ...TEST_SETTINGS, bargeIn: false, silenceMs: 900 });
+    await wait(5);
+    assert.deepEqual(constraints, [
+      {
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+        video: false,
+      },
+    ]);
+    engine.stop();
+    assert.ok(resolveStream);
+    resolveStream(stream);
+    await assert.rejects(
+      pending,
+      (thrown: unknown) => (thrown as { code?: string }).code === "mic_stopped",
+    );
+    assert.equal(track.stopped, true);
+    assert.equal(engine.isActive, false);
+    assert.equal(eventsStopped(recorder.events), false);
+  } finally {
+    restore();
+  }
+});
+
+function eventsStopped(events: string[]): boolean {
+  return events.includes("stopped");
+}
+
+test("audio: live capture detects speech, emits levels, partials and a silence utterance", async () => {
+  const { stream, track } = fakeStream();
+  const restore = installBrowserFakes(async () => stream);
+  try {
+    FakeAudioContext.instances = [];
+    const recorder = makeRecorder();
+    const engine = new VoiceAudioEngine(recorder.callbacks);
+    const settings: VoiceAudioSettings = {
+      ...TEST_SETTINGS,
+      partials: true,
+      partialIntervalMs: 10,
+      silenceMs: 80,
+    };
+    await engine.start(settings);
+    assert.equal(engine.isActive, true);
+    const ctx = FakeAudioContext.instances.at(-1);
+    assert.ok(ctx);
+    assert.equal(ctx.sampleRate, 48000);
+
+    // Ambient noise below the threshold keeps the VAD idle.
+    feedChunk(ctx, 0.0005);
+    feedChunk(ctx, 0.0005);
+    assert.equal(engine.isSpeaking, false);
+    assert.deepEqual(recorder.events, []);
+
+    // Speech crosses the adaptive threshold after two above-threshold chunks.
+    feedChunk(ctx, 0.02);
+    assert.equal(engine.isSpeaking, false);
+    feedChunk(ctx, 0.02);
+    assert.equal(engine.isSpeaking, true);
+    assert.deepEqual(recorder.events, ["speech_start"]);
+
+    // Level reports are throttled; waiting past the interval produces one.
+    const levelsBefore = recorder.levels.length;
+    await wait(55);
+    feedChunk(ctx, 0.06);
+    assert.ok(recorder.levels.length > levelsBefore);
+    const lastLevel = recorder.levels.at(-1);
+    assert.ok(lastLevel && lastLevel.speaking === true && lastLevel.rms > 0.05 && lastLevel.peak > 0.05);
+
+    // After 420 ms a partial caption is encoded from the utterance tail.
+    await wait(430);
+    feedChunk(ctx, 0.06);
+    assert.equal(recorder.partials.length, 1);
+    const partial = recorder.partials[0]!;
+    assert.ok(partial.durationMs >= 420);
+    const partialWav = parseWav(partial.wav);
+    assert.equal(partialWav.sampleRate, 16000);
+    assert.equal(partialWav.channels, 1);
+    assert.ok(partialWav.samples.length > 0);
+
+    // Silence past silenceMs finalizes the utterance with silence reason.
+    await wait(90);
+    feedChunk(ctx, 0.0004);
+    assert.equal(engine.isSpeaking, false);
+    assert.equal(recorder.utterances.length, 1);
+    const utterance = recorder.utterances[0]!;
+    assert.equal(utterance.reason, "silence");
+    assert.ok(utterance.durationMs >= 500);
+    const finalWav = parseWav(utterance.wav);
+    assert.equal(finalWav.sampleRate, 16000);
+    assert.ok(finalWav.samples.length > partialWav.samples.length);
+    // Utterance WAV stays under the host's 4 MB base64/IPC budget.
+    assert.ok(Buffer.byteLength(utterance.wav, "base64") < 4 * 1024 * 1024);
+
+    // Very short blips below minSpeechMs are discarded.
+    engine.updateSettings({ ...settings, minSpeechMs: 600 });
+    feedChunk(ctx, 0.08);
+    feedChunk(ctx, 0.08);
+    assert.equal(engine.isSpeaking, true);
+    await wait(85);
+    feedChunk(ctx, 0.0004);
+    assert.equal(engine.isSpeaking, false);
+    assert.equal(recorder.utterances.length, 1);
+
+    // Track ending stops capture and reports it once.
+    track.emit("ended");
+    assert.equal(engine.isActive, false);
+    assert.deepEqual(recorder.events, ["speech_start", "speech_start", "stopped"]);
+    assert.equal(track.stopped, true);
+    assert.equal(ctx.closed, true);
+  } finally {
+    restore();
+  }
+});
+
+test("audio: TTS playback suppresses mic triggers unless barge-in needs louder speech", async () => {
+  const restore = installBrowserFakes(async () => fakeStream().stream);
+  try {
+    // bargeIn off: nothing during TTS can trigger speech detection.
+    const noBarge = makeRecorder();
+    const engineA = new VoiceAudioEngine(noBarge.callbacks);
+    await engineA.start({
+      ...TEST_SETTINGS,
+      bargeIn: false,
+      silenceMs: 500,
+    });
+    const ctxA = FakeAudioContext.instances.at(-1)!;
+    engineA.setTtsSpeaking(true);
+    assert.equal(ctxA.processors.length, 1);
+    feedChunk(ctxA, 0.3);
+    feedChunk(ctxA, 0.3);
+    feedChunk(ctxA, 0.3);
+    assert.equal(engineA.isSpeaking, false);
+    assert.deepEqual(noBarge.events, []);
+    // After TTS ends the same loud speech is detected.
+    engineA.setTtsSpeaking(false);
+    feedChunk(ctxA, 0.3);
+    feedChunk(ctxA, 0.3);
+    assert.equal(engineA.isSpeaking, true);
+    assert.deepEqual(noBarge.events, ["speech_start"]);
+    // Updating settings while TTS is active resets the VAD cleanly.
+    engineA.setTtsSpeaking(true);
+    engineA.updateSettings({ ...TEST_SETTINGS, bargeIn: false, silenceMs: 500 });
+    engineA.stop();
+    assert.equal(engineA.isActive, false);
+
+    // bargeIn on: only clearly louder speech interrupts TTS.
+    const barge = makeRecorder();
+    const engineB = new VoiceAudioEngine(barge.callbacks);
+    await engineB.start({
+      ...TEST_SETTINGS,
+      bargeIn: true,
+      silenceMs: 500,
+    });
+    const ctxB = FakeAudioContext.instances.at(-1)!;
+    engineB.setTtsSpeaking(true);
+    for (let i = 0; i < 4; i++) feedChunk(ctxB, 0.02);
+    assert.equal(engineB.isSpeaking, false);
+    assert.deepEqual(barge.events, []);
+    feedChunk(ctxB, 0.16);
+    feedChunk(ctxB, 0.16);
+    assert.equal(engineB.isSpeaking, true);
+    assert.deepEqual(barge.events, ["speech_start"]);
+    engineB.stop();
+  } finally {
+    restore();
+  }
+});
