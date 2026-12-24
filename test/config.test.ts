@@ -29,6 +29,7 @@ test("default config is valid and privacy-safe", () => {
   assert.equal(config.agent.mode, "dry_run");
   assert.equal(config.agent.stepTimeoutMs, 90000);
   assert.equal(config.general.configLevel, "basic");
+  assert.equal(config.general.floatingPanel, true);
   assert.equal(config.integrations.mcp.enabled, false);
   assert.equal(config.integrations.cli.enabled, false);
   assert.equal(config.integrations.webhooks.enabled, false);
@@ -305,6 +306,22 @@ test("general.configLevel defaults to basic, accepts levels and rejects unknown 
   assert.throws(() => mergeConfig(base, { general: { configLevel: "turbo" } }), ConfigError);
 });
 
+test("general.floatingPanel defaults on, persists off and rejects non-booleans", () => {
+  const base = createDefaultConfig();
+  assert.equal(base.general.floatingPanel, true);
+  const off = mergeConfig(base, { general: { floatingPanel: false } });
+  assert.equal(off.general.floatingPanel, false);
+  const roundTrip = coerceConfig({ general: { floatingPanel: false } });
+  assert.equal(roundTrip.general.floatingPanel, false);
+  const bad = structuredClone(base) as unknown as { general: Record<string, unknown> };
+  bad.general.floatingPanel = "yes";
+  assert.equal(validateConfig(bad).ok, false);
+  assert.throws(
+    () => mergeConfig(base, { general: { floatingPanel: "yes" } } as never),
+    ConfigError,
+  );
+});
+
 test("coerceConfig fills missing fields, preserves legacy values and enforces hard locks", () => {
   const defaults = createDefaultConfig();
   const migrated = coerceConfig({
@@ -315,6 +332,7 @@ test("coerceConfig fills missing fields, preserves legacy values and enforces ha
   });
   assert.equal(migrated.general.language, "en");
   assert.equal(migrated.general.configLevel, "basic");
+  assert.equal(migrated.general.floatingPanel, true);
   assert.equal(migrated.capture.targetFps, 30);
   assert.equal(migrated.capture.jpegQuality, defaults.capture.jpegQuality);
   assert.equal(migrated.network.proxyUrl, "http://127.0.0.1:7890");

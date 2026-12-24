@@ -51,6 +51,13 @@ const api: SkyfallBridge = {
   minimize: () => invoke("skyfall:window-minimize") as Promise<void>,
   close: () => invoke("skyfall:window-close") as Promise<void>,
   setAlwaysOnTop: (on: boolean) => invoke("skyfall:window-always-on-top", on) as Promise<void>,
+  setPanelVisible: (visible: boolean) =>
+    invoke("skyfall:panel-visible", visible) as Promise<ConfigUpdateResult>,
+  panelReady: () => invoke("skyfall:panel-ready") as Promise<void>,
+  restorePanelBounds: (position: { x: number; y: number }) =>
+    invoke("skyfall:panel-restore-bounds", position) as Promise<void>,
+  resizePanel: (height: number) => invoke("skyfall:panel-resize", height) as Promise<void>,
+  openMainWindow: (tab?: string) => invoke("skyfall:open-main", tab) as Promise<void>,
   onState: (cb: (state: HostState) => void) => {
     ipcRenderer.on("skyfall:state", (_event, state: HostState) => cb(state));
   },
@@ -59,6 +66,19 @@ const api: SkyfallBridge = {
   },
   onKillSwitch: (cb: (event: { ts: number }) => void) => {
     ipcRenderer.on("skyfall:kill-switch", (_event, payload: { ts: number }) => cb(payload));
+  },
+  onPanelBounds: (
+    cb: (bounds: { x: number; y: number; width: number; height: number }) => void,
+  ) => {
+    ipcRenderer.on(
+      "skyfall:panel-bounds",
+      (_event, bounds: { x: number; y: number; width: number; height: number }) => cb(bounds),
+    );
+  },
+  onOpenSettings: (cb: (tab?: string) => void) => {
+    ipcRenderer.on("skyfall:open-settings", (_event, tab: unknown) =>
+      cb(typeof tab === "string" ? tab : undefined),
+    );
   },
   uiReady: () => invoke("skyfall:ui-ready") as Promise<void>,
 };

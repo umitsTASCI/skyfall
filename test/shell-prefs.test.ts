@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  clampPanelBounds,
   loginItemLaunch,
   shouldHideWindowOnClose,
+  shouldShowFloatingPanel,
   startupWindowMode,
 } from "../src/desktop/shell-prefs.ts";
 
@@ -44,6 +46,63 @@ test("shouldHideWindowOnClose hides only with a tray, showTray and an active clo
   assert.equal(shouldHideWindowOnClose({ showTray: true }, true, true), false);
   assert.equal(shouldHideWindowOnClose({ showTray: true }, false, false), false);
   assert.equal(shouldHideWindowOnClose({ showTray: false }, true, false), false);
+});
+
+test("shouldShowFloatingPanel requires onboarding completion and the panel preference", () => {
+  assert.equal(
+    shouldShowFloatingPanel({ floatingPanel: true, onboardingComplete: true }),
+    true,
+  );
+  assert.equal(
+    shouldShowFloatingPanel({ floatingPanel: false, onboardingComplete: true }),
+    false,
+  );
+  assert.equal(
+    shouldShowFloatingPanel({ floatingPanel: true, onboardingComplete: false }),
+    false,
+  );
+});
+
+test("clampPanelBounds keeps the panel on-screen across displays and sizes", () => {
+  const workArea = { x: 0, y: 0, width: 1920, height: 1040 };
+  assert.deepEqual(
+    clampPanelBounds({ x: 1900, y: -50, width: 384, height: 156 }, workArea, 120, 520),
+    { x: 1536, y: 0, width: 384, height: 156 },
+  );
+  assert.deepEqual(
+    clampPanelBounds({ x: 100, y: 100, width: 384, height: 900 }, workArea, 120, 520),
+    { x: 100, y: 100, width: 384, height: 520 },
+  );
+  assert.deepEqual(
+    clampPanelBounds({ x: 100, y: 100, width: 384, height: 20 }, workArea, 120, 520),
+    { x: 100, y: 100, width: 384, height: 120 },
+  );
+  const secondary = { x: -1280, y: 0, width: 1280, height: 984 };
+  assert.deepEqual(
+    clampPanelBounds({ x: -2000, y: 500, width: 384, height: 300 }, secondary, 120, 520),
+    { x: -1280, y: 500, width: 384, height: 300 },
+  );
+});
+
+test("clampPanelBounds exposes the whole panel on tiny and oversized displays", () => {
+  assert.deepEqual(
+    clampPanelBounds(
+      { x: 40, y: 40, width: 384, height: 156 },
+      { x: 0, y: 0, width: 320, height: 400 },
+      120,
+      520,
+    ),
+    { x: 0, y: 40, width: 320, height: 156 },
+  );
+  assert.deepEqual(
+    clampPanelBounds(
+      { x: -900, y: -900, width: 384, height: 700 },
+      { x: 0, y: 0, width: 1000, height: 2000 },
+      120,
+      520,
+    ),
+    { x: 0, y: 0, width: 384, height: 520 },
+  );
 });
 
 test("loginItemLaunch registers the packaged executable directly", () => {

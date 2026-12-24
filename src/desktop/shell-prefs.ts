@@ -2,7 +2,22 @@ export interface ShellGeneralPrefs {
   startOnLogin: boolean;
   startMinimized: boolean;
   showTray: boolean;
+  floatingPanel: boolean;
   onboardingComplete: boolean;
+}
+
+export interface PanelBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface WorkAreaBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export type StartupWindowMode = "shown" | "minimized" | "tray";
@@ -28,6 +43,40 @@ export function shouldHideWindowOnClose(
   quitting: boolean,
 ): boolean {
   return !quitting && trayAvailable && general.showTray;
+}
+
+// The floating panel stays visible independently of the main window once the
+// first-run wizard is complete; it never covers onboarding.
+export function shouldShowFloatingPanel(
+  general: Pick<ShellGeneralPrefs, "floatingPanel" | "onboardingComplete">,
+): boolean {
+  return general.onboardingComplete === true && general.floatingPanel === true;
+}
+
+// Keeps the frameless floating panel reachable on a display after restoring,
+// dragging or growing its content. Width stays fixed; height is clamped first
+// so the vertical bounds are computed against the real panel size.
+export function clampPanelBounds(
+  bounds: PanelBounds,
+  workArea: WorkAreaBounds,
+  minHeight: number,
+  maxHeight: number,
+): PanelBounds {
+  const safeWidth = Number.isFinite(bounds.width) ? Math.round(bounds.width) : 1;
+  const width = Math.max(1, Math.min(safeWidth, Math.max(1, workArea.width)));
+  const cappedMax = Math.max(minHeight, Math.min(maxHeight, workArea.height));
+  const rawHeight = Number.isFinite(bounds.height) ? Math.round(bounds.height) : minHeight;
+  const height = Math.min(Math.max(rawHeight, minHeight), cappedMax);
+  const rawX = Number.isFinite(bounds.x) ? Math.round(bounds.x) : workArea.x;
+  const rawY = Number.isFinite(bounds.y) ? Math.round(bounds.y) : workArea.y;
+  const maxX = Math.max(workArea.x, workArea.x + workArea.width - width);
+  const maxY = Math.max(workArea.y, workArea.y + workArea.height - height);
+  return {
+    x: Math.min(Math.max(rawX, workArea.x), maxX),
+    y: Math.min(Math.max(rawY, workArea.y), maxY),
+    width,
+    height,
+  };
 }
 
 export interface LoginItemLaunch {

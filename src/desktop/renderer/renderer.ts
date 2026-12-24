@@ -46,6 +46,7 @@ function h<K extends keyof HTMLElementTagNameMap>(
 const modePill = byId<HTMLSpanElement>("mode-pill");
 const helperPill = byId<HTMLSpanElement>("helper-pill");
 const pinButton = byId<HTMLButtonElement>("pin-button");
+const panelButton = byId<HTMLButtonElement>("panel-button");
 const settingsButton = byId<HTMLButtonElement>("settings-button");
 const minimizeButton = byId<HTMLButtonElement>("minimize-button");
 const closeButton = byId<HTMLButtonElement>("close-button");
@@ -377,6 +378,14 @@ function renderTitlebar(): void {
   if (closeButton.title !== closeLabel) {
     closeButton.title = closeLabel;
     closeButton.setAttribute("aria-label", closeLabel);
+  }
+
+  const panelOn = state.config.general.floatingPanel === true;
+  panelButton.setAttribute("aria-pressed", String(panelOn));
+  const panelLabel = panelOn ? "Yüzen panel: açık" : "Yüzen panel: kapalı";
+  if (panelButton.title !== panelLabel) {
+    panelButton.title = panelLabel;
+    panelButton.setAttribute("aria-label", panelLabel);
   }
 }
 
@@ -1638,6 +1647,9 @@ function buildGeneralTab(panel: HTMLElement): void {
     ),
     fToggle("Sistem tepsisi simgesi", "general.showTray", {
       help: "Açıkken pencereyi kapatmak Skyfall'u sistem tepsisine gizler; tepsi simgesine tıklayarak geri açabilirsiniz.",
+    }),
+    fToggle("Yüzen panel (her zaman üstte)", "general.floatingPanel", {
+      help: "Kurulum tamamlandıktan sonra ekranın sağ üstünde kalan, diğer uygulamaların üzerinde duran kompakt paneli gösterir. Başlık çubuğundaki panel düğmesi ve tepsi menüsü aynı ayarı değiştirir.",
     }),
   ]);
   addGroup(panel, "BAŞLANGIÇ", [
@@ -3601,13 +3613,12 @@ async function refreshCatalogFromOnboarding(): Promise<void> {
   }
 }
 
-async function saveOnboardingKey(providerId: string, input: HTMLInputElement): Promise<void> {
+async function saveOnboardingKey(providerId: string, input: HTMLInputElement): Promise<boolean> {
   const raw = input.value;
-  input.value = "";
   if (!raw.trim()) {
     onboardingNotice = { text: "API anahtarı boş olamaz.", tone: "error" };
     renderOnboarding(true);
-    return;
+    return false;
   }
   const result = await skyfall.setApiKey(providerId, raw);
   if (!result.ok) {
@@ -3616,13 +3627,15 @@ async function saveOnboardingKey(providerId: string, input: HTMLInputElement): P
       tone: "error",
     };
     renderOnboarding(true);
-    return;
+    return false;
   }
+  input.value = "";
   applyState(result.state);
   onboardingNotice = result.state.vault.persistent
     ? { text: "API anahtarı DPAPI kasasına kaydedildi.", tone: "ok" }
     : { text: "Kasa kullanılamıyor; anahtar yalnızca bu oturumda tutuluyor.", tone: "error" };
   renderOnboarding(true);
+  return true;
 }
 
 async function clearOnboardingKey(providerId: string): Promise<void> {
@@ -3705,6 +3718,22 @@ function renderOnboarding(force: boolean): void {
   if (step === ONBOARDING_STEPS.length - 1) primary.id = "onboarding-finish";
   else primary.id = "onboarding-next";
   primary.addEventListener("click", () => {
+    // Step 2 owns the provider API key. A key typed but not explicitly saved
+    // must be persisted before advancing so "İleri" never silently drops it.
+    if (step === 2) {
+      const keyInput = document.getElementById("onboarding-api-key-input") as HTMLInputElement | null;
+      const providerId = state?.providers.find((provider) => provider.active)?.id;
+      if (keyInput && keyInput.value.trim().length > 0 && providerId) {
+        if (primary.disabled) return;
+        primary.disabled = true;
+        void saveOnboardingKey(providerId, keyInput).then((saved) => {
+          if (!saved) return;
+          onboardingStep = step + 1;
+          renderOnboarding(true);
+        });
+        return;
+      }
+    }
     if (onboardingStep < ONBOARDING_STEPS.length - 1) {
       onboardingStep++;
       onboardingNotice = null;
@@ -4396,6 +4425,31 @@ function wireEvents(): void {
     pinButton.title = alwaysOnTop ? "Her zaman üstte: açık" : "Her zaman üstte";
     void skyfall.setAlwaysOnTop(alwaysOnTop);
   });
+  panelButton.addEventListener("click", () => {
+    if (!state) return;
+    const next = state.config.general.floatingPanel !== true;
+    void skyfall
+      .setPanelVisible(next)
+      .then((result) => {
+        if (result.ok) {
+          applyState(result.state);
+          setSaveStatus(
+            result.state.config.general.floatingPanel
+              ? "Yüzen panel açık."
+              : "Yüzen panel gizlendi.",
+            "ok",
+          );
+        } else {
+          setSaveStatus(result.errors[0] ?? "Panel durumu kaydedilemedi.", "error");
+        }
+      })
+      .catch((error: unknown) => {
+        setSaveStatus(
+          error instanceof Error ? error.message : "Panel durumu değiştirilemedi.",
+          "error",
+        );
+      });
+  });
   minimizeButton.addEventListener("click", () => {
     void skyfall.minimize();
   });
@@ -4526,6 +4580,7 @@ async function init(): Promise<void> {
   skyfall.onState((next) => applyState(next));
   skyfall.onAgentEvent((event) => handleAgentEvent(event));
   skyfall.onKillSwitch((payload) => showKillBanner(payload.ts));
+  skyfall.onOpenSettings((tab) => openSettings(tab));
   const initial = await skyfall.getState();
   if (initial) applyState(initial);
   await skyfall.uiReady();

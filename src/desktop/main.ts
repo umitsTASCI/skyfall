@@ -9,6 +9,7 @@ import {
   nativeImage,
   protocol,
   safeStorage,
+  screen,
   Tray,
   type IpcMainInvokeEvent,
 } from "electron";
@@ -24,14 +25,18 @@ import type {
   AgentEventView,
   ConfigFileExportResult,
   ConfigFileImportResult,
+  ConfigUpdateResult,
   HostChannel,
   HostState,
 } from "./bridge.ts";
 import { AgentHost, MAX_CONFIG_IMPORT_BYTES } from "./host.ts";
 import {
+  clampPanelBounds,
   loginItemLaunch,
   shouldHideWindowOnClose,
+  shouldShowFloatingPanel,
   startupWindowMode,
+  type PanelBounds,
   type StartupWindowMode,
 } from "./shell-prefs.ts";
 
@@ -41,7 +46,14 @@ const PRELOAD_PATH = join(HERE, "preload.cjs");
 const TRAY_ICON_PATH = join(HERE, "assets", "tray.png");
 const APP_ORIGIN = "skyfall://app";
 const APP_URL = `${APP_ORIGIN}/index.html`;
+const PANEL_URL = `${APP_ORIGIN}/panel.html`;
 const SMOKE = process.env.SKYFALL_SMOKE_TEST === "1";
+
+const PANEL_WIDTH = 384;
+const PANEL_MIN_HEIGHT = 120;
+const PANEL_MAX_HEIGHT = 520;
+const PANEL_DEFAULT_HEIGHT = 156;
+const PANEL_MARGIN = 18;
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -60,6 +72,10 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | null = null;
+let panelWindow: BrowserWindow | null = null;
+let panelRendererReady = false;
+let mainRendererReady = false;
+let pendingOpenSettings: { tab?: string } | null = null;
 let host: AgentHost | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
@@ -247,20 +263,32 @@ function quitApplication(): void {
   app.quit();
 }
 
+function buildTrayMenu(state: HostState | null) {
+  return Menu.buildFromTemplate([
+    { label: "Skyfall'u göster", click: () => showMainWindow() },
+    { label: "Gizle", click: () => hideMainWindow() },
+    { type: "separator" },
+    {
+      label: "Yüzen panel",
+      type: "checkbox",
+      checked: state?.config.general.floatingPanel === true,
+      enabled: state?.config.general.onboardingComplete === true,
+      click: (item) => {
+        setPanelPreference(item.checked);
+      },
+    },
+    { type: "separator" },
+    { label: "Çıkış", click: () => quitApplication() },
+  ]);
+}
+
 function createTray(): Tray | null {
   try {
     const image = nativeImage.createFromPath(TRAY_ICON_PATH);
     if (image.isEmpty()) return null;
     const next = new Tray(image);
     next.setToolTip("Skyfall");
-    next.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: "Skyfall'u göster", click: () => showMainWindow() },
-        { label: "Gizle", click: () => hideMainWindow() },
-        { type: "separator" },
-        { label: "Çıkış", click: () => quitApplication() },
-      ]),
-    );
+    next.setContextMenu(buildTrayMenu(host?.getState() ?? null));
     next.on("click", () => showMainWindow());
     return next;
   } catch {
@@ -292,6 +320,13 @@ function syncTray(state: HostState): void {
     return;
   }
   if (!tray) tray = createTray();
+  if (tray) {
+    try {
+      tray.setContextMenu(buildTrayMenu(state));
+    } catch {
+      // A stale tray reference must not break config updates.
+    }
+  }
 }
 
 function syncLoginItem(state: HostState): void {
@@ -322,20 +357,200 @@ function syncLoginItem(state: HostState): void {
   }
 }
 
+function workAreaForPoint(point: { x: number; y: number }): PanelBounds {
+  const area = screen.getDisplayNearestPoint({
+    x: Math.round(point.x),
+    y: Math.round(point.y),
+  }).workArea;
+  return { x: area.x, y: area.y, width: area.width, height: area.height };
+}
+
+function defaultPanelBounds(): PanelBounds {
+  const area = screen.getPrimaryDisplay().workArea;
+  const width = Math.min(PANEL_WIDTH, area.width);
+  const height = Math.min(PANEL_DEFAULT_HEIGHT, area.height);
+  return clampPanelBounds(
+    {
+      x: area.x + area.width - width - PANEL_MARGIN,
+      y: area.y + PANEL_MARGIN,
+      width,
+      height,
+    },
+    { x: area.x, y: area.y, width: area.width, height: area.height },
+    PANEL_MIN_HEIGHT,
+    PANEL_MAX_HEIGHT,
+  );
+}
+
+function emitPanelBounds(): void {
+  const win = panelWindow;
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  const { x, y, width, height } = win.getBounds();
+  try {
+    win.webContents.send("skyfall:panel-bounds", { x, y, width, height });
+  } catch {
+    // Renderer teardown must never break panel events.
+  }
+}
+
+function placePanelWindow(bounds: PanelBounds): void {
+  const win = panelWindow;
+  if (!win || win.isDestroyed()) return;
+  win.setBounds(
+    { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
+    false,
+  );
+}
+
+function showPanelWindow(win: BrowserWindow): void {
+  if (win.isMinimized()) win.restore();
+  win.setAlwaysOnTop(true, "floating");
+  win.showInactive();
+}
+
+function setPanelPreference(visible: boolean): ConfigUpdateResult {
+  if (!host) return { ok: false, errors: ["Host not ready."] };
+  const result = host.updateConfig({ general: { floatingPanel: visible === true } });
+  if (result.ok) applyShellPreferences(result.state);
+  return result;
+}
+
+function syncPanelVisibility(state: HostState): void {
+  const win = panelWindow;
+  if (!win || win.isDestroyed()) return;
+  const shouldShow = shouldShowFloatingPanel(state.config.general);
+  if (shouldShow && panelRendererReady) {
+    if (!win.isVisible()) showPanelWindow(win);
+    else win.setAlwaysOnTop(true, "floating");
+  } else if (!shouldShow && win.isVisible()) {
+    win.hide();
+  }
+}
+
+function reclampPanelWindow(): void {
+  const win = panelWindow;
+  if (!win || win.isDestroyed()) return;
+  const { x, y, width, height } = win.getBounds();
+  const workArea = workAreaForPoint({ x: x + width / 2, y: y + height / 2 });
+  const next = clampPanelBounds(
+    { x, y, width, height },
+    workArea,
+    PANEL_MIN_HEIGHT,
+    PANEL_MAX_HEIGHT,
+  );
+  placePanelWindow(next);
+  emitPanelBounds();
+}
+
+function createPanelWindow(): BrowserWindow {
+  const bounds = defaultPanelBounds();
+  const win = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    title: "Skyfall",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      spellcheck: false,
+      devTools: !app.isPackaged,
+      safeDialogs: true,
+    },
+  });
+  win.setAlwaysOnTop(true, "floating");
+  win.removeMenu();
+  win.setMenuBarVisibility(false);
+
+  const ses = win.webContents.session;
+  ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
+
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (details) => {
+    if (details.url !== PANEL_URL) details.preventDefault();
+  });
+  win.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  win.webContents.on("console-message", (details) => {
+    const info = details as unknown as { level?: unknown; message?: unknown };
+    if (
+      (info.level === "warning" || info.level === "error") &&
+      typeof info.message === "string"
+    ) {
+      rendererErrors.push(`panel: ${info.message.slice(0, 400)}`);
+    }
+  });
+  win.on("close", (event) => {
+    if (SMOKE || isQuitting) return;
+    event.preventDefault();
+    const result = setPanelPreference(false);
+    if (!result.ok) win.hide();
+  });
+  win.on("moved", emitPanelBounds);
+  win.on("closed", () => {
+    if (panelWindow === win) {
+      panelWindow = null;
+      panelRendererReady = false;
+    }
+  });
+  void win.loadURL(PANEL_URL);
+  return win;
+}
+
 function applyShellPreferences(state: HostState): void {
   syncTray(state);
   syncLoginItem(state);
+  syncPanelVisibility(state);
 }
 
-function emitToRenderer(channel: HostChannel, payload: unknown): void {
-  if (channel === "skyfall:state") applyVoiceHotkey(payload as HostState);
-  const win = mainWindow;
+function sendToRendererWindow(
+  win: BrowserWindow | null,
+  channel: HostChannel | string,
+  payload?: unknown,
+): void {
   if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
   try {
     win.webContents.send(channel, payload);
   } catch {
     // Renderer teardown must never break host state transitions.
   }
+}
+
+function emitToRenderer(channel: HostChannel, payload: unknown): void {
+  if (channel === "skyfall:state") applyVoiceHotkey(payload as HostState);
+  sendToRendererWindow(mainWindow, channel, payload);
+  sendToRendererWindow(panelWindow, channel, payload);
+}
+
+function openSettingsInMain(tab?: string): void {
+  showMainWindow();
+  if (mainRendererReady) {
+    sendToRendererWindow(mainWindow, "skyfall:open-settings", tab);
+    return;
+  }
+  pendingOpenSettings = { tab };
+}
+
+function flushPendingOpenSettings(): void {
+  const pending = pendingOpenSettings;
+  if (!pending || !mainRendererReady) return;
+  pendingOpenSettings = null;
+  sendToRendererWindow(mainWindow, "skyfall:open-settings", pending.tab);
 }
 
 function registerProtocol(): void {
@@ -374,15 +589,41 @@ function registerProtocol(): void {
   });
 }
 
-function assertSender(event: IpcMainInvokeEvent): void {
-  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
-    throw new Error("Unauthorized IPC sender.");
+function senderRole(event: IpcMainInvokeEvent): "main" | "panel" | null {
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isDestroyed() &&
+    event.sender === mainWindow.webContents
+  ) {
+    return "main";
   }
+  if (
+    panelWindow &&
+    !panelWindow.isDestroyed() &&
+    !panelWindow.webContents.isDestroyed() &&
+    event.sender === panelWindow.webContents
+  ) {
+    return "panel";
+  }
+  return null;
+}
+
+function assertSender(event: IpcMainInvokeEvent): void {
+  if (senderRole(event) !== "main") throw new Error("Unauthorized IPC sender.");
+}
+
+function assertAnySender(event: IpcMainInvokeEvent): void {
+  if (senderRole(event) === null) throw new Error("Unauthorized IPC sender.");
+}
+
+function assertPanelSender(event: IpcMainInvokeEvent): void {
+  if (senderRole(event) !== "panel") throw new Error("Unauthorized IPC sender.");
 }
 
 function registerIpc(): void {
   ipcMain.handle("skyfall:state", (event) => {
-    assertSender(event);
+    assertAnySender(event);
     return host?.getState() ?? null;
   });
   ipcMain.handle("skyfall:config-update", (event, patch: unknown) => {
@@ -490,15 +731,15 @@ function registerIpc(): void {
     }
   });
   ipcMain.handle("skyfall:run", (event, task: unknown) => {
-    assertSender(event);
+    assertAnySender(event);
     return host?.run(task) ?? { accepted: false, code: "host_not_ready", message: "Host not ready." };
   });
   ipcMain.handle("skyfall:cancel", (event) => {
-    assertSender(event);
+    assertAnySender(event);
     host?.cancel();
   });
   ipcMain.handle("skyfall:voice-listen", (event) => {
-    assertSender(event);
+    assertAnySender(event);
     return (
       host?.startListening("button") ?? {
         ok: false,
@@ -508,11 +749,11 @@ function registerIpc(): void {
     );
   });
   ipcMain.handle("skyfall:voice-stop", (event) => {
-    assertSender(event);
+    assertAnySender(event);
     host?.stopListening();
   });
   ipcMain.handle("skyfall:voice-speak", async (event, text: unknown) => {
-    assertSender(event);
+    assertAnySender(event);
     if (!host) return { ok: false, code: "host_not_ready", message: "Host not ready." };
     if (typeof text !== "string" || text.length > 4000) {
       return { ok: false, code: "invalid_speech", message: "Seslendirilecek metin geçersiz." };
@@ -520,12 +761,14 @@ function registerIpc(): void {
     return await host.speak(text);
   });
   ipcMain.handle("skyfall:approve", (event, requestId: unknown, approved: unknown) => {
-    assertSender(event);
+    assertAnySender(event);
     host?.approve(requestId, approved);
   });
   ipcMain.handle("skyfall:arm-helper", async (event) => {
-    assertSender(event);
-    return (await host?.armHelper()) ?? { ok: false, errors: ["Host not ready."] };
+    assertAnySender(event);
+    const result = (await host?.armHelper()) ?? { ok: false, errors: ["Host not ready."] };
+    if (result.ok) applyShellPreferences(result.state);
+    return result;
   });
   ipcMain.handle("skyfall:window-minimize", (event) => {
     assertSender(event);
@@ -539,14 +782,81 @@ function registerIpc(): void {
     assertSender(event);
     mainWindow?.setAlwaysOnTop(on === true);
   });
+  ipcMain.handle("skyfall:panel-visible", (event, visible: unknown) => {
+    assertAnySender(event);
+    return setPanelPreference(visible === true);
+  });
+  ipcMain.handle("skyfall:panel-ready", (event) => {
+    assertPanelSender(event);
+    panelRendererReady = true;
+    if (host) syncPanelVisibility(host.getState());
+    emitPanelBounds();
+    return true;
+  });
+  ipcMain.handle("skyfall:panel-restore-bounds", (event, position: unknown) => {
+    assertPanelSender(event);
+    if (!position || typeof position !== "object") return;
+    const { x, y } = position as { x?: unknown; y?: unknown };
+    if (
+      typeof x !== "number" ||
+      typeof y !== "number" ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y)
+    ) {
+      return;
+    }
+    const win = panelWindow;
+    if (!win || win.isDestroyed()) return;
+    const { width, height } = win.getBounds();
+    const workArea = workAreaForPoint({ x, y });
+    const next = clampPanelBounds(
+      { x, y, width, height },
+      workArea,
+      PANEL_MIN_HEIGHT,
+      PANEL_MAX_HEIGHT,
+    );
+    placePanelWindow(next);
+    emitPanelBounds();
+  });
+  ipcMain.handle("skyfall:panel-resize", (event, height: unknown) => {
+    assertPanelSender(event);
+    if (typeof height !== "number" || !Number.isFinite(height)) return;
+    const win = panelWindow;
+    if (!win || win.isDestroyed()) return;
+    const { x, y, width, height: currentHeight } = win.getBounds();
+    const workArea = workAreaForPoint({
+      x: x + width / 2,
+      y: y + Math.max(1, currentHeight) / 2,
+    });
+    const next = clampPanelBounds(
+      { x, y, width, height: Math.max(PANEL_MIN_HEIGHT, Math.round(height)) },
+      workArea,
+      PANEL_MIN_HEIGHT,
+      PANEL_MAX_HEIGHT,
+    );
+    placePanelWindow(next);
+    emitPanelBounds();
+  });
+  ipcMain.handle("skyfall:open-main", (event, tab: unknown) => {
+    assertAnySender(event);
+    const safeTab =
+      typeof tab === "string" && tab.length > 0 && tab.length <= 40 ? tab : undefined;
+    // Plain "open main" only restores/focuses the window; a tab argument means
+    // "open settings on that tab" from a panel shortcut.
+    if (safeTab) openSettingsInMain(safeTab);
+    else showMainWindow();
+  });
   ipcMain.handle("skyfall:ui-ready", (event) => {
     assertSender(event);
+    mainRendererReady = true;
+    flushPendingOpenSettings();
     if (SMOKE) void finishSmoke();
     return true;
   });
 }
 
 function createWindow(startMode: StartupWindowMode = "shown"): BrowserWindow {
+  mainRendererReady = false;
   const win = new BrowserWindow({
     width: 980,
     height: 700,
@@ -611,7 +921,12 @@ function createWindow(startMode: StartupWindowMode = "shown"): BrowserWindow {
     }
   });
   win.on("closed", () => {
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow !== win) return;
+    mainWindow = null;
+    mainRendererReady = false;
+    // The floating panel keeps the process alive on its own; without a tray
+    // there is no way back to the main window, so closing it still exits.
+    if (!SMOKE && !isQuitting && !tray) quitApplication();
   });
   void win.loadURL(APP_URL);
   return win;
@@ -674,6 +989,23 @@ async function captureSettingsShots(): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 160));
       await captureSmokeScreenshot("settings-integrations-status.png");
     }
+  }
+}
+
+async function capturePanelScreenshot(name: string): Promise<void> {
+  const dir = process.env.SKYFALL_SMOKE_SCREENSHOT;
+  const win = panelWindow;
+  if (!dir || !win || win.isDestroyed()) return;
+  try {
+    await mkdir(dir, { recursive: true });
+    let image = await win.webContents.capturePage().catch(() => null);
+    if (!image || image.isEmpty()) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      image = await win.webContents.capturePage();
+    }
+    await writeFile(join(dir, name), image.toPNG());
+  } catch (error) {
+    smokeShotErrors.push(`${name}: ${error instanceof Error ? error.message : "capture failed"}`);
   }
 }
 
@@ -826,6 +1158,92 @@ async function finishSmoke(): Promise<void> {
   } catch (error) {
     rendererErrors.push(error instanceof Error ? error.message : "Smoke script failed.");
   }
+  let panelOk = false;
+  let panelDiag: Record<string, unknown> | null = null;
+  try {
+    const panel = panelWindow;
+    if (panel && !panel.isDestroyed()) {
+      const readyDeadline = Date.now() + 5000;
+      while (Date.now() < readyDeadline && (!panelRendererReady || !panel.isVisible())) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const shown = panel.isVisible();
+      let domInfo: Record<string, unknown> = {};
+      if (panelRendererReady) {
+        domInfo = (await panel.webContents.executeJavaScript(
+          "(() => ({ bridge: typeof window.skyfall === 'object' && window.skyfall !== null, title: document.title, root: !!document.getElementById('panel-root'), input: !!document.getElementById('panel-task-input'), runButton: !!document.getElementById('panel-run-button'), micButton: !!document.getElementById('panel-mic-button'), openMainButton: !!document.getElementById('panel-open-main'), settingsButton: !!document.getElementById('panel-settings'), hideButton: !!document.getElementById('panel-hide'), provider: document.getElementById('panel-provider')?.textContent ?? '', status: document.getElementById('panel-status-text')?.textContent ?? '', width: window.innerWidth, height: window.innerHeight }))()",
+        )) as Record<string, unknown>;
+      }
+      await capturePanelScreenshot("panel.png");
+      // The panel's hide button persists floatingPanel=false and removes it.
+      let hideOk = false;
+      if (domInfo.hideButton === true) {
+        await panel.webContents.executeJavaScript(
+          "document.getElementById('panel-hide')?.click()",
+        );
+        const hideDeadline = Date.now() + 2500;
+        while (Date.now() < hideDeadline) {
+          if (!panel.isVisible() && host?.getState().config.general.floatingPanel === false) {
+            hideOk = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      // Re-enabling from the main renderer restores it without stealing focus.
+      let showOk = false;
+      if (hideOk && mainWindow) {
+        const enabled = (await mainWindow.webContents.executeJavaScript(
+          "window.skyfall.setPanelVisible(true).then((result) => result && result.ok === true)",
+        )) === true;
+        const showDeadline = Date.now() + 2500;
+        while (enabled && Date.now() < showDeadline) {
+          if (panel.isVisible() && host?.getState().config.general.floatingPanel === true) {
+            showOk = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      const toggleSynced =
+        mainWindow && !mainWindow.isDestroyed()
+          ? (await mainWindow.webContents.executeJavaScript(
+              "document.getElementById('panel-button')?.getAttribute('aria-pressed') === 'true'",
+            )) === true
+          : false;
+      panelDiag = {
+        shown,
+        visible: panel.isVisible(),
+        alwaysOnTop: panel.isAlwaysOnTop(),
+        skipTaskbar:
+          (panel as unknown as { isSkipTaskbar?: () => boolean }).isSkipTaskbar?.() ?? null,
+        ...domInfo,
+        hideOk,
+        showOk,
+        toggleSynced,
+      };
+      panelOk =
+        shown &&
+        panel.isVisible() &&
+        panel.isAlwaysOnTop() &&
+        domInfo.bridge === true &&
+        domInfo.root === true &&
+        domInfo.input === true &&
+        domInfo.runButton === true &&
+        domInfo.micButton === true &&
+        domInfo.openMainButton === true &&
+        domInfo.settingsButton === true &&
+        domInfo.hideButton === true &&
+        typeof domInfo.provider === "string" &&
+        domInfo.provider.length > 0 &&
+        hideOk &&
+        showOk &&
+        toggleSynced;
+    }
+  } catch (error) {
+    rendererErrors.push(error instanceof Error ? error.message : "Smoke panel check failed.");
+  }
   const vaultOk = host ? await verifySmokeVault(host) : false;
   const trayIconOk = verifyTrayIcon();
   const base = smokeSummary();
@@ -837,6 +1255,8 @@ async function finishSmoke(): Promise<void> {
     bridgeOk,
     paletteOk,
     configUxOk,
+    panelOk,
+    ...(panelOk ? {} : { panelDiag }),
     tabCount,
     title,
     vaultOk,
@@ -849,6 +1269,7 @@ async function finishSmoke(): Promise<void> {
     bridgeOk &&
     paletteOk &&
     configUxOk &&
+    panelOk &&
     tabCount >= 10 &&
     rendererErrors.length === 0 &&
     base.configLoadError === null &&
@@ -953,10 +1374,13 @@ if (!gotLock) {
     const instance = await startHost();
     host = instance;
     const initialState = instance.getState();
-    applyShellPreferences(initialState);
     mainWindow = createWindow(
       SMOKE ? "shown" : startupWindowMode(initialState.config.general, tray !== null),
     );
+    panelWindow = createPanelWindow();
+    applyShellPreferences(initialState);
+    screen.on("display-removed", reclampPanelWindow);
+    screen.on("display-metrics-changed", reclampPanelWindow);
     // Populate the provider catalog from the local OpenCode install in the
     // background; startup never blocks on CLI discovery and smoke runs stay
     // hermetic against their temporary config.

@@ -214,8 +214,15 @@ export interface SkyfallBridge {
   minimize(): Promise<void>;
   close(): Promise<void>;
   setAlwaysOnTop(on: boolean): Promise<void>;
+  setPanelVisible(visible: boolean): Promise<ConfigUpdateResult>;
+  panelReady(): Promise<void>;
+  restorePanelBounds(position: { x: number; y: number }): Promise<void>;
+  resizePanel(height: number): Promise<void>;
+  openMainWindow(tab?: string): Promise<void>;
   onState(cb: (state: HostState) => void): void;
   onAgentEvent(cb: (event: AgentEventView) => void): void;
   onKillSwitch(cb: (event: { ts: number }) => void): void;
+  onPanelBounds(cb: (bounds: { x: number; y: number; width: number; height: number }) => void): void;
+  onOpenSettings(cb: (tab?: string) => void): void;
   uiReady(): Promise<void>;
 }

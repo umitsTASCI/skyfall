@@ -30,6 +30,7 @@ export interface SkyfallConfig {
     startOnLogin: boolean;
     startMinimized: boolean;
     showTray: boolean;
+    floatingPanel: boolean;
     onboardingComplete: boolean;
   };
   providers: {
@@ -166,6 +167,7 @@ export function createDefaultConfig(): SkyfallConfig {
       startOnLogin: false,
       startMinimized: false,
       showTray: true,
+      floatingPanel: true,
       onboardingComplete: false,
     },
     providers: {
@@ -308,6 +310,7 @@ const CONFIG_SPEC = obj({
     startOnLogin: bool(),
     startMinimized: bool(),
     showTray: bool(),
+    floatingPanel: bool(),
     onboardingComplete: bool(),
   }),
   providers: obj({

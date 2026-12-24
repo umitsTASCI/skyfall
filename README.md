@@ -98,7 +98,10 @@ own surface with the current command prefilled (`Mail app — Open`) and closes
 cleanly. The smoke run also verifies the config UX: three level buttons with
 Basic active, a `token` search that finds results across all levels and marks
 hit tabs, clearing the search, and the export/import buttons on the General
-tab.
+tab. It also checks the floating panel: visible and always-on-top after
+onboarding, its renderer bridge and controls present, hiding persists
+`general.floatingPanel: false`, and re-showing from the main window syncs the
+titlebar toggle. `SKYFALL_SMOKE_SCREENSHOT` also captures `panel.png`.
 
 ## Desktop shell
 
@@ -188,14 +191,37 @@ tab.
   hidden in the tray when available, otherwise minimized to the taskbar;
   first-run onboarding always opens visibly. Smoke skips tray/login-item OS
   mutation and verifies the bundled icon loads.
+- **Floating panel:** with `general.floatingPanel` on (default) and after
+  onboarding is complete, Skyfall opens a compact frameless translucent panel
+  that stays above other windows (`alwaysOnTop`, not in the taskbar). It has
+  its own renderer (`panel.html`/`panel.css`/`panel.ts`) over the same preload
+  bridge: status pill, active provider and mode, a task field with mic and
+  run/stop controls, blocker/error banners, approval actions with countdown,
+  and kill-switch re-arm. The header is draggable; the panel remembers its
+  position, resizes to its content (120–520 px tall, 384 px wide), and is
+  clamped back onto a display when monitors change. It stays usable while the
+  main window is hidden in the tray. Toggle it from the titlebar panel button,
+  the tray menu (**Yüzen panel**), or General → **Yüzen panel (her zaman
+  üstte)**; closing the panel hides it and persists the off state, and it never
+  appears during first-run onboarding.
+- **API key saving:** the provider vault can be written from onboarding (the
+  key field's save button, or simply pressing **İleri** with a typed key, which
+  saves it before advancing and keeps the success notice on the next step) and
+  from the Provider tab. Keys are stored only in the DPAPI-encrypted `vault.bin`
+  next to the config, never in `config.json` or exports, and are cleared from
+  the input as soon as the save succeeds.
 - **Integrations tab:** live bridge status (HATA / ÇALIŞIYOR / BAŞLATILIYOR /
   KAPALI), fixed loopback bind and endpoint URLs, token storage state
   (encrypted vault or session-only), and explicit **Token'ı göster / Kopyala /
   Token'ı yenile** actions. A revealed token stays in renderer memory only and
   is cleared when the tab changes, the drawer closes or the bridge is disabled;
   rotation asks for confirmation and immediately invalidates the old token.
-- **IPC:** narrow preload API over named channels; main-process handlers verify
-  `event.sender === mainWindow.webContents`.
+- **IPC:** narrow preload API over named channels; main-process handlers check
+  the sender role. Config writes, API-key changes, import/export, integrations
+  and main-window controls accept only the main window; shared runtime actions
+  (state, run/cancel, voice, approvals, helper re-arm) also accept the floating
+  panel; panel-only channels (ready, restore-bounds, resize) require the panel
+  window itself.
 
 ## Policy and safety
 
@@ -334,7 +360,7 @@ src/
   desktop/host.ts              Electron-independent AgentHost runtime
   desktop/shell-prefs.ts       Pure tray/close/startup/login-item decisions
   desktop/assets/              Tray icon (SVG source + 16/32 px PNGs)
-  desktop/renderer/            Single-page console + 12-tab settings UI
+  desktop/renderer/            Single-page console + 12-tab settings UI + floating panel
   desktop/renderer/config-ux.ts  Pure config level and search rules
   evals/                       Scripted eval harness and CLI
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
