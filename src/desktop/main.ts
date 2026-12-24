@@ -51,6 +51,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const RENDERER_DIR = resolve(HERE, "renderer");
 const PRELOAD_PATH = join(HERE, "preload.cjs");
 const TRAY_ICON_PATH = join(HERE, "assets", "tray.png");
+const APP_ICON_PATH = join(HERE, "assets", "skyfall.ico");
 const APP_ORIGIN = "skyfall://app";
 const APP_URL = `${APP_ORIGIN}/index.html`;
 const PANEL_URL = `${APP_ORIGIN}/panel.html`;
@@ -964,6 +965,7 @@ function createWindow(startMode: StartupWindowMode = "shown"): BrowserWindow {
     frame: false,
     backgroundColor: "#0a0c10",
     title: "Skyfall",
+    icon: APP_ICON_PATH,
     autoHideMenuBar: true,
     webPreferences: {
       preload: PRELOAD_PATH,

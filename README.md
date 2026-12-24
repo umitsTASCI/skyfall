@@ -74,6 +74,21 @@ configured, and an API key is entered for that provider. When Windows DPAPI is
 available the key is stored in the encrypted vault (`vault.bin`); otherwise it
 stays in memory for the session and the UI says so.
 
+### Install for all users (Start Menu)
+
+Run from an elevated PowerShell (UAC) after `npm run build` and
+`npm run build:helper`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-windows.ps1
+```
+
+This copies the packaged Electron runtime (`Skyfall.exe`), the built app and the
+native helper to `C:\Program Files\Skyfall`, and creates `Skyfall.lnk` in the
+all-users Start Menu (`C:\ProgramData\Microsoft\Windows\Start Menu\Programs`), so
+every Windows account on the PC sees Skyfall in the Start Menu. Re-run it after
+rebuilding to update the installed copy.
+
 ## Commands
 
 | Command | What it does |
@@ -671,7 +686,7 @@ test exercises the overlay before capturing the main window.
 
 - Local Whisper model backend for STT (current local option is Windows
   System.Speech), provider STT and per-app profiles.
-- Installer/signing, CI egress tests and additional usability polish.
+- Code signing, CI egress tests and additional usability polish.
 
 ## Attribution
 

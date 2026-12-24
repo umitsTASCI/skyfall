@@ -10,6 +10,7 @@ const copies = [
   ["src/desktop/renderer/panel.css", "dist/desktop/renderer/panel.css"],
   ["src/desktop/assets/tray.png", "dist/desktop/assets/tray.png"],
   ["src/desktop/assets/tray@2x.png", "dist/desktop/assets/tray@2x.png"],
+  ["src/desktop/assets/skyfall.ico", "dist/desktop/assets/skyfall.ico"],
   ["src/vision/ocr-bridge.ps1", "dist/vision/ocr-bridge.ps1"],
   ["src/voice/tts-bridge.ps1", "dist/voice/tts-bridge.ps1"],
   ["src/voice/stt-bridge.ps1", "dist/voice/stt-bridge.ps1"],
