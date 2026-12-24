@@ -354,6 +354,12 @@ function renderTitlebar(): void {
     helperPill.className = "pill pill-danger";
     helperPill.title = helper.lastError ?? "Yardımcı çalışmıyor.";
   }
+
+  const closeLabel = state.config.general.showTray ? "Tepsiye gizle" : "Kapat";
+  if (closeButton.title !== closeLabel) {
+    closeButton.title = closeLabel;
+    closeButton.setAttribute("aria-label", closeLabel);
+  }
 }
 
 function renderModes(): void {
@@ -1328,14 +1334,16 @@ function buildGeneralTab(panel: HTMLElement): void {
       { help: "Koyu, açık ya da işletim sistemi görünümünü izler." },
     ),
     fToggle("Sistem tepsisi simgesi", "general.showTray", {
-      help: "Tepsi simgesi P1'de etkinleşir; ayar şimdiden kaydedilir.",
+      help: "Açıkken pencereyi kapatmak Skyfall'u sistem tepsisine gizler; tepsi simgesine tıklayarak geri açabilirsiniz.",
     }),
   ]);
   addGroup(panel, "BAŞLANGIÇ", [
     fToggle("Windows açılışında başlat", "general.startOnLogin", {
-      help: "Oturum açıldığında Skyfall arka planda başlar (P1'de kayıt defteriyle bağlanır).",
+      help: "Windows oturum açıldığında Skyfall otomatik olarak başlar.",
     }),
-    fToggle("Küçültülmüş başlat", "general.startMinimized"),
+    fToggle("Küçültülmüş başlat", "general.startMinimized", {
+      help: "Tepsi simgesi açıksa pencere tepside bekler; kapalıysa görev çubuğuna küçültülür.",
+    }),
     fToggle("İlk kurulum tamamlandı", "general.onboardingComplete", {
       help: "Kapalıyken kurulum sihirbazı açılır; kapatmak için sihirbazı tamamlayın veya atlayın.",
     }),

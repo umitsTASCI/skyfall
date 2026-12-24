@@ -6,6 +6,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const copies = [
   ["src/desktop/renderer/index.html", "dist/desktop/renderer/index.html"],
   ["src/desktop/renderer/styles.css", "dist/desktop/renderer/styles.css"],
+  ["src/desktop/assets/tray.png", "dist/desktop/assets/tray.png"],
+  ["src/desktop/assets/tray@2x.png", "dist/desktop/assets/tray@2x.png"],
   ["src/vision/ocr-bridge.ps1", "dist/vision/ocr-bridge.ps1"],
   ["src/voice/tts-bridge.ps1", "dist/voice/tts-bridge.ps1"],
   ["src/voice/stt-bridge.ps1", "dist/voice/stt-bridge.ps1"],

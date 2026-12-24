@@ -4,8 +4,11 @@ import {
   clipboard,
   globalShortcut,
   ipcMain,
+  Menu,
+  nativeImage,
   protocol,
   safeStorage,
+  Tray,
   type IpcMainInvokeEvent,
 } from "electron";
 import { randomUUID } from "node:crypto";
@@ -18,10 +21,17 @@ import { defaultConfigPath } from "../config/store.ts";
 import { FileSecretVault, type VaultCipher } from "../config/vault.ts";
 import type { AgentEventView, HostChannel, HostState } from "./bridge.ts";
 import { AgentHost } from "./host.ts";
+import {
+  loginItemLaunch,
+  shouldHideWindowOnClose,
+  startupWindowMode,
+  type StartupWindowMode,
+} from "./shell-prefs.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RENDERER_DIR = resolve(HERE, "renderer");
 const PRELOAD_PATH = join(HERE, "preload.cjs");
+const TRAY_ICON_PATH = join(HERE, "assets", "tray.png");
 const APP_ORIGIN = "skyfall://app";
 const APP_URL = `${APP_ORIGIN}/index.html`;
 const SMOKE = process.env.SKYFALL_SMOKE_TEST === "1";
@@ -44,6 +54,9 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow: BrowserWindow | null = null;
 let host: AgentHost | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+let appliedLoginItem: boolean | null = null;
 let smokeTimer: NodeJS.Timeout | undefined;
 let smokeFinishing = false;
 const rendererErrors: string[] = [];
@@ -206,6 +219,107 @@ function applyVoiceHotkey(state: HostState): void {
   }
 }
 
+function showMainWindow(): void {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) {
+    mainWindow = createWindow("shown");
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+}
+
+function hideMainWindow(): void {
+  const win = mainWindow;
+  if (win && !win.isDestroyed() && win.isVisible()) win.hide();
+}
+
+function quitApplication(): void {
+  isQuitting = true;
+  app.quit();
+}
+
+function createTray(): Tray | null {
+  try {
+    const image = nativeImage.createFromPath(TRAY_ICON_PATH);
+    if (image.isEmpty()) return null;
+    const next = new Tray(image);
+    next.setToolTip("Skyfall");
+    next.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: "Skyfall'u göster", click: () => showMainWindow() },
+        { label: "Gizle", click: () => hideMainWindow() },
+        { type: "separator" },
+        { label: "Çıkış", click: () => quitApplication() },
+      ]),
+    );
+    next.on("click", () => showMainWindow());
+    return next;
+  } catch {
+    return null;
+  }
+}
+
+function syncTray(state: HostState): void {
+  if (SMOKE) return;
+  const desired = state.config.general.showTray === true;
+  if (!desired) {
+    if (tray) {
+      try {
+        tray.destroy();
+      } catch {
+        // Tray teardown is best effort; drop the reference either way.
+      }
+      tray = null;
+      const win = mainWindow;
+      if (
+        win &&
+        !win.isDestroyed() &&
+        !win.isVisible() &&
+        state.config.general.onboardingComplete === true
+      ) {
+        showMainWindow();
+      }
+    }
+    return;
+  }
+  if (!tray) tray = createTray();
+}
+
+function syncLoginItem(state: HostState): void {
+  if (SMOKE) return;
+  const launch = loginItemLaunch({
+    openAtLogin: state.config.general.startOnLogin === true,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    appPath: app.getAppPath(),
+  });
+  try {
+    if (appliedLoginItem === null) {
+      appliedLoginItem = app.getLoginItemSettings({
+        path: launch.path,
+        args: launch.args,
+      }).openAtLogin;
+    }
+    if (appliedLoginItem === launch.openAtLogin) return;
+    app.setLoginItemSettings({
+      openAtLogin: launch.openAtLogin,
+      path: launch.path,
+      args: launch.args,
+    });
+    appliedLoginItem = launch.openAtLogin;
+  } catch {
+    // Startup registration is best effort; keep running and retry on the next
+    // settings change.
+  }
+}
+
+function applyShellPreferences(state: HostState): void {
+  syncTray(state);
+  syncLoginItem(state);
+}
+
 function emitToRenderer(channel: HostChannel, payload: unknown): void {
   if (channel === "skyfall:state") applyVoiceHotkey(payload as HostState);
   const win = mainWindow;
@@ -266,7 +380,9 @@ function registerIpc(): void {
   });
   ipcMain.handle("skyfall:config-update", (event, patch: unknown) => {
     assertSender(event);
-    return host?.updateConfig(patch) ?? { ok: false, errors: ["Host not ready."] };
+    const result = host?.updateConfig(patch) ?? { ok: false, errors: ["Host not ready."] };
+    if (result.ok) applyShellPreferences(result.state);
+    return result;
   });
   ipcMain.handle("skyfall:set-api-key", async (event, providerId: unknown, key: unknown) => {
     assertSender(event);
@@ -375,7 +491,7 @@ function registerIpc(): void {
   });
 }
 
-function createWindow(): BrowserWindow {
+function createWindow(startMode: StartupWindowMode = "shown"): BrowserWindow {
   const win = new BrowserWindow({
     width: 980,
     height: 700,
@@ -423,7 +539,21 @@ function createWindow(): BrowserWindow {
   });
 
   win.once("ready-to-show", () => {
-    if (!SMOKE) win.show();
+    if (SMOKE || startMode === "tray") return;
+    win.show();
+    if (startMode === "minimized") win.minimize();
+  });
+  win.on("session-end", () => {
+    // Windows logoff/shutdown must be allowed to close the hidden tray window.
+    isQuitting = true;
+  });
+  win.on("close", (event) => {
+    if (SMOKE || isQuitting) return;
+    const general = host?.getState().config.general;
+    if (general && shouldHideWindowOnClose(general, tray !== null, isQuitting)) {
+      event.preventDefault();
+      win.hide();
+    }
   });
   win.on("closed", () => {
     if (mainWindow === win) mainWindow = null;
@@ -611,6 +741,7 @@ async function finishSmoke(): Promise<void> {
     rendererErrors.push(error instanceof Error ? error.message : "Smoke script failed.");
   }
   const vaultOk = host ? await verifySmokeVault(host) : false;
+  const trayIconOk = verifyTrayIcon();
   const base = smokeSummary();
   const summary = {
     ...base,
@@ -622,6 +753,7 @@ async function finishSmoke(): Promise<void> {
     tabCount,
     title,
     vaultOk,
+    trayIconOk,
   };
   const helperOk =
     base.helperRunning === true && base.helperDryRun === true && base.helperHookActive === false;
@@ -635,10 +767,21 @@ async function finishSmoke(): Promise<void> {
     base.mode === "dry_run" &&
     base.telemetry === false &&
     helperOk &&
-    vaultOk;
+    vaultOk &&
+    trayIconOk;
   const line = `${ok ? "SKYFALL_SMOKE_OK" : "SKYFALL_SMOKE_FAIL"} ${JSON.stringify(summary)}\n`;
   process.stdout.write(line, () => app.exit(ok ? 0 : 1));
   setTimeout(() => app.exit(ok ? 0 : 1), 1500).unref();
+}
+
+function verifyTrayIcon(): boolean {
+  try {
+    const image = nativeImage.createFromPath(TRAY_ICON_PATH);
+    const size = image.getSize();
+    return !image.isEmpty() && size.width >= 16 && size.height === size.width;
+  } catch {
+    return false;
+  }
 }
 
 async function createVault(configPath: string): Promise<FileSecretVault | null> {
@@ -712,19 +855,20 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    const win = mainWindow;
-    if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
+    showMainWindow();
   });
 
   void app.whenReady().then(async () => {
     app.setAppUserModelId("com.skyfall.desktop");
     registerProtocol();
     registerIpc();
-    host = await startHost();
-    mainWindow = createWindow();
+    const instance = await startHost();
+    host = instance;
+    const initialState = instance.getState();
+    applyShellPreferences(initialState);
+    mainWindow = createWindow(
+      SMOKE ? "shown" : startupWindowMode(initialState.config.general, tray !== null),
+    );
     // Populate the provider catalog from the local OpenCode install in the
     // background; startup never blocks on CLI discovery and smoke runs stay
     // hermetic against their temporary config.
@@ -739,10 +883,12 @@ if (!gotLock) {
   });
 
   app.on("window-all-closed", () => {
+    if (!isQuitting && tray) return;
     app.quit();
   });
 
   app.on("before-quit", () => {
+    isQuitting = true;
     if (smokeTimer) clearTimeout(smokeTimer);
     try {
       globalShortcut.unregisterAll();
@@ -750,6 +896,12 @@ if (!gotLock) {
       // Shortcut teardown is best effort during shutdown.
     }
     registeredVoiceHotkey = null;
+    try {
+      tray?.destroy();
+    } catch {
+      // Tray teardown is best effort during shutdown.
+    }
+    tray = null;
     host?.dispose();
     host = null;
   });

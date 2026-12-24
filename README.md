@@ -26,7 +26,9 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > backdrop and a 12-tab settings drawer), `AgentHost` runtime, policy/safety
 > gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
 > the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 202 passing tests; the Electron smoke test passes. The eval harness
+> covered by 214 passing tests; the Electron smoke test passes. The Windows
+> shell also has a working system tray (close-to-tray, Show/Hide/Quit menu) and
+> start-on-login / start-minimized wiring. The eval harness
 > covers 40 tile clicks, 22 reflex commands (each verified provider-free with
 > p95 well under 50 ms), multi-step fallback cases and 4 safety scenarios.
 > OpenSky-parity computer control is implemented end to end: on-demand JPEG
@@ -77,7 +79,7 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (202 tests) |
+| `npm test` | Runs all Node tests (214 tests) |
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
@@ -148,6 +150,20 @@ cleanly.
   default). **İleri / Geri / Kurulumu tamamla** and **Atla** persist
   `general.onboardingComplete: true`; General tab has a matching toggle and
   **Sihirbazı aç** button to replay it.
+- **Tray and startup:** with `general.showTray` on (default), Skyfall creates a
+  16/32 px tray icon whose menu offers **Skyfall'u göster**, **Gizle** and
+  **Çıkış**; left-click restores the window, and closing the window hides it to
+  the tray instead of exiting. If the tray cannot be created or is disabled,
+  closing exits normally so the process is never stranded hidden. A second
+  launch focuses/restores the existing window. `general.startOnLogin` is synced
+  to Electron's Windows login-item API under the app's AppUserModelId (packaged
+  builds launch the executable directly; dev runs pass the app path as an
+  argument) and only writes when the desired state differs from the registered
+  one, so a user-disabled Startup Apps entry is left untouched when it already
+  matches `startOnLogin`. `general.startMinimized` starts
+  hidden in the tray when available, otherwise minimized to the taskbar;
+  first-run onboarding always opens visibly. Smoke skips tray/login-item OS
+  mutation and verifies the bundled icon loads.
 - **Integrations tab:** live bridge status (HATA / ÇALIŞIYOR / BAŞLATILIYOR /
   KAPALI), fixed loopback bind and endpoint URLs, token storage state
   (encrypted vault or session-only), and explicit **Token'ı göster / Kopyala /
@@ -292,12 +308,14 @@ src/
   desktop/bridge.ts            IPC channel names and shared state types
   desktop/policy.ts            Consent/key/allowlist/helper/frame policy gate
   desktop/host.ts              Electron-independent AgentHost runtime
+  desktop/shell-prefs.ts       Pure tray/close/startup/login-item decisions
+  desktop/assets/              Tray icon (SVG source + 16/32 px PNGs)
   desktop/renderer/            Single-page console + 12-tab settings UI
   evals/                       Scripted eval harness and CLI
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (202)
+test/                          Node test runner tests (214)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -601,8 +619,8 @@ test exercises the overlay before capturing the main window.
 ## Not yet implemented (next milestones)
 
 - Local Whisper model backend for STT (current local option is Windows
-  System.Speech), provider STT, tray/start-on-login, per-app profiles and
-  config UX levels (Basic/Advanced/Expert, search, import/export).
+  System.Speech), provider STT, per-app profiles and config UX levels
+  (Basic/Advanced/Expert, search, import/export).
 - Installer/signing, CI egress tests and additional usability polish.
 
 ## Attribution
