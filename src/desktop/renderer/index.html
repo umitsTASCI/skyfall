@@ -88,11 +88,32 @@
             </div>
           </div>
 
+          <section class="session-panel" aria-label="Skyfall oturumu">
+            <div class="panel-head session-head">
+              <h2>Oturum</h2>
+              <span id="session-meta" class="session-meta"></span>
+              <span class="spacer"></span>
+              <button id="voice-reply-toggle" class="chip-toggle" type="button" aria-pressed="true" title="Otomatik sesli yanıt">Sesli yanıt</button>
+              <button id="new-session-button" class="text-btn" type="button" title="Yeni oturum başlat; önceki sohbet bağlamdan çıkar">Yeni oturum</button>
+              <button id="memory-button" class="text-btn" type="button" aria-expanded="false" aria-controls="memory-strip" title="Hafızayı ve öğretilenleri aç">Hafıza</button>
+              <button id="details-toggle" class="text-btn" type="button" aria-expanded="false" aria-controls="activity-panel" title="Adım adım ayrıntılı akışı göster">Ayrıntılar</button>
+            </div>
+            <div id="memory-strip" class="memory-strip" hidden></div>
+            <div id="session-timeline" class="session-timeline" aria-live="polite">
+              <div id="session-empty" class="session-empty">
+                <strong>Sürekli oturum hazır.</strong>
+                <span>Bir görev yazın; Skyfall siz durdurana kadar aynı oturumu ve öğrettiklerinizi hatırlar.</span>
+                <span class="session-empty-hint">Öğret: “hatırla: …” · Sil: “unut: …” · Güncelle: “güncelle: eski =&gt; yeni” · “yeni oturum”</span>
+              </div>
+              <div id="session-entries" class="session-entries"></div>
+            </div>
+          </section>
+
           <div class="composer">
             <textarea
               id="task-input"
-              rows="3"
-              placeholder="Ne yapmamı istersin?"
+              rows="2"
+              placeholder="Ne yapmamı istersin? Örn. hatırla: Sunucu 10.0.0.5"
               spellcheck="false"
               aria-label="Görev"
             ></textarea>
@@ -124,7 +145,7 @@
             </div>
           </div>
 
-          <div class="activity-panel">
+          <div id="activity-panel" class="activity-panel" hidden>
             <div class="panel-head">
               <h2>Akış</h2>
               <span id="session-status" class="status-text">HAZIR</span>

@@ -10,6 +10,7 @@ import {
   type ConfigLevel,
 } from "./config-ux.ts";
 import { VoiceAudioEngine, type VoiceAudioSettings } from "./audio.ts";
+import { LivePcmPlayer } from "./playback.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -79,6 +80,16 @@ const voiceWhisperBar = byId<HTMLProgressElement>("voice-whisper-bar");
 const clearLogButton = byId<HTMLButtonElement>("clear-log-button");
 const activity = byId<HTMLDivElement>("activity");
 const activityEmpty = byId<HTMLDivElement>("activity-empty");
+const activityPanel = byId<HTMLDivElement>("activity-panel");
+const sessionEntries = byId<HTMLDivElement>("session-entries");
+const sessionEmpty = byId<HTMLDivElement>("session-empty");
+const sessionMeta = byId<HTMLSpanElement>("session-meta");
+const sessionTimeline = byId<HTMLDivElement>("session-timeline");
+const memoryStrip = byId<HTMLDivElement>("memory-strip");
+const memoryButton = byId<HTMLButtonElement>("memory-button");
+const newSessionButton = byId<HTMLButtonElement>("new-session-button");
+const voiceReplyToggle = byId<HTMLButtonElement>("voice-reply-toggle");
+const detailsToggle = byId<HTMLButtonElement>("details-toggle");
 const railProviderBadge = byId<HTMLSpanElement>("rail-provider-badge");
 const railProvider = byId<HTMLDivElement>("rail-provider");
 const railPrivacy = byId<HTMLDivElement>("rail-privacy");
@@ -249,7 +260,16 @@ let whisperInstallBusy = false;
 let ttsVoices: TtsVoiceInfo[] | null = null;
 let ttsVoicesBusy = false;
 let voiceAudioEngine: VoiceAudioEngine | null = null;
+let livePcmPlayer: LivePcmPlayer | null = null;
+let liveReply = "";
 let smoothedVoiceLevel = 0;
+let memoryStripOpen = false;
+let memoryNotice: { text: string; tone: "ok" | "error" } | null = null;
+let memoryBusy = false;
+let memoryEditing: { kind: "fact" | "preference"; index: number } | null = null;
+let sessionSignature = "";
+let geminiKeyNotice: { text: string; tone: "ok" | "error" } | null = null;
+let geminiKeyBusy = false;
 
 const ONBOARDING_STEPS = [
   {
@@ -362,6 +382,346 @@ function appendActivity(kind: ActivityKind, title: string, detail?: string, time
 function clearActivity(): void {
   activity.replaceChildren();
   activityEmpty.hidden = false;
+}
+
+/* ---------- Persistent session, memory and details ---------- */
+
+function sessionTimeLabel(ts: number): string {
+  return new Date(ts).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function renderSession(): void {
+  if (!state) return;
+  const mem = state.memory;
+  const session = mem.session;
+  const entries = session.entries;
+  const totalMemory = mem.facts.length + mem.preferences.length;
+  const metaParts: string[] = [];
+  if (!mem.enabled) metaParts.push("hafıza kapalı");
+  else {
+    metaParts.push(mem.persistent ? "kalıcı yerel hafıza" : "oturum belleği");
+    if (totalMemory > 0) metaParts.push(`${totalMemory} öğretilen`);
+    if (mem.error) metaParts.push("hafıza hatası");
+  }
+  if (entries.length > 0) metaParts.push(`${entries.length} mesaj`);
+  const meta = metaParts.join(" · ");
+  if (sessionMeta.textContent !== meta) sessionMeta.textContent = meta;
+  sessionEmpty.hidden = entries.length > 0;
+  newSessionButton.disabled = !mem.enabled || memoryBusy;
+  const newSessionTitle = !mem.enabled
+    ? "Hafıza kapalı (Ayarlar → Ajan Davranışı)"
+    : "Yeni oturum başlat; önceki sohbet bağlamdan çıkar";
+  if (newSessionButton.title !== newSessionTitle) newSessionButton.title = newSessionTitle;
+
+  const signature = `${mem.enabled ? "1" : "0"}|${session.id}|${entries
+    .map((entry) => `${entry.role}:${entry.at}:${entry.text}`)
+    .join("\u0001")}`;
+  if (signature === sessionSignature) return;
+  sessionSignature = signature;
+  sessionEntries.replaceChildren();
+  for (const entry of entries) {
+    const item = h("article", `session-entry session-entry-${entry.role}`);
+    const head = h("div", "session-entry-meta");
+    head.append(
+      h("span", "session-entry-role", entry.role === "user" ? "Siz" : "Skyfall"),
+      h("span", "session-entry-time", sessionTimeLabel(entry.at)),
+    );
+    item.append(head, h("div", "session-entry-text", entry.text));
+    sessionEntries.append(item);
+  }
+  sessionTimeline.scrollTop = sessionTimeline.scrollHeight;
+}
+
+function memorySuccessText(op: string): string {
+  switch (op) {
+    case "add_fact":
+      return "Bilgi hafızaya eklendi.";
+    case "replace_fact":
+      return "Bilgi güncellendi.";
+    case "remove_fact":
+      return "Bilgi hafızadan silindi.";
+    case "clear_facts":
+      return "Bilgiler temizlendi.";
+    case "add_preference":
+      return "Tercih kaydedildi.";
+    case "replace_preference":
+      return "Tercih güncellendi.";
+    case "remove_preference":
+      return "Tercih silindi.";
+    case "clear_preferences":
+      return "Tercihler temizlendi.";
+    case "new_session":
+      return "Yeni oturum başladı.";
+    case "clear_all":
+      return "Hafıza tamamen temizlendi.";
+    default:
+      return "Hafıza güncellendi.";
+  }
+}
+
+function memoryStripEditing(): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || !memoryStrip.contains(active)) return false;
+  const tag = active.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA";
+}
+
+async function runMemoryAction(action: Record<string, unknown>): Promise<boolean> {
+  if (!state || memoryBusy) return false;
+  const op = typeof action.op === "string" ? action.op : "";
+  memoryBusy = true;
+  memoryNotice = null;
+  renderMemoryStrip(true);
+  try {
+    const result = await skyfall.updateMemory(action);
+    if (!result.ok) {
+      memoryNotice = { text: result.errors[0] ?? "Hafıza işlemi başarısız.", tone: "error" };
+      return false;
+    }
+    memoryEditing = null;
+    applyState(result.state);
+    memoryNotice = { text: memorySuccessText(op), tone: "ok" };
+    if (op === "new_session") {
+      appendActivity("info", "Yeni oturum başlatıldı.", "Önceki sohbet bağlamdan çıkarıldı.");
+    }
+    return true;
+  } catch (error) {
+    memoryNotice = {
+      text: error instanceof Error ? error.message : "Hafıza işlemi başarısız.",
+      tone: "error",
+    };
+    return false;
+  } finally {
+    memoryBusy = false;
+    renderMemoryStrip(true);
+    renderSession();
+  }
+}
+
+function renderMemoryStrip(force = false): void {
+  if (!state) return;
+  memoryStrip.hidden = !memoryStripOpen;
+  memoryButton.setAttribute("aria-expanded", String(memoryStripOpen));
+  memoryButton.classList.toggle("is-open", memoryStripOpen);
+  const mem = state.memory;
+  const total = mem.facts.length + mem.preferences.length;
+  const label = total > 0 ? `Hafıza · ${total}` : "Hafıza";
+  if (memoryButton.textContent !== label) memoryButton.textContent = label;
+  if (!memoryStripOpen) return;
+  if (!force && memoryStripEditing()) return;
+
+  memoryStrip.replaceChildren();
+  const head = h("div", "memory-head");
+  head.append(
+    h("span", "memory-title", "Yerel hafıza"),
+    h(
+      "span",
+      "memory-sub",
+      mem.enabled
+        ? mem.persistent
+          ? "şifreli · bu bilgisayarda"
+          : "oturum belleği"
+        : "kapalı",
+    ),
+  );
+  memoryStrip.append(head);
+  if (!mem.enabled) {
+    memoryStrip.append(
+      h("p", "memory-note memory-note-warn", "Hafıza kapalı. Açmak için Ayarlar → Ajan Davranışı → Hafıza."),
+    );
+  }
+  if (mem.error) memoryStrip.append(h("p", "memory-note memory-note-error", mem.error));
+  if (memoryNotice) {
+    memoryStrip.append(
+      h(
+        "p",
+        `memory-note ${memoryNotice.tone === "error" ? "memory-note-error" : "memory-note-ok"}`,
+        memoryNotice.text,
+      ),
+    );
+  }
+
+  const buildSection = (
+    kind: "fact" | "preference",
+    title: string,
+    emptyText: string,
+    placeholder: string,
+    items: string[],
+    maxLength: number,
+  ): void => {
+    const section = h("section", "memory-section");
+    const heading = h("div", "memory-section-head");
+    heading.append(h("span", "memory-section-title", title), h("span", "memory-count", String(items.length)));
+    section.append(heading);
+    const list = h("div", "memory-list");
+    if (items.length === 0) list.append(h("div", "memory-empty", emptyText));
+    items.forEach((text, index) => {
+      const editing = memoryEditing?.kind === kind && memoryEditing.index === index;
+      const row = h("div", editing ? "memory-row is-editing" : "memory-row");
+      if (editing) {
+        const input = h("input", "inp memory-input memory-edit-input");
+        input.type = "text";
+        input.value = text;
+        input.maxLength = maxLength;
+        input.spellcheck = false;
+        input.disabled = memoryBusy;
+        input.setAttribute("aria-label", `${title} kaydını düzenle`);
+        const save = h("button", "btn btn-sm btn-primary", "Kaydet");
+        save.type = "button";
+        save.disabled = memoryBusy;
+        const cancel = h("button", "text-btn", "Vazgeç");
+        cancel.type = "button";
+        cancel.disabled = memoryBusy;
+        const commit = (): void => {
+          const next = input.value.trim();
+          if (!next) {
+            memoryNotice = { text: "Kaydedilecek metin boş.", tone: "error" };
+            renderMemoryStrip(true);
+            return;
+          }
+          void runMemoryAction({
+            op: kind === "fact" ? "replace_fact" : "replace_preference",
+            index,
+            text: next,
+          });
+        };
+        save.addEventListener("click", commit);
+        cancel.addEventListener("click", () => {
+          memoryEditing = null;
+          renderMemoryStrip(true);
+        });
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            commit();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            memoryEditing = null;
+            renderMemoryStrip(true);
+          }
+        });
+        row.append(input, save, cancel);
+      } else {
+        row.append(h("span", "memory-text", text));
+        const edit = h("button", "memory-action", "Düzenle");
+        edit.type = "button";
+        edit.title = "Bu kaydı güncelle";
+        edit.disabled = memoryBusy || !mem.enabled;
+        edit.addEventListener("click", () => {
+          memoryEditing = { kind, index };
+          memoryNotice = null;
+          renderMemoryStrip(true);
+          const field = memoryStrip.querySelector<HTMLInputElement>(".memory-edit-input");
+          field?.focus();
+          field?.select();
+        });
+        const remove = h("button", "memory-action memory-action-danger", "Sil");
+        remove.type = "button";
+        remove.title = "Bu kaydı hafızadan sil";
+        remove.disabled = memoryBusy || !mem.enabled;
+        remove.addEventListener("click", () => {
+          void runMemoryAction({
+            op: kind === "fact" ? "remove_fact" : "remove_preference",
+            index,
+          });
+        });
+        row.append(edit, remove);
+      }
+      list.append(row);
+    });
+    section.append(list);
+
+    const addRow = h("div", "memory-add");
+    const addInput = h("input", "inp memory-input");
+    addInput.type = "text";
+    addInput.placeholder = placeholder;
+    addInput.maxLength = maxLength;
+    addInput.spellcheck = false;
+    addInput.disabled = !mem.enabled || memoryBusy;
+    addInput.setAttribute("aria-label", placeholder);
+    const addButton = h("button", "btn btn-sm", "Ekle");
+    addButton.type = "button";
+    addButton.disabled = !mem.enabled || memoryBusy;
+    const add = (): void => {
+      if (memoryBusy) return;
+      const value = addInput.value.trim();
+      if (!value) {
+        memoryNotice = { text: "Kaydedilecek metin boş.", tone: "error" };
+        renderMemoryStrip(true);
+        return;
+      }
+      memoryEditing = null;
+      void runMemoryAction({ op: kind === "fact" ? "add_fact" : "add_preference", text: value });
+    };
+    addButton.addEventListener("click", add);
+    addInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        add();
+      }
+    });
+    addRow.append(addInput, addButton);
+    section.append(addRow);
+    memoryStrip.append(section);
+  };
+
+  buildSection("fact", "Bilgiler", "Henüz öğretilmiş bilgi yok.", "Yeni bilgi ekle…", mem.facts, 400);
+  buildSection(
+    "preference",
+    "Tercihler",
+    "Henüz tercih yok.",
+    "Yeni tercih ekle… (örn. Kısa yanıt ver)",
+    mem.preferences,
+    200,
+  );
+
+  const foot = h("div", "memory-foot");
+  const hint = h("span", "memory-foot-hint", "Komutla: “hatırla: …” · “unut: …” · “güncelle: eski => yeni”");
+  const clear = h("button", "text-btn memory-clear", "Tümünü temizle");
+  clear.type = "button";
+  clear.disabled = memoryBusy || !mem.enabled;
+  clear.addEventListener("click", () => {
+    if (!state) return;
+    openConfirm(
+      "Hafıza tamamen temizlensin mi?",
+      "Tüm bilgiler, tercihler ve oturum geçmişi bu bilgisayardaki şifreli hafızadan silinir. Bu işlem geri alınamaz.",
+      "Temizle",
+      () => {
+        void runMemoryAction({ op: "clear_all" });
+      },
+    );
+  });
+  foot.append(hint, clear);
+  memoryStrip.append(foot);
+}
+
+function renderVoiceReplyToggle(): void {
+  if (!state) return;
+  const on = state.config.voice.speakReplies === true;
+  const ttsOff = state.config.voice.tts === "off";
+  voiceReplyToggle.setAttribute("aria-pressed", String(on));
+  voiceReplyToggle.classList.toggle("is-on", on);
+  voiceReplyToggle.disabled = ttsOff;
+  voiceReplyToggle.title = ttsOff
+    ? "Seslendirme kapalı (Ayarlar → Ses)"
+    : on
+      ? "Otomatik sesli yanıtlar açık; kapatmak için tıklayın"
+      : "Otomatik sesli yanıtlar kapalı; açmak için tıklayın";
+}
+
+function syncDetailsToggle(): void {
+  const open = !activityPanel.hidden;
+  detailsToggle.setAttribute("aria-expanded", String(open));
+  detailsToggle.classList.toggle("is-open", open);
+  const label = open ? "Ayrıntıları gizle" : "Ayrıntılar";
+  if (detailsToggle.textContent !== label) detailsToggle.textContent = label;
+}
+
+function toggleDetails(): void {
+  activityPanel.hidden = !activityPanel.hidden;
+  syncDetailsToggle();
+  if (!activityPanel.hidden) activity.scrollTop = activity.scrollHeight;
 }
 
 /* ---------- Mode handling ---------- */
@@ -617,7 +977,7 @@ function renderComposer(): void {
   if (live.active) {
     voicePhase.textContent = livePhaseLabel(live.phase);
     voiceModeTag.textContent = "CANLI";
-    const caption = liveCaption.trim();
+    const caption = (liveCaption.trim() || (live.phase === "speaking" || live.phase === "thinking" ? liveReply.trim() : ""));
     voicePartial.hidden = caption.length === 0;
     voicePartial.textContent = caption;
     const whisper = whisperSetupText(voice.whisper);
@@ -664,14 +1024,43 @@ function ensureVoiceAudioEngine(): VoiceAudioEngine {
     onUtterance: (wavBase64, durationMs, reason) => {
       skyfall.sendVoiceCaptureEvent({ type: "utterance", wavBase64, durationMs, reason });
     },
+    onAudioChunk: (pcmBase64) => {
+      skyfall.sendVoiceCaptureEvent({ type: "audio", pcmBase64 });
+    },
     onError: (code, message) => {
       skyfall.sendVoiceCaptureEvent({ type: "error", code, message });
     },
     onStopped: () => {
+      livePcmPlayer?.stop();
       skyfall.sendVoiceCaptureEvent({ type: "stopped" });
     },
   });
   return voiceAudioEngine;
+}
+
+function ensureLivePcmPlayer(): LivePcmPlayer {
+  if (livePcmPlayer) return livePcmPlayer;
+  livePcmPlayer = new LivePcmPlayer({
+    onStateChange: (playing) => {
+      skyfall.sendVoiceCaptureEvent({ type: "playback", playing });
+    },
+  });
+  return livePcmPlayer;
+}
+
+function handleLiveAudioEvent(event: import("../bridge.ts").LiveAudioEvent): void {
+  const player = ensureLivePcmPlayer();
+  switch (event.kind) {
+    case "audio":
+      player.enqueue(event.data, event.mimeType);
+      return;
+    case "flush":
+      player.flush();
+      return;
+    case "stop":
+      player.stop();
+      return;
+  }
 }
 
 function handleVoiceCaptureCommand(command: VoiceCaptureCommand): void {
@@ -701,6 +1090,7 @@ function handleVoiceCaptureCommand(command: VoiceCaptureCommand): void {
       return;
     case "stop":
       engine.stop();
+      livePcmPlayer?.stop();
       return;
     case "tts":
       engine.setTtsSpeaking(command.speaking);
@@ -724,6 +1114,7 @@ async function runTask(): Promise<void> {
   lastCommand = task;
   const result = await skyfall.run(task);
   if (result.accepted) {
+    taskInput.value = "";
     busy = true;
     renderComposer();
     renderPaletteIfVisible();
@@ -936,6 +1327,7 @@ function applyState(next: HostState): void {
   applyTheme();
   busy = next.agent.running;
   liveCaption = next.voice.live.partial ?? "";
+  if (!next.voice.live.active) liveReply = "";
   if (!next.integrations.enabled) {
     // Hide any revealed token as soon as the bridge is disabled.
     integrationTokenReveal = null;
@@ -963,6 +1355,10 @@ function applyState(next: HostState): void {
 function renderAll(): void {
   renderTitlebar();
   renderModes();
+  renderSession();
+  renderMemoryStrip();
+  renderVoiceReplyToggle();
+  syncDetailsToggle();
   renderComposer();
   renderRail();
   renderKillBanner();
@@ -996,6 +1392,7 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
   switch (event.kind) {
     case "listening":
       liveCaption = "";
+      liveReply = "";
       appendActivity(
         "info",
         event.source === "hotkey"
@@ -1014,11 +1411,13 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
       return;
     case "stopped":
       liveCaption = "";
+      liveReply = "";
       appendActivity("info", "Dinleme bitti.", voiceStopReasonLabel(event.reason), at);
       renderComposer();
       return;
     case "transcript":
       liveCaption = "";
+      liveReply = "";
       appendActivity(
         "info",
         "Sesli komut",
@@ -1031,12 +1430,25 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
       liveCaption = event.text;
       renderComposer();
       return;
+    case "reply_partial":
+      liveReply = event.text;
+      renderComposer();
+      return;
+    case "reply":
+      liveReply = "";
+      appendActivity("say", `Skyfall: ${truncate(event.text, 200)}`, undefined, at);
+      renderComposer();
+      return;
     case "phase":
       liveCaption = "";
+      if (event.phase === "listening" || event.phase === "starting" || event.phase === "off") {
+        liveReply = "";
+      }
       renderComposer();
       return;
     case "barge_in":
       liveCaption = "";
+      liveReply = "";
       appendActivity("info", "Söz kesildi.", "Skyfall sustu; yeni komut dinleniyor.", at);
       renderComposer();
       return;
@@ -1513,6 +1925,7 @@ function clearIntegrationView(): void {
   integrationTokenReveal = null;
   integrationNotice = null;
   voiceNotice = null;
+  geminiKeyNotice = null;
 }
 
 function openSettings(tab?: string): void {
@@ -2839,25 +3252,117 @@ function buildVisionTab(panel: HTMLElement): void {
   addNote(panel, "Güvenli alan (şifre) tespiti OCR'dan bağımsızdır; güvenli alan işaretlendiğinde yazma eylemleri yerel politikayla engellenir. OCR metni yalnızca hedef listesi ve ekran metnine eklenir; bulut sağlayıcıya çerçeve gönderilmez.");
 }
 
+async function submitGeminiKey(input: HTMLInputElement): Promise<void> {
+  if (geminiKeyBusy) return;
+  const key = input.value.trim();
+  input.value = "";
+  if (!key) {
+    geminiKeyNotice = { text: "API anahtarı boş olamaz.", tone: "error" };
+    renderSettingsTab(true);
+    return;
+  }
+  geminiKeyBusy = true;
+  geminiKeyNotice = null;
+  renderSettingsTab(true);
+  try {
+    const result = await skyfall.setVoiceKey(key);
+    if (!result.ok) {
+      geminiKeyNotice = {
+        text: result.errors[0] ?? "Gemini API anahtarı kaydedilemedi.",
+        tone: "error",
+      };
+    } else {
+      applyState(result.state);
+      geminiKeyNotice = {
+        text: result.state.vault.persistent
+          ? "Gemini API anahtarı DPAPI kasasına kaydedildi."
+          : "Gemini API anahtarı oturum belleğine alındı (kasa yok).",
+        tone: "ok",
+      };
+    }
+  } catch (error) {
+    geminiKeyNotice = {
+      text: error instanceof Error ? error.message : "Gemini API anahtarı kaydedilemedi.",
+      tone: "error",
+    };
+  } finally {
+    geminiKeyBusy = false;
+    renderSettingsTab(true);
+  }
+}
+
+async function clearGeminiKey(): Promise<void> {
+  if (geminiKeyBusy) return;
+  geminiKeyBusy = true;
+  geminiKeyNotice = null;
+  renderSettingsTab(true);
+  try {
+    const result = await skyfall.clearVoiceKey();
+    if (!result.ok) {
+      geminiKeyNotice = {
+        text: result.errors[0] ?? "Gemini API anahtarı silinemedi.",
+        tone: "error",
+      };
+    } else {
+      applyState(result.state);
+      geminiKeyNotice = { text: "Gemini API anahtarı kasadan silindi.", tone: "ok" };
+    }
+  } catch (error) {
+    geminiKeyNotice = {
+      text: error instanceof Error ? error.message : "Gemini API anahtarı silinemedi.",
+      tone: "error",
+    };
+  } finally {
+    geminiKeyBusy = false;
+    renderSettingsTab(true);
+  }
+}
+
 function buildVoiceTab(panel: HTMLElement): void {
   if (!state) return;
   const voice = state.voice;
   const live = voice.live;
   const whisper = voice.whisper;
+  const gem = voice.gemini;
   const activeLevel = effectiveSettingsLevel();
   const sttStatus = `${voice.stt.backend} · ${voice.stt.mode}${voice.stt.available ? "" : " · kullanılamıyor"}`;
   const ttsStatus = `${voice.tts.backend} · ${voice.tts.mode}${voice.tts.available ? "" : " · kapalı"}`;
   const liveStatus = !voice.enabled
     ? "kapalı"
     : live.active
-      ? `etkin · ${livePhaseLabel(live.phase).replace("…", "")}`
+      ? `etkin · ${livePhaseLabel(live.phase).replace("…", "")}${
+          live.backend === "gemini"
+            ? " · Gemini Live"
+            : live.backend === "local"
+              ? " · yerel Whisper"
+              : ""
+        }`
       : live.available
         ? "hazır"
         : !voice.liveMode
           ? "kapalı (tek seferlik sesli komut)"
-          : voice.stt.mode !== "local_whisper"
-            ? "yerel Whisper seçili değil"
-            : "kullanılamıyor";
+          : state.config.voice.liveBackend === "gemini" || state.config.voice.liveBackend === "auto"
+            ? !gem.permitted && !gem.keyConfigured
+              ? "Gemini için API anahtarı ve bulut ses izni gerekli"
+              : !gem.keyConfigured
+                ? "Gemini API anahtarı yok"
+                : !gem.permitted
+                  ? "Gemini bulut ses izni yok"
+                  : "kullanılamıyor"
+            : voice.stt.mode !== "local_whisper"
+              ? "yerel Whisper seçili değil"
+              : "kullanılamıyor";
+  const geminiStatus = gem.active
+    ? `etkin · ${gem.model}`
+    : gem.error
+      ? `hazır değil · ${gem.error}`
+      : gem.permitted && gem.keyConfigured
+        ? `hazır · ${gem.model}`
+        : !gem.keyConfigured && !gem.permitted
+          ? "API anahtarı yok · bulut ses izni yok"
+          : !gem.keyConfigured
+            ? "API anahtarı yok"
+            : "bulut ses izni yok";
   const whisperProgress = whisperSetupText(whisper);
   const whisperStatus = whisper.ready
     ? `hazır · ${whisper.model}`
@@ -2870,7 +3375,7 @@ function buildVoiceTab(panel: HTMLElement): void {
 
   addIntro(
     panel,
-    "Canlı ses tüm modellerde çalışır: mikrofon sesi bu bilgisayarda yerel Whisper ile yazıya çevrilir, ajan yanıtı seslendirilir ve mikrofon açık kaldıkça dinleme kesintisiz sürer. Ses ve metin bu bilgisayardan çıkmaz.",
+    "Canlı ses tüm modellerde çalışır. Yerel modda mikrofon sesi bu bilgisayarda Whisper ile yazıya çevrilir ve ajan yanıtı seslendirilir; ses ve metin bilgisayardan çıkmaz. Gemini Live seçilip izin verildiğinde ses canlı akış olarak Google'a gider.",
   );
   const statusFields: FieldDef[] = [
     fInfo(
@@ -2884,6 +3389,7 @@ function buildVoiceTab(panel: HTMLElement): void {
             : "kapalı",
     ),
     fInfo("Canlı ses", liveStatus),
+    fInfo("Gemini Live", geminiStatus),
     fInfo("Yerel Whisper", whisperStatus),
     fInfo("Konuşma tanıma motoru", sttStatus),
     fInfo("Seslendirme motoru", voice.speaking ? `${ttsStatus} · konuşuyor` : ttsStatus),
@@ -2902,6 +3408,9 @@ function buildVoiceTab(panel: HTMLElement): void {
     fToggle("Canlı ses modu (sürekli dinleme)", "voice.liveMode", {
       help: "Tüm modellerde çalışır: konuşmanız yerel Whisper ile yazıya dökülür, ajan yanıtlar, yanıt seslendirilir ve siz durdurana kadar mikrofon açık kalır.",
     }),
+    fToggle("Otomatik sesli yanıt", "voice.speakReplies", {
+      help: "Yanıtlar otomatik seslendirilir; kapatırsanız yalnızca yazılı yanıt görürsünüz. Ana ekrandaki 'Sesli yanıt' düğmesi de bu ayarı değiştirir.",
+    }),
     fToggle("Mikrofon açıkken efektler", "voice.effects", {
       help: "Mikrofon açılışında, konuşma algılanınca ve komut gönderilince yumuşak sesli ipuçları; canlı dalga ve ışık geri bildirimi.",
     }),
@@ -2914,6 +3423,128 @@ function buildVoiceTab(panel: HTMLElement): void {
       help: "Konuşurken son 5 saniyeden ara metin yakalanır; yazı akışı canlı görünür.",
     }),
   ]);
+
+  addGroup(panel, "GEMINI LIVE (BULUT SES)", [
+    fSelect(
+      "Canlı ses arka ucu",
+      "voice.liveBackend",
+      [
+        { value: "auto", label: "Otomatik — Gemini hazırsa bulut, değilse yerel Whisper" },
+        { value: "local_whisper", label: "Yalnızca yerel Whisper — ses buluta gitmez" },
+        { value: "gemini", label: "Gemini Live — bulut ses" },
+      ],
+      {
+        help: "Gemini Live yalnızca API anahtarı, 'Bulutla ses paylaş' izni ve Google/Gemini sağlayıcı izni birlikte açıkken çalışır. Gemini başlatılamazsa yerel Whisper'a düşülür; yerel seçili değilse oturum başlamaz. Ekran kareleri bu izinden ayrıdır ve yalnızca 'Bulutla kare paylaş' da açıksa gönderilir.",
+      },
+    ),
+    fText("Gemini Live modeli", "voice.geminiModel", {
+      level: "advanced",
+      placeholder: "gemini-4-live",
+      help: "Gemini Live oturumunda kullanılan model kimliği.",
+    }),
+    fText("Gemini sesi", "voice.geminiVoice", {
+      level: "advanced",
+      placeholder: "Zephyr",
+      help: "Gemini Live seslendirme sesi (örn. Zephyr, Puck, Charon, Kore, Fenrir, Aoede).",
+    }),
+  ]);
+
+  const gemGroup = h("section", "settings-group");
+  gemGroup.dataset.groupTitle = "GEMINI LIVE BAĞLANTISI";
+  gemGroup.append(h("div", "settings-group-title", "GEMINI LIVE BAĞLANTISI"));
+  const gemField = h("div", "field field-wide");
+  const gemInfo = h("div", "field-info");
+  gemInfo.append(
+    h("span", "field-label", "Gemini API anahtarı"),
+    h(
+      "span",
+      "field-help",
+      gem.keyConfigured
+        ? "Anahtar şifreli yerel kasada (vault.bin) kayıtlı; düz metin diske yazılmaz ve arayüze geri okunmaz. Sağlayıcı anahtarı (google / gemini) da kullanılabilir."
+        : "Google AI Studio anahtarı yalnızca ana süreçte kullanılır ve DPAPI ile şifrelenmiş yerel kasaya yazılır. Google sağlayıcı anahtarı da varsa otomatik kullanılır.",
+    ),
+  );
+  const gemRow = h("div", "key-row");
+  const gemInput = h("input", "inp");
+  gemInput.id = "voice-gemini-key-input";
+  gemInput.type = "password";
+  gemInput.autocomplete = "off";
+  gemInput.spellcheck = false;
+  gemInput.disabled = geminiKeyBusy;
+  gemInput.setAttribute("aria-label", "Gemini API anahtarı");
+  gemInput.placeholder = gem.keyConfigured
+    ? "Yeni anahtar gir (mevcut anahtar gizli)"
+    : "AIza…";
+  const gemSave = h(
+    "button",
+    "btn btn-sm",
+    geminiKeyBusy ? "Kaydediliyor…" : gem.keyConfigured ? "Değiştir" : "Kaydet",
+  );
+  gemSave.type = "button";
+  gemSave.id = "voice-gemini-key-save";
+  gemSave.disabled = geminiKeyBusy;
+  const gemClear = h("button", "btn btn-ghost btn-sm", "Sil");
+  gemClear.type = "button";
+  gemClear.id = "voice-gemini-key-clear";
+  gemClear.disabled = !gem.keyConfigured || geminiKeyBusy;
+  gemSave.addEventListener("click", () => {
+    void submitGeminiKey(gemInput);
+  });
+  gemInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void submitGeminiKey(gemInput);
+    }
+  });
+  gemClear.addEventListener("click", () => {
+    void clearGeminiKey();
+  });
+  gemRow.append(gemInput, gemSave, gemClear);
+  gemField.append(gemInfo, gemRow);
+  gemGroup.append(gemField);
+
+  const gemStatusRow = h("div", "field field-wide field-readonly");
+  const gemStatusInfo = h("div", "field-info");
+  gemStatusInfo.append(
+    h("span", "field-label", "Gemini Live durumu"),
+    h(
+      "span",
+      "field-help",
+      "Anahtar ve izinler burada doğrulanır; gerçek bağlantı mikrofon açıldığında kurulur.",
+    ),
+  );
+  gemStatusRow.append(gemStatusInfo, h("span", "readonly-value", geminiStatus));
+  gemGroup.append(gemStatusRow);
+
+  const gemNotes: string[] = [];
+  if (gem.error) gemNotes.push(`Gemini hatası: ${gem.error}`);
+  if (state.config.privacy.localOnly) {
+    gemNotes.push("Yalnızca yerel mod açık; bulut ses ve Gemini Live engellenir (Gizlilik & Veri → Yerel mod).");
+  }
+  if (!state.config.privacy.shareAudioWithCloud) {
+    gemNotes.push("Bulut ses paylaşımı kapalı: Gizlilik & Veri → Paylaşım → 'Bulutla ses paylaş' seçeneğini açın.");
+  }
+  if (!gem.permitted) {
+    gemNotes.push("Google/Gemini sağlayıcı izni yok: Gizlilik & Veri → Sağlayıcı izinleri → google anahtarını açın.");
+  }
+  for (const line of gemNotes) gemGroup.append(h("p", "tab-note cap-note", line));
+  if (geminiKeyNotice) {
+    gemGroup.append(
+      h(
+        "p",
+        `tab-note cap-note ${geminiKeyNotice.tone === "error" ? "integration-error" : "integration-ok"}`,
+        geminiKeyNotice.text,
+      ),
+    );
+  }
+  gemGroup.append(
+    h(
+      "p",
+      "tab-note cap-note",
+      "Gemini Live seçildiğinde mikrofon sesi canlı akış olarak Google'a gider. Ekran kareleri bu izinden ayrıdır ve yalnızca 'Bulutla kare paylaş' da açıksa paylaşılır; sağlayıcı izni olmadan hiçbir bulut isteği yapılmaz.",
+    ),
+  );
+  panel.append(gemGroup);
 
   const whisperGroupNeeded =
     levelAtLeast(activeLevel, "advanced") ||
@@ -3201,7 +3832,7 @@ function buildVoiceTab(panel: HTMLElement): void {
 
   addNote(
     panel,
-    "Uyandırma kelimesi yalnızca bas-konuş kapalıyken zorunludur; canlı modda uyandırma sonrası takip penceresi boyunca ek komutlar doğrudan dinlenir. Canlı ses tüm metin tabanlı modellerle çalışır; modelin yerel 'live' ses desteği gerekmez. Ses bulutla paylaşılmaz.",
+    "Uyandırma kelimesi yalnızca bas-konuş kapalıyken zorunludur; canlı modda uyandırma sonrası takip penceresi boyunca ek komutlar doğrudan dinlenir. Canlı ses tüm metin tabanlı modellerle çalışır; modelin yerel 'live' ses desteği gerekmez. Yerel Whisper seçiliyken ses bulutla paylaşılmaz; Gemini Live yalnızca açık anahtar ve izinlerle sesi buluta gönderir.",
   );
 }
 
@@ -3243,6 +3874,86 @@ function buildAgentTab(panel: HTMLElement): void {
       help: "Yıkıcı kısayollar ve izin isteyen eylemler her zaman yerel onay ister.",
     }),
   ]);
+  addGroup(panel, "FARE DENETİMİ", [
+    fToggle("Fare denetimi", "mouse.enabled", {
+      help: "Skyfall tıklama, sürükleme, kaydırma ve tekerlek eylemlerini gerçek Windows fare girişiyle uygular; yerel güvenlik kapısı ve onay kuralları aynen geçerlidir.",
+    }),
+    fToggle("Yumuşak imleç hareketi", "mouse.smoothMove", {
+      level: "advanced",
+      help: "İmleç hedefe tek sıçramayla değil, kısa yumuşak bir yörüngeyle gider.",
+    }),
+    fNumber("Hareket süresi", "mouse.moveDurationMs", {
+      level: "advanced",
+      min: 20,
+      max: 3000,
+      step: 10,
+      unit: "ms",
+      help: "Yumuşak imleç hareketinin süresi.",
+    }),
+    fToggle("Bitince imleci eski yerine döndür", "mouse.restoreCursor", {
+      level: "advanced",
+      help: "Eylem başlamadan önceki imleç konumu hatırlanır ve iş bitince geri yüklenir.",
+    }),
+    fToggle("Kullanıcı sürüklerse bırak", "mouse.guardUserDrag", {
+      level: "advanced",
+      help: "Skyfall hareket ederken siz fareyi kullanırsanız denetim size geçer ve otomasyon durur.",
+    }),
+    fNumber("Devralma mesafesi", "mouse.takeoverDistancePx", {
+      level: "advanced",
+      min: 20,
+      max: 2000,
+      step: 10,
+      unit: "px",
+      help: "Gerçek imleç istenen konumdan bu kadar uzaklaşırsa hareket iptal edilir.",
+    }),
+    fNumber("Tekerlek beklemesi", "mouse.wheelRestMs", {
+      level: "advanced",
+      min: 0,
+      max: 2000,
+      step: 10,
+      unit: "ms",
+      help: "Tekerlek kaydırmasından sonra arayüzün oturması için beklenen süre.",
+    }),
+  ]);
+  addGroup(panel, "HAFIZA VE SÜREKLİ OTURUM", [
+    fToggle("Sürekli hafıza", "memory.enabled", {
+      help: "Aynı oturum siz durdurana kadar açık kalır; öğretilen bilgiler, tercihler ve son sohbet bağlamı sonraki görevlere eklenir. Veriler bu bilgisayarda şifreli saklanır.",
+    }),
+    fToggle("Oturum geçmişini şifreli sakla", "memory.persistSession", {
+      level: "advanced",
+      help: "Kapatılırsa sohbet geçmişi ve öğretilenler yalnızca bu oturumun belleğinde tutulur, diske yazılmaz.",
+    }),
+    fNumber("Bağlama eklenecek son tur", "memory.sessionContextTurns", {
+      level: "advanced",
+      min: 1,
+      max: 20,
+      step: 1,
+      unit: "tur",
+      help: "Her görevde modele bağlam olarak verilecek son sohbet turu sayısı.",
+    }),
+    fNumber("Azami bilgi sayısı", "memory.maxFacts", {
+      level: "advanced",
+      min: 4,
+      max: 100,
+      step: 1,
+      help: "Hafızada tutulacak en fazla öğretilmiş bilgi.",
+    }),
+    fNumber("Azami tercih sayısı", "memory.maxPreferences", {
+      level: "advanced",
+      min: 4,
+      max: 50,
+      step: 1,
+      help: "Hafızada tutulacak en fazla tercih.",
+    }),
+    fToggle("Tercihleri otomatik çıkar", "memory.autoExtractPreferences", {
+      level: "advanced",
+      help: "Görev metninde açıkça belirttiğiniz tercihler (örn. 'kısa yanıt ver') yerel olarak hafızaya eklenir.",
+    }),
+  ]);
+  addNote(
+    panel,
+    "Hafızayı düzenlemek, silmek veya sıfırlamak için oturum başlığındaki 'Hafıza' düğmesini kullanın. Komutla da öğretebilirsiniz: “hatırla: …”, “unut: …”, “güncelle: eski => yeni”, “yeni oturum”. Gizli bilgiye benzeyen metinler hafızaya kaydedilmez.",
+  );
 }
 
 function buildSafetyTab(panel: HTMLElement): void {
@@ -5016,6 +5727,27 @@ function wireEvents(): void {
     if (!composerError.hidden) showComposerError(null);
   });
   clearLogButton.addEventListener("click", clearActivity);
+  detailsToggle.addEventListener("click", toggleDetails);
+  memoryButton.addEventListener("click", () => {
+    memoryStripOpen = !memoryStripOpen;
+    memoryNotice = null;
+    memoryEditing = null;
+    renderMemoryStrip(true);
+  });
+  newSessionButton.addEventListener("click", () => {
+    if (!state || memoryBusy) return;
+    void runMemoryAction({ op: "new_session" }).then((ok) => {
+      if (!ok) {
+        memoryStripOpen = true;
+        renderMemoryStrip(true);
+      }
+    });
+  });
+  voiceReplyToggle.addEventListener("click", () => {
+    if (!state || state.config.voice.tts === "off") return;
+    const next = state.config.voice.speakReplies !== true;
+    void savePatch({ voice: { speakReplies: next } });
+  });
   approveButton.addEventListener("click", () => resolveApproval(true));
   denyButton.addEventListener("click", () => resolveApproval(false));
   rearmButton.addEventListener("click", () => {
@@ -5106,6 +5838,7 @@ async function init(): Promise<void> {
   skyfall.onOpenSettings((tab) => openSettings(tab));
   skyfall.onVoiceCaptureCommand((command) => handleVoiceCaptureCommand(command));
   skyfall.onVoiceLevel((level) => applyVoiceLevel(level));
+  skyfall.onLiveAudio((event) => handleLiveAudioEvent(event));
   void skyfall.voiceCaptureReady().catch(() => {});
   const initial = await skyfall.getState();
   if (initial) applyState(initial);

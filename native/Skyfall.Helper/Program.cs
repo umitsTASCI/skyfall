@@ -21,7 +21,7 @@ internal sealed class HelperException : Exception
 
 internal static class Program
 {
-    private const string Version = "0.2.0";
+    private const string Version = "0.3.0";
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_SYSKEYDOWN = 0x0104;
@@ -210,6 +210,18 @@ internal static class Program
                 return new { armed = IsArmed(), hookActive = Volatile.Read(ref _hookActive), dryRun = _dryRun };
             case "input":
                 return await Task.Run(() => PerformInput(payload));
+            case "pointer_state":
+                return PointerState();
+            case "pointer_move_px":
+                return await Task.Run(() => PointerMovePx(payload));
+            case "pointer_button":
+                return await Task.Run(() => PointerButton(payload));
+            case "pointer_pressing":
+                return PointerPressing();
+            case "pointer_release_all":
+                return await Task.Run(() => PointerReleaseAll());
+            case "pointer_wheel":
+                return await Task.Run(() => PointerWheel(payload));
             case "capture":
                 return CapturePayload(payload);
             case "bench_capture":
@@ -371,6 +383,161 @@ internal static class Program
             }
         }
         return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+    }
+
+    // ---------- Skyfall Pointer (physical pixel primitives) ----------
+    // Shared by the TS SkyfallPointer orchestrator: SetCursorPos gives exact
+    // per-monitor physical pixels at any DPI, while button/wheel events use
+    // SendInput so they go through the normal Windows input queue.
+
+    private static bool PointerButtonDown(int vk)
+    {
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    private static object PointerButtonsState()
+    {
+        bool left = PointerButtonDown(VK_LBUTTON);
+        bool right = PointerButtonDown(VK_RBUTTON);
+        bool middle = PointerButtonDown(VK_MBUTTON);
+        return new { left, right, middle, any = left || right || middle };
+    }
+
+    private static object PointerState()
+    {
+        POINT cursor = new();
+        bool ok = GetCursorPos(out cursor);
+        if (!ok) throw new HelperException("pointer_state_failed", $"GetCursorPos failed (error {Marshal.GetLastWin32Error()}).");
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        int pw = Math.Max(1, GetSystemMetrics(SM_CXSCREEN));
+        int ph = Math.Max(1, GetSystemMetrics(SM_CYSCREEN));
+        object primaryRect = new Dictionary<string, object?> { ["x"] = 0, ["y"] = 0, ["width"] = pw, ["height"] = ph };
+        object virtualRect = new Dictionary<string, object?> { ["x"] = vx, ["y"] = vy, ["width"] = vw, ["height"] = vh };
+        return new
+        {
+            x = cursor.X,
+            y = cursor.Y,
+            primary = primaryRect,
+            @virtual = virtualRect,
+            buttons = PointerButtonsState(),
+            dryRun = _dryRun,
+        };
+    }
+
+    private static object PointerMovePx(JsonElement payload)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before moving the pointer.");
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", "pointer_move_px payload must be an object.");
+        int x = RequiredInt(payload, "x", -100000, 100000);
+        int y = RequiredInt(payload, "y", -100000, 100000);
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        int cx = Math.Clamp(x, vx, vx + vw - 1);
+        int cy = Math.Clamp(y, vy, vy + vh - 1);
+        if (!_dryRun)
+        {
+            if (!SetCursorPos(cx, cy))
+                throw new HelperException("pointer_move_failed", $"SetCursorPos failed (error {Marshal.GetLastWin32Error()}).");
+        }
+        POINT actual = new();
+        if (!GetCursorPos(out actual))
+            throw new HelperException("pointer_state_failed", $"GetCursorPos failed (error {Marshal.GetLastWin32Error()}).");
+        return new { moved = true, x = actual.X, y = actual.Y, requestedX = cx, requestedY = cy, dryRun = _dryRun };
+    }
+
+    private static uint PointerButtonFlag(string button, bool down)
+    {
+        switch (button)
+        {
+            case "left": return down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+            case "right": return down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+            case "middle": return down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+            default: throw new HelperException("invalid_action", "button must be left, right or middle.");
+        }
+    }
+
+    private static string NormalizePointerButton(JsonElement payload)
+    {
+        string button = payload.TryGetProperty("button", out JsonElement el) && el.ValueKind == JsonValueKind.String
+            ? (el.GetString() ?? "left").ToLowerInvariant()
+            : "left";
+        if (button != "left" && button != "right" && button != "middle")
+            throw new HelperException("invalid_action", "button must be left, right or middle.");
+        return button;
+    }
+
+    private static object PointerButton(JsonElement payload)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before clicking.");
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", "pointer_button payload must be an object.");
+        string button = NormalizePointerButton(payload);
+        string op = RequiredString(payload, "op").ToLowerInvariant();
+        if (op != "down" && op != "up" && op != "click")
+            throw new HelperException("invalid_action", "op must be down, up or click.");
+        if (op == "click")
+            Emit(MouseButton(PointerButtonFlag(button, true)), MouseButton(PointerButtonFlag(button, false)));
+        else
+            Emit(MouseButton(PointerButtonFlag(button, op == "down")));
+        return new { performed = true, button, op, dryRun = _dryRun, buttons = PointerButtonsState() };
+    }
+
+    private static object PointerPressing()
+    {
+        return PointerButtonsState();
+    }
+
+    private static object PointerReleaseAll()
+    {
+        // Releasing buttons must work even after the kill switch fires so a
+        // drag started by Skyfall can never leave the user's mouse stuck down.
+        bool emitted = false;
+        if (!_dryRun)
+        {
+            try
+            {
+                RawSend(new[]
+                {
+                    MouseButton(MOUSEEVENTF_LEFTUP),
+                    MouseButton(MOUSEEVENTF_RIGHTUP),
+                    MouseButton(MOUSEEVENTF_MIDDLEUP),
+                });
+                emitted = true;
+            }
+            catch
+            {
+                emitted = false;
+            }
+        }
+        return new { released = new[] { "left", "right", "middle" }, emitted, dryRun = _dryRun, buttons = PointerButtonsState() };
+    }
+
+    private static object PointerWheel(JsonElement payload)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before scrolling.");
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", "pointer_wheel payload must be an object.");
+        string direction = RequiredString(payload, "direction").ToLowerInvariant();
+        int amount = (int)Math.Clamp(OptionalNumber(payload, "amount", 3), 1, 10000);
+        INPUT wheel = direction switch
+        {
+            "up" => MouseWheel(Math.Abs(120 * amount)),
+            "down" => MouseWheel(-Math.Abs(120 * amount)),
+            "right" => MouseWheel(Math.Abs(120 * amount), horizontal: true),
+            "left" => MouseWheel(-Math.Abs(120 * amount), horizontal: true),
+            _ => throw new HelperException("invalid_action", "direction must be up, down, left or right."),
+        };
+        Emit(wheel);
+        return new { performed = true, direction, amount, dryRun = _dryRun };
     }
 
     // ---------- Input injection ----------
@@ -1855,6 +2022,13 @@ internal static class Program
 
     private const int SM_CXSCREEN = 0;
     private const int SM_CYSCREEN = 1;
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+    private const int VK_LBUTTON = 0x01;
+    private const int VK_RBUTTON = 0x02;
+    private const int VK_MBUTTON = 0x04;
     private const int SW_MINIMIZE = 6;
     private const int SW_MAXIMIZE = 3;
     private const int SW_RESTORE = 9;
@@ -2008,6 +2182,15 @@ internal static class Program
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetCursorPos(int X, int Y);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetWindowsHookExW(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);

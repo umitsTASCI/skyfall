@@ -18,7 +18,17 @@ import type { SecretVault } from "../config/vault.ts";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { SafetyGate } from "../core/safety.ts";
-import { AgentSession } from "../core/session.ts";
+import { AgentSession, type ActionRecord } from "../core/session.ts";
+import {
+  buildMemoryPromptContext,
+  extractPreference,
+  formatMemorySummary,
+  parseMemoryCommand,
+  type MemoryCommand,
+  type MemoryLimits,
+  type MemoryStoreLike,
+} from "../memory/store.ts";
+import type { PlannerPromptContext } from "../providers/prompt.ts";
 import {
   INTEGRATION_HOST,
   INTEGRATION_TOKEN_VAULT_KEY,
@@ -31,6 +41,7 @@ import type {
   IntegrationStatusSnapshot,
 } from "../integrations/mcp.ts";
 import { NativeExecutor, type HelperSink } from "../native/executor.ts";
+import { SkyfallPointer } from "../native/pointer.ts";
 import {
   NativeHelperClient,
   type HelperEvent,
@@ -89,15 +100,33 @@ import {
   type WhisperProgress,
   type WhisperStatus,
 } from "../voice/whisper.ts";
+import {
+  GEMINI_DESKTOP_TOOL,
+  GEMINI_LIVE_OUTPUT_MIME,
+  GeminiLiveClient,
+  GeminiLiveError,
+  buildGeminiLiveSystemInstruction,
+  parseGeminiSteps,
+  type GeminiLiveClientOptions,
+  type GeminiLiveIncoming,
+  type GeminiLiveSocketFactory,
+  type GeminiLiveToolCall,
+  type GeminiToolResponseInput,
+} from "../voice/gemini-live.ts";
+import { runGeminiActions, type GeminiActionRecord } from "../voice/gemini-actions.ts";
 import type {
   AgentEventView,
   CatalogRefreshResult,
   ConfigUpdateResult,
+  GeminiVoiceSummary,
   HelperSummary,
   HostChannel,
   HostState,
   IntegrationTokenResult,
   IntegrationsSummary,
+  LiveAudioEvent,
+  MemorySessionView,
+  MemorySummary,
   PerceptionSummary,
   ProviderSummary,
   RunAccepted,
@@ -172,11 +201,15 @@ export interface AgentHostVoiceFactories {
   /** Present only when a renderer microphone capture owner is available. */
   createCapture?: () => VoiceCaptureController | null;
   createWhisper?: (options: WhisperFactoryOptions) => WhisperLike;
+  /** Test seam for the Gemini Live WebSocket; omitted uses the global WebSocket. */
+  geminiSocketFactory?: GeminiLiveSocketFactory;
 }
 
 export interface AgentHostOptions {
   configPath?: string;
   vault?: SecretVault | null;
+  /** Encrypted long-term memory and session transcript; omitted = memory off. */
+  memoryStore?: MemoryStoreLike | null;
   helper?: NativeHelperClient | null;
   helperOptions?: HelperOptions;
   providerFactory?: (input: ProviderFactoryInput) => PlannerProvider;
@@ -210,7 +243,20 @@ interface PendingApproval {
 
 const GATEWAY_PROVIDER_IDS = new Set(["anthropic", "google", "cloudflare-workers-ai"]);
 
+// Dedicated Gemini Live voice key lives in the same encrypted vault under a
+// reserved id that is never a provider profile.
+const VOICE_KEY_VAULT_ID = "gemini-voice";
+const DEFAULT_GEMINI_MODEL = "gemini-4-live";
+const DEFAULT_GEMINI_VOICE = "Zephyr";
 const MAX_CAPTURE_WAV_BYTES = 4 * 1024 * 1024;
+const MAX_GEMINI_TOOL_CALLS_PER_TURN = 40;
+const MAX_GEMINI_SEEN_CALLS = 256;
+const GEMINI_PLAYBACK_FALLBACK_MS = 30_000;
+
+function clipGeminiText(text: string, max: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
 
 // Validates base64 PCM16 WAV utterances arriving from the renderer capture
 // owner. Rejects anything oversized or not a RIFF/WAVE container.
@@ -227,6 +273,32 @@ function decodeAudioPayload(raw: unknown): Buffer | null {
     return null;
   }
   return buffer;
+}
+
+function lowerTr(text: string): string {
+  return text.toLocaleLowerCase("tr");
+}
+
+function findMemoryIndex(items: readonly string[], needleLower: string): number {
+  if (!needleLower) return -1;
+  const exact = items.findIndex((item) => lowerTr(item) === needleLower);
+  if (exact >= 0) return exact;
+  return items.findIndex((item) => {
+    const value = lowerTr(item);
+    return value.includes(needleLower) || needleLower.includes(value);
+  });
+}
+
+function matchingMemoryIndexes(items: readonly string[], needleLower: string): number[] {
+  if (!needleLower) return [];
+  const exact = items.findIndex((item) => lowerTr(item) === needleLower);
+  if (exact >= 0) return [exact];
+  const matches: number[] = [];
+  items.forEach((item, index) => {
+    const value = lowerTr(item);
+    if (value.includes(needleLower) || needleLower.includes(value)) matches.push(index);
+  });
+  return matches;
 }
 
 // Loopback providers are plain local OpenAI-compatible servers; known
@@ -347,6 +419,13 @@ export class AgentHost {
   private vaultLoaded = false;
   private vaultLoading: Promise<void> | null = null;
   private readonly apiKeys = new Map<string, string>();
+  private readonly memoryStore: MemoryStoreLike | null;
+  private memoryLoaded = false;
+  private memoryLoading: Promise<void> | null = null;
+  private memoryError: string | undefined;
+  private memoryWrites: Promise<void> = Promise.resolve();
+  private voiceKey: string | undefined;
+  private geminiError: string | undefined;
   private readonly helper: NativeHelperClient | null;
   private helperUnsubscribe: (() => void) | undefined;
   private helperInfo: HelperSummary = { running: false };
@@ -370,6 +449,7 @@ export class AgentHost {
   private readonly createStt: (mode: SkyfallConfig["voice"]["stt"]) => SttEngine | null;
   private readonly createCaptureFactory: (() => VoiceCaptureController | null) | null;
   private readonly createWhisper: (options: WhisperFactoryOptions) => WhisperLike;
+  private readonly geminiSocketFactory: GeminiLiveSocketFactory | undefined;
   private readonly hasCaptureFactory: boolean;
   private captureController: VoiceCaptureController | null = null;
   private whisperService: WhisperLike | null = null;
@@ -385,6 +465,28 @@ export class AgentHost {
   private livePartialBusy = false;
   private livePartialAbort: AbortController | null = null;
   private liveFinalAborts = new Set<AbortController>();
+  private liveBackend: "local" | "gemini" | null = null;
+  private geminiClient: GeminiLiveClient | null = null;
+  private geminiResumptionHandle: string | undefined;
+  private geminiHeard = "";
+  private geminiHeardRecorded = false;
+  private geminiTaskText = "";
+  private geminiTurnHadAudio = false;
+  private geminiReplyTranscript = "";
+  private geminiReplyVisible = "";
+  private geminiReplyEmitted = "";
+  private geminiReplyRecorded = false;
+  private geminiPlayback: "idle" | "pending" | "playing" = "idle";
+  private geminiPlaybackTimer: NodeJS.Timeout | null = null;
+  private geminiRenewRequested = false;
+  private geminiRenewing = false;
+  private geminiSeenCalls = new Set<string>();
+  private geminiCancelledCalls = new Set<string>();
+  private geminiActiveCallIds = new Set<string>();
+  private geminiToolQueue: Promise<void> = Promise.resolve();
+  private geminiToolRun: { controller: AbortController } | null = null;
+  private geminiToolCallsThisTurn = 0;
+  private runSaidTexts = new Set<string>();
   private pendingCaptureStart: {
     resolve: () => void;
     reject: (error: Error) => void;
@@ -409,6 +511,7 @@ export class AgentHost {
   private running = false;
   private currentTask: string | undefined;
   private currentAbort: AbortController | null = null;
+  private activePointer: SkyfallPointer | null = null;
   private pendingApprovals = new Map<string, PendingApproval>();
   private nextApprovalId = 1;
   private lastKillAt: number | undefined;
@@ -458,6 +561,7 @@ export class AgentHost {
     this.hasCaptureFactory = typeof this.createCaptureFactory === "function";
     this.createWhisper =
       options.voice?.createWhisper ?? ((whisperOptions) => new WhisperService(whisperOptions));
+    this.geminiSocketFactory = options.voice?.geminiSocketFactory;
 
     try {
       this.config = loadConfig(this.configPath);
@@ -468,6 +572,8 @@ export class AgentHost {
     }
 
     this.vault = options.vault ?? null;
+    this.memoryStore = options.memoryStore ?? null;
+    this.syncMemoryLimits();
 
     if (options.helper === null) {
       this.helper = null;
@@ -484,6 +590,7 @@ export class AgentHost {
 
   async start(): Promise<void> {
     await this.ensureVaultLoaded();
+    await this.ensureMemoryLoaded();
     if (this.helper && !this.helper.running) {
       this.helperInfo = { running: false };
       try {
@@ -528,6 +635,7 @@ export class AgentHost {
     this.config = next;
     this.invalidateChangedCapabilities(previous, next);
     this.syncVoiceOnConfigChange(previous, next);
+    this.syncMemoryLimits();
     this.configLoadError = undefined;
     // Integration servers start/stop asynchronously; state events report the
     // bound port or a bind error once the transition settles.
@@ -633,6 +741,424 @@ export class AgentHost {
     const state = this.buildState();
     this.emit("skyfall:state", state);
     return { ok: true, state };
+  }
+
+  // Dedicated Gemini Live voice key. Same vault rules as provider keys: never
+  // placed in config, state, events or logs.
+  async setVoiceKey(key: unknown): Promise<ConfigUpdateResult> {
+    if (this.disposed) return { ok: false, errors: ["Skyfall kapanıyor."] };
+    if (typeof key !== "string") return { ok: false, errors: ["API anahtarı metin olmalı."] };
+    const trimmed = key.trim();
+    if (!trimmed) return { ok: false, errors: ["API anahtarı boş."] };
+    if (trimmed.length > 4096) return { ok: false, errors: ["API anahtarı çok uzun."] };
+    await this.ensureVaultLoaded();
+    if (this.vault) {
+      try {
+        await this.vault.set(VOICE_KEY_VAULT_ID, trimmed);
+        this.vaultError = undefined;
+      } catch (error) {
+        return {
+          ok: false,
+          errors: [
+            error instanceof Error ? error.message : "API anahtarı kasaya kaydedilemedi.",
+          ],
+        };
+      }
+    }
+    this.voiceKey = trimmed;
+    this.geminiError = undefined;
+    const state = this.buildState();
+    this.emit("skyfall:state", state);
+    return { ok: true, state };
+  }
+
+  async clearVoiceKey(): Promise<ConfigUpdateResult> {
+    if (this.disposed) return { ok: false, errors: ["Skyfall kapanıyor."] };
+    await this.ensureVaultLoaded();
+    if (this.vault) {
+      try {
+        await this.vault.clear(VOICE_KEY_VAULT_ID);
+        this.vaultError = undefined;
+      } catch (error) {
+        return {
+          ok: false,
+          errors: [
+            error instanceof Error ? error.message : "API anahtarı kasadan silinemedi.",
+          ],
+        };
+      }
+    }
+    this.voiceKey = undefined;
+    this.geminiError = undefined;
+    if (this.liveActive && this.liveBackend === "gemini" && this.resolveGeminiKey() === undefined) {
+      this.sttError = "Gemini Live API anahtarı kaldırıldı.";
+      this.stopLiveSession("stopped");
+    }
+    const state = this.buildState();
+    this.emit("skyfall:state", state);
+    return { ok: true, state };
+  }
+
+  /* ---------- Local memory ---------- */
+
+  private syncMemoryLimits(): void {
+    if (!this.memoryStore) return;
+    const limits: MemoryLimits = {
+      maxFacts: this.config.memory.maxFacts,
+      maxPreferences: this.config.memory.maxPreferences,
+    };
+    try {
+      this.memoryStore.setLimits(limits);
+    } catch {
+      // Memory limit sync must never break config updates.
+    }
+  }
+
+  private async ensureMemoryLoaded(): Promise<void> {
+    const store = this.memoryStore;
+    if (!store || this.memoryLoaded) return;
+    if (!this.memoryLoading) {
+      this.memoryLoading = (async () => {
+        try {
+          await store.load();
+          this.memoryError = undefined;
+        } catch (error) {
+          this.memoryError =
+            error instanceof Error ? error.message : "Şifreli hafıza yüklenemedi.";
+        } finally {
+          this.memoryLoaded = true;
+          this.memoryLoading = null;
+        }
+      })();
+    }
+    await this.memoryLoading;
+  }
+
+  // Serialized best-effort transcript persistence; never blocks a run.
+  private recordMemory(role: "user" | "assistant", text: string): void {
+    const store = this.memoryStore;
+    if (!store || !this.config.memory.enabled || !this.config.memory.persistSession) return;
+    const clean = typeof text === "string" ? text.trim() : "";
+    if (!clean) return;
+    this.memoryWrites = this.memoryWrites
+      .then(async () => {
+        await store.appendEntry(role, clean);
+        this.memoryError = undefined;
+        if (!this.disposed) this.emitState();
+      })
+      .catch((error: unknown) => {
+        this.memoryError = error instanceof Error ? error.message : "Hafıza kaydedilemedi.";
+      });
+  }
+
+  // A run's "say" events already record each assistant utterance; only record
+  // a final done message when it was not spoken through a "say" event.
+  private accountAssistantReply(message: string): void {
+    const clean = typeof message === "string" ? message.trim() : "";
+    if (!clean || this.runSaidTexts.has(clean)) return;
+    this.runSaidTexts.add(clean);
+    this.recordMemory("assistant", clean);
+  }
+
+  // Gemini Live can use a dedicated voice key from the vault or the Google
+  // provider profile key. The key never leaves the host.
+  private resolveGeminiKey(): string | undefined {
+    const direct = this.voiceKey?.trim();
+    if (direct) return direct;
+    for (const [id, key] of this.apiKeys) {
+      if (id === "google" || id === "gemini") {
+        const trimmed = key.trim();
+        if (trimmed) return trimmed;
+      }
+    }
+    return undefined;
+  }
+
+  // Cloud voice is allowed only with explicit consent: audio sharing on,
+  // provider/voice consent granted, and not in local-only mode.
+  private geminiPermitted(config: SkyfallConfig = this.config): boolean {
+    if (config.privacy.localOnly) return false;
+    if (!config.privacy.shareAudioWithCloud) return false;
+    return (
+      config.privacy.providerConsent.google === true ||
+      config.privacy.providerConsent["gemini-voice"] === true
+    );
+  }
+
+  private geminiModelName(): string {
+    return this.config.voice.geminiModel.trim() || DEFAULT_GEMINI_MODEL;
+  }
+
+  private memoryPromptContext(): PlannerPromptContext | null {
+    const store = this.memoryStore;
+    if (!store || !this.config.memory.enabled) return null;
+    let built: ReturnType<typeof buildMemoryPromptContext>;
+    try {
+      const context = store.context(this.config.memory.sessionContextTurns);
+      built = buildMemoryPromptContext(context, {
+        includeSession: this.config.memory.persistSession,
+      });
+    } catch {
+      return null;
+    }
+    const context: PlannerPromptContext = { ...built };
+    if (this.helper) {
+      context.pointer = {
+        enabled: this.config.mouse.enabled,
+        smooth: this.config.mouse.smoothMove,
+        restoreCursor: this.config.mouse.restoreCursor,
+      };
+    }
+    if (!context.facts && !context.preferences && !context.session && !context.pointer) return null;
+    return context;
+  }
+
+  private buildMemorySummary(): MemorySummary {
+    const store = this.memoryStore;
+    const snapshot = store?.snapshot();
+    const session = snapshot?.session;
+    const sessionView: MemorySessionView = {
+      id: session?.id ?? "",
+      startedAt: session?.startedAt ?? 0,
+      updatedAt: session?.updatedAt ?? 0,
+      turns: session?.turns ?? 0,
+      entries: session
+        ? session.entries.map((entry) => ({
+            role: entry.role,
+            text: entry.text,
+            at: entry.at,
+          }))
+        : [],
+    };
+    return {
+      enabled: this.config.memory.enabled,
+      persistent: store?.persistent === true,
+      facts: snapshot ? [...snapshot.facts] : [],
+      preferences: snapshot ? [...snapshot.preferences] : [],
+      session: sessionView,
+      updatedAt: snapshot?.updatedAt ?? 0,
+      ...(this.memoryError === undefined ? {} : { error: this.memoryError }),
+    };
+  }
+
+  // Explicit memory editing for the settings UI. Every mutation is local and
+  // secret text is rejected by the store before it can touch disk.
+  async updateMemory(action: unknown): Promise<ConfigUpdateResult> {
+    if (this.disposed) return { ok: false, errors: ["Skyfall kapanıyor."] };
+    const store = this.memoryStore;
+    if (!store) return { ok: false, errors: ["Hafıza kullanılamıyor."] };
+    if (!action || typeof action !== "object" || Array.isArray(action)) {
+      return { ok: false, errors: ["Geçersiz hafıza işlemi."] };
+    }
+    const record = action as Record<string, unknown>;
+    const op = record.op;
+    if (typeof op !== "string") return { ok: false, errors: ["Geçersiz hafıza işlemi."] };
+    if (!this.config.memory.enabled) return { ok: false, errors: ["Hafıza kapalı."] };
+    await this.ensureMemoryLoaded();
+    const text = typeof record.text === "string" ? record.text : "";
+    const index =
+      typeof record.index === "number" && Number.isInteger(record.index) ? record.index : -1;
+    const rejectReason = (reason: string | undefined): string => {
+      if (reason === "secret") return "Gizli bilgi hafızaya kaydedilemez.";
+      if (reason === "missing") return "Hafıza kaydı bulunamadı.";
+      return "Kaydedilecek metin boş.";
+    };
+    let error: string | null = null;
+    try {
+      switch (op) {
+        case "add_fact": {
+          const result = await store.addFact(text);
+          if (!result.ok) error = rejectReason(result.reason);
+          break;
+        }
+        case "replace_fact": {
+          const result = await store.replaceFact(index, text);
+          if (!result.ok) error = rejectReason(result.reason);
+          break;
+        }
+        case "remove_fact": {
+          if (!(await store.removeFact(index))) error = "Hafıza kaydı bulunamadı.";
+          break;
+        }
+        case "clear_facts": {
+          await store.clearFacts();
+          break;
+        }
+        case "add_preference": {
+          const result = await store.addPreference(text);
+          if (!result.ok) error = rejectReason(result.reason);
+          break;
+        }
+        case "replace_preference": {
+          const result = await store.replacePreference(index, text);
+          if (!result.ok) error = rejectReason(result.reason);
+          break;
+        }
+        case "remove_preference": {
+          if (!(await store.removePreference(index))) error = "Hafıza kaydı bulunamadı.";
+          break;
+        }
+        case "clear_preferences": {
+          await store.clearPreferences();
+          break;
+        }
+        case "new_session": {
+          await store.startNewSession();
+          break;
+        }
+        case "clear_all": {
+          await store.clearAll();
+          break;
+        }
+        default:
+          error = "Geçersiz hafıza işlemi.";
+      }
+    } catch (caught) {
+      error = caught instanceof Error ? caught.message : "Hafıza işlemi başarısız.";
+    }
+    if (error) return { ok: false, errors: [error] };
+    this.memoryError = undefined;
+    const state = this.buildState();
+    this.emit("skyfall:state", state);
+    return { ok: true, state };
+  }
+
+  private async executeMemoryCommand(command: MemoryCommand): Promise<string> {
+    const store = this.memoryStore;
+    if (!store) return "Hafıza kullanılamıyor.";
+    if (!this.config.memory.enabled) {
+      return "Hafıza kapalı. Ayarlar → Hafıza bölümünden açabilirsin.";
+    }
+    await this.ensureMemoryLoaded();
+    switch (command.kind) {
+      case "show":
+        return formatMemorySummary(store.snapshot());
+      case "new_session":
+        await store.startNewSession();
+        return "Yeni oturum başladı. Önceki sohbeti artık bağlam olarak kullanmıyorum.";
+      case "teach": {
+        const result = await store.addFact(command.text);
+        if (!result.ok) {
+          return result.reason === "secret"
+            ? "Bunu hafızaya alamam; gizli bilgi gibi görünüyor."
+            : "Kaydedilecek bir şey bulamadım.";
+        }
+        return result.changed ? `Not aldım: ${command.text}` : "Bunu zaten biliyorum.";
+      }
+      case "preference": {
+        const result = await store.addPreference(command.text);
+        if (!result.ok) {
+          return result.reason === "secret"
+            ? "Bunu hafızaya alamam; gizli bilgi gibi görünüyor."
+            : "Kaydedilecek bir şey bulamadım.";
+        }
+        return result.changed
+          ? `Tercihini kaydettim: ${command.text}`
+          : "Bu tercihi zaten biliyorum.";
+      }
+      case "overwrite": {
+        const snapshot = store.snapshot();
+        const needle = lowerTr(command.from);
+        const factIndex = findMemoryIndex(snapshot.facts, needle);
+        if (factIndex >= 0) {
+          const result = await store.replaceFact(factIndex, command.to);
+          if (!result.ok) {
+            return result.reason === "secret"
+              ? "Bunu hafızaya alamam; gizli bilgi gibi görünüyor."
+              : "Hafıza kaydı güncellenemedi.";
+          }
+          return `Güncelledim: ${command.to}`;
+        }
+        const prefIndex = findMemoryIndex(snapshot.preferences, needle);
+        if (prefIndex >= 0) {
+          const result = await store.replacePreference(prefIndex, command.to);
+          if (!result.ok) {
+            return result.reason === "secret"
+              ? "Bunu hafızaya alamam; gizli bilgi gibi görünüyor."
+              : "Hafıza kaydı güncellenemedi.";
+          }
+          return `Güncelledim: ${command.to}`;
+        }
+        return `Hafızamda "${command.from}" bulamadım.`;
+      }
+      case "forget": {
+        if (command.all) {
+          await store.clearFacts();
+          await store.clearPreferences();
+          return "Hafızamdaki tüm bilgileri ve tercihleri sildim.";
+        }
+        const snapshot = store.snapshot();
+        const needle = lowerTr(command.text);
+        const factMatches = matchingMemoryIndexes(snapshot.facts, needle);
+        const prefMatches = matchingMemoryIndexes(snapshot.preferences, needle);
+        let removed = 0;
+        for (const index of [...factMatches].sort((a, b) => b - a)) {
+          if (await store.removeFact(index)) removed++;
+        }
+        for (const index of [...prefMatches].sort((a, b) => b - a)) {
+          if (await store.removePreference(index)) removed++;
+        }
+        return removed > 0
+          ? `Hafızamdan sildim: ${command.text}`
+          : `Hafızamda "${command.text}" bulamadım.`;
+      }
+    }
+  }
+
+  private startMemoryCommand(task: string, command: MemoryCommand): RunAccepted {
+    const controller = new AbortController();
+    this.running = true;
+    this.runSaidTexts = new Set<string>();
+    this.currentTask = task;
+    this.currentAbort = controller;
+    this.lastFinished = undefined;
+    this.emitState();
+    void (async () => {
+      let reply: string;
+      try {
+        reply = await this.executeMemoryCommand(command);
+      } catch (error) {
+        reply = error instanceof Error ? error.message : "Hafıza işlemi başarısız.";
+      }
+      if (this.disposed) return;
+      const at = this.now();
+      const mode = this.config.agent.mode;
+      this.recordMemory("user", task);
+      this.recordMemory("assistant", reply);
+      this.emitAgent({
+        type: "run_started",
+        task,
+        mode,
+        providerId: "memory",
+        model: "local",
+        at,
+      });
+      this.emitAgent({
+        type: "session",
+        event: { type: "turn_started", turn: 1 },
+        at,
+      });
+      this.emitAgent({ type: "session", event: { type: "say", text: reply }, at });
+      this.emitAgent({ type: "session", event: { type: "done", message: reply }, at });
+      this.speakAutomatically(reply);
+      this.lastFinished = { status: "done", executed: 0, turns: 1, message: reply, at };
+      this.emitAgent({
+        type: "finished",
+        status: "done",
+        executed: 0,
+        turns: 1,
+        message: reply,
+        at,
+      });
+      if (this.currentAbort === controller) {
+        this.running = false;
+        this.currentTask = undefined;
+        this.currentAbort = null;
+      }
+      this.onRunSettled();
+      this.emitState();
+    })();
+    return { accepted: true };
   }
 
   // Explicit capability probe: never runs automatically. Blocked profiles are
@@ -1157,6 +1683,12 @@ export class AgentHost {
               }
               continue;
             }
+            if (id === VOICE_KEY_VAULT_ID) {
+              if (typeof key === "string" && key.trim().length > 0) {
+                this.voiceKey = key.trim();
+              }
+              continue;
+            }
             if (
               Object.hasOwn(this.config.providers.profiles, id) &&
               typeof key === "string" &&
@@ -1210,6 +1742,26 @@ export class AgentHost {
     if (this.running) {
       return { accepted: false, code: "already_running", message: "A task is already running." };
     }
+    if (this.memoryStore) {
+      const memoryCommand = parseMemoryCommand(task);
+      if (memoryCommand) return this.startMemoryCommand(task, memoryCommand);
+    }
+    if (this.config.memory.enabled && this.config.memory.autoExtractPreferences) {
+      const extracted = extractPreference(task);
+      if (extracted) {
+        const store = this.memoryStore;
+        if (store) {
+          this.memoryWrites = this.memoryWrites
+            .then(async () => {
+              await store.addPreference(extracted.text);
+            })
+            .catch((error: unknown) => {
+              this.memoryError =
+                error instanceof Error ? error.message : "Tercih hafızaya kaydedilemedi.";
+            });
+        }
+      }
+    }
 
     const providerId = this.config.providers.active;
     const blockers = getRunBlockers(this.config, {
@@ -1255,6 +1807,7 @@ export class AgentHost {
     const controller = new AbortController();
     const perception = this.createPerception();
     this.running = true;
+    this.runSaidTexts = new Set<string>();
     this.currentTask = task;
     this.currentAbort = controller;
     this.perception = perception;
@@ -1263,7 +1816,9 @@ export class AgentHost {
     perception?.start();
     this.emitState();
 
-    const executor = new NativeExecutor(this.helper ?? NO_HELPER);
+    const pointer = this.createPointer();
+    const executor = new NativeExecutor(this.helper ?? NO_HELPER, pointer ? { pointer } : {});
+    this.activePointer = pointer;
     // Screen frames leave the machine only when the active profile is
     // vision-capable AND every provider reachable through fallback for this
     // run (primary + eligible fallbacks) is allowed frame egress and vision.
@@ -1313,6 +1868,9 @@ export class AgentHost {
         if (!perception || this.perception !== perception) return Promise.resolve(null);
         return perception.getWorld(options);
       },
+      ...(this.memoryStore
+        ? { getContext: () => this.memoryPromptContext() }
+        : {}),
       probeSecureField: this.helper
         ? async () => (await this.helper!.probeSecureField()).secure === true
         : undefined,
@@ -1321,10 +1879,15 @@ export class AgentHost {
         // The host emits its own approval_request carrying a request id.
         if (event.type === "approval_required") return;
         this.emitAgent({ type: "session", event, at: this.now() });
-        if (event.type === "say") this.speakAutomatically(event.text);
+        if (event.type === "say") {
+          this.runSaidTexts.add(event.text.trim());
+          this.speakAutomatically(event.text);
+          this.recordMemory("assistant", event.text);
+        }
       },
     });
 
+    this.recordMemory("user", task);
     this.emitAgent({
       type: "run_started",
       task,
@@ -1358,12 +1921,14 @@ export class AgentHost {
           at,
         });
         if (result.status === "done" && result.message !== undefined) {
+          this.accountAssistantReply(result.message);
           this.speakAutomatically(result.message);
         }
       })
       .catch((error: unknown) => {
         const at = this.now();
         const message = error instanceof Error ? error.message : "Session failed.";
+        this.recordMemory("assistant", `Hata: ${message}`);
         this.lastFinished = {
           status: "failed",
           executed: 0,
@@ -1391,6 +1956,7 @@ export class AgentHost {
           this.running = false;
           this.currentTask = undefined;
           this.currentAbort = null;
+          this.activePointer = null;
         }
         for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
         this.pendingApprovals.clear();
@@ -1401,8 +1967,35 @@ export class AgentHost {
     return { accepted: true };
   }
 
+  private createPointer(): SkyfallPointer | null {
+    if (!this.helper || !this.config.mouse.enabled) return null;
+    const mouse = this.config.mouse;
+    return new SkyfallPointer(this.helper, {
+      smoothMove: mouse.smoothMove,
+      moveDurationMs: mouse.moveDurationMs,
+      restoreCursor: mouse.restoreCursor,
+      guardUserDrag: mouse.guardUserDrag,
+      takeoverDistancePx: mouse.takeoverDistancePx,
+      wheelRestMs: mouse.wheelRestMs,
+    });
+  }
+
+  // Kill switch, cancel and dispose must never leave a synthetic mouse button
+  // stuck down. The helper's pointer_release_all is armed-independent.
+  private releasePointerButtons(): void {
+    if (!this.helper) return;
+    try {
+      void this.helper.pointerReleaseAll().catch(() => {});
+    } catch {
+      // Best effort teardown.
+    }
+  }
+
   cancel(): void {
     this.stopSpeakingInternal();
+    this.stopGeminiPlayback(true);
+    if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    this.releasePointerButtons();
     this.cancelInternal();
     if (this.liveActive) {
       if (this.livePhase !== "hearing" && this.livePhase !== "starting") {
@@ -1436,6 +2029,7 @@ export class AgentHost {
     this.disposeSttEngine();
     this.disposeTtsEngine();
     this.disposeWhisperService();
+    this.releasePointerButtons();
     this.helper?.stop();
     void this.queueIntegrationSync();
   }
@@ -1471,17 +2065,37 @@ export class AgentHost {
       };
     }
     const mode = this.config.voice.stt;
+    if (this.listening || this.liveActive) return { ok: true };
+    const desiredBackend = this.requestedLiveBackend();
+    if (desiredBackend === "gemini") {
+      const blocker = this.geminiStartBlocker();
+      if (blocker) {
+        this.sttError = blocker.message;
+        this.emitVoiceError("stt", blocker.code, blocker.message);
+        this.emitState();
+        return { ok: false, code: blocker.code, message: blocker.message };
+      }
+      if (!this.liveCaptureAvailable()) {
+        return {
+          ok: false,
+          code: "mic_unavailable",
+          message: "Mikrofon yakalama kullanılamıyor.",
+        };
+      }
+      return this.startLiveSession(source);
+    }
     if (mode === "off") {
       return { ok: false, code: "stt_off", message: "Konuşma tanıma kapalı (Ayarlar → Ses)." };
     }
-    if (this.listening || this.liveActive) return { ok: true };
     if (mode === "provider") {
       this.sttError = PROVIDER_STT_UNAVAILABLE_MESSAGE;
       this.emitVoiceError("stt", "stt_backend_unavailable", PROVIDER_STT_UNAVAILABLE_MESSAGE);
       this.emitState();
       return { ok: false, code: "stt_backend_unavailable", message: PROVIDER_STT_UNAVAILABLE_MESSAGE };
     }
-    if (this.shouldUseLiveLoop()) return this.startLiveSession(source);
+    if (desiredBackend === "local" && this.liveCaptureAvailable()) {
+      return this.startLiveSession(source);
+    }
     return this.startLegacyListening(source, true);
   }
 
@@ -1643,6 +2257,7 @@ export class AgentHost {
   private speakAutomatically(text: string | undefined): void {
     if (this.disposed) return;
     if (!this.config.voice.enabled || this.config.voice.tts === "off") return;
+    if (!this.config.voice.speakReplies) return;
     const clean = normalizeSpeechText(text ?? "", 1200);
     if (!clean) return;
     void this.speak(clean).catch(() => {});
@@ -1650,11 +2265,45 @@ export class AgentHost {
 
   /* ---------- Continuous live voice loop ---------- */
 
-  private shouldUseLiveLoop(): boolean {
+  private geminiCanRun(config: SkyfallConfig = this.config): boolean {
+    return this.geminiPermitted(config) && this.resolveGeminiKey() !== undefined;
+  }
+
+  // Which live backend a new session should use. Explicit "gemini" is returned
+  // even when blocked so startListening can report the exact missing setting.
+  private requestedLiveBackend(): "gemini" | "local" | null {
     const voice = this.config.voice;
-    if (!voice.liveMode) return false;
-    if (voice.stt !== "local_whisper") return false;
-    return this.liveCaptureAvailable();
+    if (!voice.liveMode) return null;
+    if (voice.liveBackend === "gemini") return "gemini";
+    if (voice.liveBackend === "local_whisper") {
+      return voice.stt === "local_whisper" ? "local" : null;
+    }
+    if (this.geminiCanRun()) return "gemini";
+    return voice.stt === "local_whisper" ? "local" : null;
+  }
+
+  private geminiStartBlocker(): { code: string; message: string } | null {
+    if (!this.geminiPermitted()) {
+      const message = this.config.privacy.localOnly
+        ? "Yalnızca yerel mod açıkken Gemini Live kullanılamaz (Ayarlar → Gizlilik)."
+        : "Gemini Live için bulut ses paylaşımı ve Google/Gemini ses izni gerekli (Ayarlar → Gizlilik).";
+      return { code: "gemini_not_permitted", message };
+    }
+    if (this.resolveGeminiKey() === undefined) {
+      return {
+        code: "gemini_key_missing",
+        message: "Gemini Live API anahtarı gerekli (Ayarlar → Ses).",
+      };
+    }
+    return null;
+  }
+
+  private geminiFramesAllowed(config: SkyfallConfig = this.config): boolean {
+    return this.geminiPermitted(config) && config.privacy.shareFramesWithCloud === true;
+  }
+
+  private shouldUseLiveLoop(): boolean {
+    return this.requestedLiveBackend() !== null && this.liveCaptureAvailable();
   }
 
   private liveCaptureAvailable(): boolean {
@@ -1670,7 +2319,7 @@ export class AgentHost {
 
   private captureSettings(): VoiceCaptureSettings {
     const voice = this.config.voice;
-    return {
+    const base: VoiceCaptureSettings = {
       silenceMs: voice.silenceMs,
       minSpeechMs: voice.minSpeechMs,
       maxUtteranceMs: voice.maxUtteranceMs,
@@ -1679,10 +2328,16 @@ export class AgentHost {
       bargeIn: voice.bargeIn,
       effects: voice.effects,
     };
+    // Gemini consumes raw 16 kHz mono PCM; local Whisper keeps the exact WAV/VAD settings.
+    return this.liveBackend === "gemini" ? { ...base, streamAudio: true } : base;
   }
 
   private startLiveSession(source: "hotkey" | "button"): VoiceActionResult {
     const token = ++this.liveSessionToken;
+    this.liveBackend = this.requestedLiveBackend() === "gemini" ? "gemini" : "local";
+    this.closeGeminiClient();
+    this.resetGeminiTurnState(true);
+    this.geminiError = undefined;
     this.liveActive = true;
     this.livePartial = undefined;
     this.liveFollowUpUntil = 0;
@@ -1694,25 +2349,171 @@ export class AgentHost {
   }
 
   private async prepareLiveSession(token: number): Promise<void> {
-    try {
-      const whisper = this.ensureWhisperService();
-      if (!whisper.isInstalled()) {
-        this.emitState();
-        await whisper.install();
+    if (this.liveBackend === "gemini") {
+      try {
+        await this.prepareGeminiLiveSession(token);
+        return;
+      } catch (error) {
+        if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+        const code =
+          error instanceof GeminiLiveError
+            ? error.code
+            : error instanceof VoiceError
+              ? error.code
+              : "gemini_failed";
+        const message = error instanceof Error ? error.message : "Gemini Live başlatılamadı.";
+        this.geminiError = message;
+        this.sttError = message;
+        this.emitVoiceError("stt", code, message);
+        this.closeGeminiClient();
+        this.stopGeminiPlayback();
+        this.resetCaptureForSetupRetry();
+        this.resetGeminiTurnState(false);
+        if (this.config.voice.stt === "local_whisper" && this.liveCaptureAvailable()) {
+          // Cloud setup failed: keep the live session useful through the fully
+          // local Whisper loop instead of ending voice control.
+          this.liveBackend = "local";
+          try {
+            await this.prepareLocalLiveSession(token);
+            if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+            this.sttError = undefined;
+            this.emitState();
+            return;
+          } catch (localError) {
+            if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+            this.handleLiveSetupFailure(localError);
+            return;
+          }
+        }
+        this.handleLiveSetupFailure(error, true);
+        return;
       }
-      if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
-      await whisper.ensureReady();
-      if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
-      const capture = this.captureController;
-      if (!capture) throw new VoiceError("mic_unavailable", "Mikrofon yakalama kullanılamıyor.");
-      const started = this.awaitCaptureStarted();
-      capture.start(this.captureSettings());
-      await started;
-      if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
-      this.setLivePhase("listening", token);
+    }
+    try {
+      await this.prepareLocalLiveSession(token);
     } catch (error) {
       if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
       this.handleLiveSetupFailure(error);
+    }
+  }
+
+  private async prepareLocalLiveSession(token: number): Promise<void> {
+    const whisper = this.ensureWhisperService();
+    if (!whisper.isInstalled()) {
+      this.emitState();
+      await whisper.install();
+    }
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+    await whisper.ensureReady();
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+    const capture = this.captureController;
+    if (!capture) throw new VoiceError("mic_unavailable", "Mikrofon yakalama kullanılamıyor.");
+    const started = this.awaitCaptureStarted();
+    capture.start(this.captureSettings());
+    await started;
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+    this.setLivePhase("listening", token);
+  }
+
+  private geminiSystemInstruction(): string {
+    let facts: string[] | undefined;
+    let preferences: string[] | undefined;
+    let session: string | undefined;
+    const store = this.memoryStore;
+    if (store && this.config.memory.enabled) {
+      try {
+        const context = store.context(this.config.memory.sessionContextTurns);
+        if (context.facts.length > 0) facts = [...context.facts];
+        if (context.preferences.length > 0) preferences = [...context.preferences];
+        const sessionText = context.session.join("\n").trim();
+        if (sessionText) session = sessionText;
+      } catch {
+        // Memory context is best effort; voice must still work without it.
+      }
+    }
+    return buildGeminiLiveSystemInstruction({
+      platform: process.platform,
+      ...(facts === undefined ? {} : { facts }),
+      ...(preferences === undefined ? {} : { preferences }),
+      ...(session === undefined ? {} : { session }),
+    });
+  }
+
+  private createGeminiClient(
+    token: number,
+    apiKey: string,
+    resumptionHandle?: string,
+  ): GeminiLiveClient {
+    const options: GeminiLiveClientOptions = {
+      apiKey,
+      model: this.geminiModelName(),
+      voice: this.config.voice.geminiVoice.trim() || DEFAULT_GEMINI_VOICE,
+      systemInstruction: this.geminiSystemInstruction(),
+      tool: GEMINI_DESKTOP_TOOL,
+      ...(resumptionHandle === undefined ? {} : { resumptionHandle }),
+      ...(this.geminiSocketFactory === undefined
+        ? {}
+        : { socketFactory: this.geminiSocketFactory }),
+      onMessage: (event) => this.handleGeminiLiveEvent(token, event),
+      onError: (message, code) => this.handleGeminiRuntimeError(token, code, message),
+      onClose: () => this.handleGeminiSocketClosed(token),
+    };
+    return new GeminiLiveClient(options);
+  }
+
+  private async prepareGeminiLiveSession(token: number): Promise<void> {
+    const blocker = this.geminiStartBlocker();
+    if (blocker) throw new GeminiLiveError(blocker.code, blocker.message);
+    const apiKey = this.resolveGeminiKey();
+    if (!apiKey) {
+      throw new GeminiLiveError("gemini_key_missing", "Gemini Live API anahtarı gerekli.");
+    }
+    if (!this.hasCaptureFactory) {
+      throw new GeminiLiveError("mic_unavailable", "Mikrofon yakalama kullanılamıyor.");
+    }
+    const client = this.createGeminiClient(token, apiKey, this.geminiResumptionHandle);
+    this.geminiClient = client;
+    try {
+      await client.connect();
+    } catch (error) {
+      if (this.geminiClient === client) this.geminiClient = null;
+      try {
+        client.close();
+      } catch {
+        // Closing a failed socket is best effort.
+      }
+      throw error;
+    }
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) {
+      try {
+        client.close();
+      } catch {
+        // Best effort.
+      }
+      if (this.geminiClient === client) this.geminiClient = null;
+      return;
+    }
+    if (this.liveBackend !== "gemini") return;
+    const capture = this.captureController;
+    if (!capture) {
+      throw new GeminiLiveError("mic_unavailable", "Mikrofon yakalama kullanılamıyor.");
+    }
+    const started = this.awaitCaptureStarted();
+    capture.start(this.captureSettings());
+    await started;
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+    this.setLivePhase("listening", token);
+  }
+
+  private resetCaptureForSetupRetry(): void {
+    this.settlePendingCaptureStart(new VoiceError("stt_stopped", "Canlı oturum yeniden başlatılıyor."));
+    const capture = this.captureController;
+    if (!capture) return;
+    try {
+      capture.ttsSpeaking(false);
+      capture.stop();
+    } catch {
+      // Best effort before retrying setup.
     }
   }
 
@@ -1737,7 +2538,772 @@ export class AgentHost {
     else pending.resolve();
   }
 
-  private handleLiveSetupFailure(error: unknown): void {
+  /* ---------- Gemini Live event handling and tool execution ---------- */
+
+  private closeGeminiClient(keepHandle = false): void {
+    const client = this.geminiClient;
+    this.geminiClient = null;
+    if (!client) return;
+    if (keepHandle) {
+      const handle = client.resumptionHandleValue;
+      if (handle) this.geminiResumptionHandle = handle;
+    }
+    try {
+      client.close();
+    } catch {
+      // Closing a dead socket is best effort.
+    }
+  }
+
+  private resetGeminiTurnState(fullReset: boolean): void {
+    this.geminiHeard = "";
+    this.geminiHeardRecorded = false;
+    this.geminiTaskText = "";
+    this.geminiTurnHadAudio = false;
+    this.geminiReplyTranscript = "";
+    this.geminiReplyVisible = "";
+    this.geminiReplyEmitted = "";
+    this.geminiReplyRecorded = false;
+    this.geminiToolCallsThisTurn = 0;
+    if (fullReset) {
+      this.geminiResumptionHandle = undefined;
+      this.geminiRenewRequested = false;
+      this.geminiRenewing = false;
+      this.geminiSeenCalls.clear();
+      this.geminiCancelledCalls.clear();
+      this.geminiActiveCallIds.clear();
+    }
+  }
+
+  private clearGeminiPlaybackTimer(): void {
+    if (this.geminiPlaybackTimer) {
+      clearTimeout(this.geminiPlaybackTimer);
+      this.geminiPlaybackTimer = null;
+    }
+  }
+
+  private stopGeminiPlayback(sendStop = true): void {
+    this.clearGeminiPlaybackTimer();
+    const wasActive = this.geminiPlayback !== "idle";
+    this.geminiPlayback = "idle";
+    if (sendStop && wasActive) this.emit("skyfall:live-audio", { kind: "stop" });
+    if (wasActive) this.notifyTtsSpeaking(false);
+  }
+
+  // If the renderer never reports playback state (crashed tab, old UI), do not
+  // stay stuck in "speaking" forever.
+  private armGeminiPlaybackFallback(token: number): void {
+    this.clearGeminiPlaybackTimer();
+    this.geminiPlaybackTimer = setTimeout(() => {
+      this.geminiPlaybackTimer = null;
+      if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+      if (this.liveBackend !== "gemini" || this.geminiPlayback === "idle") return;
+      this.geminiPlayback = "idle";
+      this.notifyTtsSpeaking(false);
+      if (this.geminiToolRun) this.setLivePhase("thinking", token);
+      else if (this.livePhase === "speaking") this.setLivePhase("listening", token);
+      this.emitState();
+      this.maybeRenewGemini(token);
+    }, GEMINI_PLAYBACK_FALLBACK_MS);
+    this.geminiPlaybackTimer.unref?.();
+  }
+
+  private markGeminiPlaybackPending(token: number): void {
+    if (this.geminiPlayback === "idle") this.geminiPlayback = "pending";
+    this.notifyTtsSpeaking(true);
+    if (!this.geminiToolRun) this.setLivePhase("speaking", token);
+    this.armGeminiPlaybackFallback(token);
+  }
+
+  private handleGeminiPlaybackEvent(playing: boolean): void {
+    if (this.disposed || !this.liveActive || this.liveBackend !== "gemini") return;
+    const token = this.liveSessionToken;
+    if (playing) {
+      this.geminiPlayback = "playing";
+      this.clearGeminiPlaybackTimer();
+      this.notifyTtsSpeaking(true);
+      if (!this.geminiToolRun) this.setLivePhase("speaking", token);
+      return;
+    }
+    const wasActive = this.geminiPlayback !== "idle";
+    this.clearGeminiPlaybackTimer();
+    this.geminiPlayback = "idle";
+    if (!wasActive) return;
+    this.notifyTtsSpeaking(false);
+    if (this.geminiToolRun) this.setLivePhase("thinking", token);
+    else if (this.livePhase === "speaking" || this.livePhase === "thinking") {
+      this.setLivePhase("listening", token);
+    }
+    this.emitState();
+    this.maybeRenewGemini(token);
+  }
+
+  private geminiReplyText(): string {
+    const transcript = this.geminiReplyTranscript.replace(/\s+/g, " ").trim();
+    const visible = this.geminiReplyVisible.replace(/\s+/g, " ").trim();
+    return transcript || visible;
+  }
+
+  private emitGeminiReplyPartial(): void {
+    const full = this.geminiReplyText();
+    if (!full) return;
+    const text = normalizeSpeechText(full, 1200);
+    if (!text || text === this.geminiReplyEmitted) return;
+    this.geminiReplyEmitted = text;
+    this.emitAgent({
+      type: "voice",
+      event: { kind: "reply_partial", text },
+      at: this.now(),
+    });
+  }
+
+  private flushGeminiReply(): void {
+    const text = normalizeSpeechText(this.geminiReplyText(), 2000);
+    if (text && !this.geminiReplyRecorded) {
+      this.geminiReplyRecorded = true;
+      this.emitAgent({ type: "voice", event: { kind: "reply", text }, at: this.now() });
+      this.recordMemory("assistant", text);
+    }
+    this.geminiReplyTranscript = "";
+    this.geminiReplyVisible = "";
+    this.geminiReplyEmitted = "";
+    this.geminiReplyRecorded = false;
+  }
+
+  private finalizeGeminiHeard(): void {
+    const clean = normalizeSpeechText(this.geminiHeard, 1000);
+    if (!clean || this.geminiHeardRecorded) return;
+    this.geminiHeardRecorded = true;
+    this.geminiTaskText = clean;
+    this.livePartial = undefined;
+    this.emitAgent({
+      type: "voice",
+      event: { kind: "transcript", text: clean, wake: false },
+      at: this.now(),
+    });
+    this.recordMemory("user", clean);
+  }
+
+  // Server- or VAD-detected interruption: stop audio immediately, abort any
+  // in-flight tool run and keep the microphone session listening.
+  private bargeInGemini(token: number): boolean {
+    if (
+      this.disposed ||
+      token !== this.liveSessionToken ||
+      !this.liveActive ||
+      this.liveBackend !== "gemini"
+    ) {
+      return false;
+    }
+    const wasActive =
+      this.geminiPlayback !== "idle" ||
+      this.geminiToolRun !== null ||
+      this.pendingSpeaks > 0 ||
+      this.running;
+    this.flushGeminiReply();
+    this.stopGeminiPlayback(true);
+    this.notifyTtsSpeaking(false);
+    if (this.running) this.cancelInternal();
+    if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    this.livePartial = undefined;
+    if (!wasActive) return false;
+    this.emitAgent({ type: "voice", event: { kind: "barge_in" }, at: this.now() });
+    this.emitState();
+    return true;
+  }
+
+  private handleGeminiSpeechStarted(token: number): void {
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+    // Finalize leftovers of the previous utterance, then start a fresh buffer.
+    this.finalizeGeminiHeard();
+    if (this.geminiHeardRecorded) {
+      this.geminiHeard = "";
+      this.geminiHeardRecorded = false;
+    }
+    const voice = this.config.voice;
+    const busy =
+      this.geminiPlayback !== "idle" ||
+      this.geminiToolRun !== null ||
+      this.pendingSpeaks > 0 ||
+      this.running;
+    if (voice.bargeIn && busy) this.bargeInGemini(token);
+    else if (busy && !voice.bargeIn) return;
+    if (!this.geminiToolRun) this.geminiToolCallsThisTurn = 0;
+    if (this.livePhase !== "starting" && this.livePhase !== "off") {
+      this.setLivePhase("hearing", token);
+    }
+  }
+
+  private handleGeminiInterrupted(token: number): void {
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+    const wasActive =
+      this.geminiPlayback !== "idle" ||
+      this.geminiToolRun !== null ||
+      this.pendingSpeaks > 0 ||
+      this.running;
+    this.flushGeminiReply();
+    this.stopGeminiPlayback(true);
+    this.notifyTtsSpeaking(false);
+    if (this.running) this.cancelInternal();
+    if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    this.livePartial = undefined;
+    if (wasActive) {
+      this.emitAgent({ type: "voice", event: { kind: "barge_in" }, at: this.now() });
+    }
+    if (this.livePhase !== "starting" && this.livePhase !== "off") {
+      this.setLivePhase("hearing", token);
+    }
+    this.emitState();
+  }
+
+  private handleGeminiTurnComplete(token: number): void {
+    this.finalizeGeminiHeard();
+    this.flushGeminiReply();
+    if (this.geminiTurnHadAudio) {
+      this.geminiTurnHadAudio = false;
+      this.emit("skyfall:live-audio", { kind: "flush" });
+    }
+    const phase = this.livePhase;
+    if (this.geminiPlayback !== "idle") {
+      if (!this.geminiToolRun && phase !== "starting" && phase !== "off") {
+        this.setLivePhase("speaking", token);
+      }
+    } else if (this.geminiToolRun) {
+      this.setLivePhase("thinking", token);
+    } else if (phase !== "starting" && phase !== "off") {
+      this.setLivePhase("listening", token);
+    }
+    this.emitState();
+  }
+
+  private handleGeminiLiveEvent(token: number, event: GeminiLiveIncoming): void {
+    if (
+      this.disposed ||
+      token !== this.liveSessionToken ||
+      !this.liveActive ||
+      this.liveBackend !== "gemini"
+    ) {
+      return;
+    }
+    const now = this.now();
+    if (event.error) {
+      this.handleGeminiRuntimeError(
+        token,
+        "request_failed",
+        "Gemini Live isteği başarısız oldu. Model erişimini ve kotayı kontrol edin.",
+      );
+      return;
+    }
+    if (event.resumption) {
+      if (event.resumption.resumable && event.resumption.newHandle) {
+        this.geminiResumptionHandle = event.resumption.newHandle;
+      } else if (event.resumption.resumable === false) {
+        this.geminiResumptionHandle = undefined;
+      }
+    }
+    if (event.goAway) this.geminiRenewRequested = true;
+
+    if (event.inputTranscript) {
+      if (this.geminiHeardRecorded) {
+        this.geminiHeard = "";
+        this.geminiHeardRecorded = false;
+      }
+      this.geminiHeard += event.inputTranscript;
+      const partial = normalizeSpeechText(this.geminiHeard, 400);
+      if (partial) {
+        this.livePartial = partial;
+        this.emitAgent({ type: "voice", event: { kind: "partial", text: partial }, at: now });
+        if (!this.geminiToolRun && this.livePhase === "listening") {
+          this.setLivePhase("hearing", token);
+        }
+        this.emitState();
+      }
+    }
+
+    if (event.outputTranscript) {
+      this.geminiReplyTranscript += event.outputTranscript;
+      this.emitGeminiReplyPartial();
+    }
+    if (event.visibleText) {
+      this.geminiReplyVisible += event.visibleText;
+      this.emitGeminiReplyPartial();
+    }
+
+    if (event.audio.length > 0) {
+      this.geminiTurnHadAudio = true;
+      for (const chunk of event.audio) {
+        this.emit("skyfall:live-audio", {
+          kind: "audio",
+          data: chunk,
+          mimeType: GEMINI_LIVE_OUTPUT_MIME,
+        } satisfies LiveAudioEvent);
+      }
+      this.markGeminiPlaybackPending(token);
+    }
+
+    if (event.speechStarted) this.handleGeminiSpeechStarted(token);
+
+    if (event.speechEnded) {
+      this.finalizeGeminiHeard();
+      this.emitState();
+    }
+
+    if (event.interrupted) this.handleGeminiInterrupted(token);
+
+    if (event.cancelledIds.length > 0) {
+      for (const id of event.cancelledIds) {
+        if (this.geminiCancelledCalls.size >= MAX_GEMINI_SEEN_CALLS) {
+          const oldest = this.geminiCancelledCalls.values().next().value;
+          if (typeof oldest === "string") this.geminiCancelledCalls.delete(oldest);
+        }
+        this.geminiCancelledCalls.add(id);
+      }
+      if (
+        this.geminiToolRun &&
+        event.cancelledIds.some((id) => this.geminiActiveCallIds.has(id))
+      ) {
+        if (this.running) this.cancelInternal();
+        this.geminiToolRun.controller.abort();
+      }
+    }
+
+    if (event.toolCalls.length > 0) this.handleGeminiToolCalls(token, event.toolCalls);
+
+    if (event.turnComplete) this.handleGeminiTurnComplete(token);
+
+    this.maybeRenewGemini(token);
+  }
+
+  private handleGeminiRuntimeError(token: number, code: string, message: string): void {
+    if (
+      this.disposed ||
+      token !== this.liveSessionToken ||
+      !this.liveActive ||
+      this.liveBackend !== "gemini"
+    ) {
+      return;
+    }
+    this.geminiError = message;
+    this.sttError = message;
+    this.emitVoiceError("stt", code, message);
+    this.stopLiveSession("rejected");
+  }
+
+  private handleGeminiSocketClosed(token: number): void {
+    if (
+      this.disposed ||
+      token !== this.liveSessionToken ||
+      !this.liveActive ||
+      this.liveBackend !== "gemini"
+    ) {
+      return;
+    }
+    this.handleGeminiRuntimeError(token, "connection_closed", "Gemini Live bağlantısı kesildi.");
+  }
+
+  // Reconnects with the stored resumption handle once the session is idle
+  // again after a goAway notice.
+  private maybeRenewGemini(token: number): void {
+    if (
+      this.disposed ||
+      token !== this.liveSessionToken ||
+      !this.liveActive ||
+      this.liveBackend !== "gemini"
+    ) {
+      return;
+    }
+    if (!this.geminiRenewRequested || this.geminiRenewing) return;
+    if (this.geminiToolRun || this.geminiPlayback !== "idle" || this.running) return;
+    if (
+      this.livePhase === "thinking" ||
+      this.livePhase === "speaking" ||
+      this.livePhase === "hearing"
+    ) {
+      return;
+    }
+    const apiKey = this.resolveGeminiKey();
+    if (!apiKey) return;
+    const handle = this.geminiClient?.resumptionHandleValue ?? this.geminiResumptionHandle;
+    this.geminiRenewing = true;
+    this.closeGeminiClient(true);
+    const client = this.createGeminiClient(token, apiKey, handle);
+    this.geminiClient = client;
+    void client
+      .connect()
+      .then(() => {
+        if (this.geminiClient !== client) {
+          try {
+            client.close();
+          } catch {
+            // Best effort.
+          }
+          return;
+        }
+        this.geminiRenewing = false;
+        this.geminiRenewRequested = false;
+        if (!this.disposed && token === this.liveSessionToken && this.liveActive) this.emitState();
+      })
+      .catch((error: unknown) => {
+        if (this.geminiClient !== client) return;
+        this.geminiRenewing = false;
+        this.geminiRenewRequested = false;
+        this.geminiClient = null;
+        if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+        const code = error instanceof GeminiLiveError ? error.code : "connection_failed";
+        const message =
+          error instanceof Error ? error.message : "Gemini Live bağlantısı yenilenemedi.";
+        this.handleGeminiRuntimeError(token, code, message);
+      });
+  }
+
+  private async captureGeminiFrame(): Promise<string | null> {
+    const helper = this.helper;
+    if (!helper || typeof helper.captureImage !== "function") return null;
+    const quality = Math.round(Math.min(90, Math.max(35, this.config.capture.jpegQuality)));
+    try {
+      const image = await helper.captureImage({ scale: 0.5, quality });
+      if (!image || image.mimeType !== "image/jpeg" || !image.dataBase64) return null;
+      return image.dataBase64;
+    } catch {
+      return null;
+    }
+  }
+
+  private emitGeminiActionEvents(records: readonly GeminiActionRecord[]): void {
+    for (const record of records) {
+      const actionRecord: ActionRecord = {
+        action: record.action,
+        decision: record.decision,
+        executed: record.executed,
+        ...(record.target === undefined ? {} : { target: record.target }),
+        ...(record.note === undefined ? {} : { note: record.note }),
+      };
+      if (record.note === "safety_denied") {
+        this.emitAgent({
+          type: "session",
+          event: { type: "blocked", action: record.action, reason: "safety_denied" },
+          at: this.now(),
+        });
+      } else if (record.note === "approval_declined") {
+        this.emitAgent({
+          type: "session",
+          event: { type: "blocked", action: record.action, reason: "approval_declined" },
+          at: this.now(),
+        });
+      } else if (record.executed) {
+        this.emitAgent({
+          type: "session",
+          event: { type: "action", record: actionRecord },
+          at: this.now(),
+        });
+      } else if (record.note) {
+        this.emitAgent({
+          type: "session",
+          event: { type: "error", message: clipGeminiText(record.note, 300) },
+          at: this.now(),
+        });
+      }
+    }
+  }
+
+  private handleGeminiToolCalls(token: number, calls: GeminiLiveToolCall[]): void {
+    const fresh: GeminiLiveToolCall[] = [];
+    const seenNow = new Set<string>();
+    for (const call of calls) {
+      if (!call || typeof call.id !== "string" || !call.id) continue;
+      if (this.geminiSeenCalls.has(call.id) || seenNow.has(call.id)) continue;
+      seenNow.add(call.id);
+      if (this.geminiSeenCalls.size >= MAX_GEMINI_SEEN_CALLS) {
+        const oldest = this.geminiSeenCalls.values().next().value;
+        if (typeof oldest === "string") this.geminiSeenCalls.delete(oldest);
+      }
+      this.geminiSeenCalls.add(call.id);
+      fresh.push(call);
+    }
+    if (fresh.length === 0) return;
+    this.finalizeGeminiHeard();
+    this.flushGeminiReply();
+    this.geminiToolQueue = this.geminiToolQueue
+      .then(() => this.runGeminiToolBatch(token, fresh))
+      .catch(() => {});
+  }
+
+  private async runGeminiToolBatch(token: number, calls: GeminiLiveToolCall[]): Promise<void> {
+    if (
+      this.disposed ||
+      !this.liveActive ||
+      token !== this.liveSessionToken ||
+      this.liveBackend !== "gemini"
+    ) {
+      return;
+    }
+    const client = this.geminiClient;
+    if (!client || !client.isReady) return;
+
+    const outputOf = (value: string, max = 6000): string =>
+      clipGeminiText(value, max) || "Executed";
+    // Busy/limit replies stay schedulable so the model can tell the user in
+    // one short spoken sentence; no screenshot is attached for skipped work.
+    const respondAll = (output: string, finished = false): boolean =>
+      client.sendToolResponses(
+        calls.map((call) => ({
+          id: call.id,
+          name: call.name || GEMINI_DESKTOP_TOOL.name,
+          output: outputOf(output),
+        })),
+        null,
+        finished,
+      );
+
+    if (this.running && !this.geminiToolRun) {
+      respondAll(
+        "Şu anda başka bir görev çalışıyor; bu eylem yapılmadı. Kullanıcıya kısaca meşgul olduğunu söyle.",
+      );
+      return;
+    }
+
+    const remaining = MAX_GEMINI_TOOL_CALLS_PER_TURN - this.geminiToolCallsThisTurn;
+    const allowedCalls = Math.max(0, Math.min(calls.length, remaining));
+    if (allowedCalls === 0) {
+      respondAll(
+        "Bu komut için işlem sınırına ulaşıldı; kalan adımlar yapılmadı. Kullanıcıya kısaca bildir.",
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    const run = { controller };
+    this.geminiToolRun = run;
+    this.geminiActiveCallIds = new Set(calls.map((call) => call.id));
+    this.running = true;
+    this.runSaidTexts = new Set<string>();
+    const task = normalizeSpeechText(this.geminiTaskText || "Sesli komut", 400) || "Sesli komut";
+    this.currentTask = task;
+    this.currentAbort = controller;
+    const mode = this.config.agent.mode;
+    const dryRun = mode === "dry_run" || mode === "guide";
+    const pointer = this.createPointer();
+    const executor = new NativeExecutor(this.helper ?? NO_HELPER, pointer ? { pointer } : {});
+    this.activePointer = pointer;
+    this.setLivePhase("thinking", token);
+    this.emitAgent({
+      type: "run_started",
+      task,
+      mode,
+      providerId: "gemini-live",
+      model: this.geminiModelName(),
+      at: this.now(),
+    });
+    this.emitState();
+
+    const responses: GeminiToolResponseInput[] = [];
+    let executed = 0;
+    let turns = 0;
+    let blocked = false;
+    let failed = false;
+    let failureNote: string | undefined;
+
+    try {
+      for (let index = 0; index < calls.length; index++) {
+        const call = calls[index]!;
+        const name = call.name || GEMINI_DESKTOP_TOOL.name;
+        if (index >= allowedCalls) {
+          responses.push({
+            id: call.id,
+            name,
+            output: "Bu komut için işlem sınırına ulaşıldı; bu adım yapılmadı.",
+          });
+          continue;
+        }
+        if (controller.signal.aborted || this.geminiCancelledCalls.has(call.id)) {
+          responses.push({ id: call.id, name, output: "İptal edildi; bu adım yapılmadı." });
+          continue;
+        }
+        if (name !== GEMINI_DESKTOP_TOOL.name) {
+          responses.push({
+            id: call.id,
+            name,
+            output: "Bilinmeyen araç. Yalnızca desktop aracı kullanılabilir.",
+          });
+          continue;
+        }
+        let actions: Action[];
+        try {
+          actions = parseGeminiSteps(call.args, 8);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Geçersiz çağrı.";
+          responses.push({
+            id: call.id,
+            name,
+            output: `Geçersiz çağrı: ${clipGeminiText(message, 320)}`,
+          });
+          continue;
+        }
+        if (actions.length === 0) {
+          responses.push({ id: call.id, name, output: "Çalıştırılabilir adım yok." });
+          continue;
+        }
+        this.geminiToolCallsThisTurn++;
+        const result = await runGeminiActions(actions, {
+          safety: new SafetyGate(this.config.safety.rules),
+          executor,
+          task,
+          dryRun,
+          signal: controller.signal,
+          ...(this.helper
+            ? { probeSecureField: async () => (await this.helper!.probeSecureField()).secure === true }
+            : {}),
+          approve: (action) => this.requestApproval(action, controller.signal),
+        });
+        executed += result.executed;
+        turns += 1;
+        this.emitGeminiActionEvents(result.records);
+        if (result.status === "blocked") {
+          blocked = true;
+        } else if (result.status === "failed") {
+          failed = true;
+          failureNote = clipGeminiText(result.output, 240) || "Action execution failed.";
+        }
+        responses.push({ id: call.id, name, output: outputOf(result.output) });
+      }
+
+      const aborted = controller.signal.aborted || this.disposed || token !== this.liveSessionToken;
+      const stillConnected =
+        this.geminiClient === client &&
+        token === this.liveSessionToken &&
+        this.liveActive &&
+        this.liveBackend === "gemini";
+      if (aborted) {
+        // Answer every call once with SILENT so the server never waits on an
+        // orphaned function call; blocked calls were already recorded locally.
+        if (stillConnected) {
+          try {
+            client.sendToolResponses(
+              calls.map((call) => ({
+                id: call.id,
+                name: call.name || GEMINI_DESKTOP_TOOL.name,
+                output: "İşlem iptal edildi; bu adım yapılmadı.",
+              })),
+              null,
+              true,
+            );
+          } catch {
+            // Socket teardown is handled by onError/onClose.
+          }
+        }
+      } else {
+        const framesAllowed = this.geminiFramesAllowed();
+        let jpeg: string | null = null;
+        if (framesAllowed) jpeg = await this.captureGeminiFrame();
+        if (controller.signal.aborted) {
+          // A barge-in while the screenshot was being captured: report cancel.
+          if (stillConnected && this.geminiClient === client) {
+            try {
+              client.sendToolResponses(
+                calls.map((call) => ({
+                  id: call.id,
+                  name: call.name || GEMINI_DESKTOP_TOOL.name,
+                  output: "İşlem iptal edildi; bu adım yapılmadı.",
+                })),
+                null,
+                true,
+              );
+            } catch {
+              // Best effort.
+            }
+          }
+        } else {
+          const last = responses[responses.length - 1];
+          if (last) {
+            if (!framesAllowed) {
+              last.output = `${last.output}\nEkran görüntüsü paylaşımı kapalı olduğu için yeni ekran görüntüsü eklenmedi. Sonucu kullanıcıya kısaca sözlü olarak bildir.`;
+            } else if (!jpeg) {
+              last.output = `${last.output}\nYeni ekran görüntüsü alınamadı. Sonucu kullanıcıya kısaca bildir ve aynı eylemi körü tekrarlama.`;
+            }
+          }
+          if (stillConnected && this.geminiClient === client) {
+            let sent = false;
+            try {
+              sent = client.sendToolResponses(
+                responses.map((item) => ({ ...item, output: outputOf(item.output, 8000) })),
+                jpeg,
+                false,
+              );
+            } catch {
+              sent = false;
+            }
+            // Keep "thinking" after a tool response until model audio or
+            // turnComplete arrives. If nothing could be sent, return to listening.
+            if (!sent && token === this.liveSessionToken && this.liveActive) {
+              this.setLivePhase("listening", token);
+            }
+          }
+        }
+      }
+    } finally {
+      this.geminiActiveCallIds.clear();
+      const aborted = controller.signal.aborted;
+      const status: "done" | "blocked" | "failed" | "aborted" = aborted
+        ? "aborted"
+        : blocked
+          ? "blocked"
+          : failed
+            ? "failed"
+            : "done";
+      const error = aborted
+        ? "Aborted."
+        : blocked
+          ? "Action denied by safety policy or not approved."
+          : failureNote;
+      const at = this.now();
+      const finished: IntegrationLastFinished = {
+        status,
+        executed,
+        turns,
+        ...(error === undefined ? {} : { error }),
+        at,
+      };
+      this.lastFinished = finished;
+      this.emitAgent({
+        type: "finished",
+        status,
+        executed,
+        turns,
+        ...(error === undefined ? {} : { error }),
+        at,
+      });
+      if (this.geminiToolRun === run) {
+        this.geminiToolRun = null;
+        if (this.currentAbort === controller) {
+          this.running = false;
+          this.currentTask = undefined;
+          this.currentAbort = null;
+          this.activePointer = null;
+        }
+        for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
+        this.pendingApprovals.clear();
+        if (
+          !this.disposed &&
+          token === this.liveSessionToken &&
+          this.liveActive &&
+          this.liveBackend === "gemini"
+        ) {
+          if (this.geminiPlayback !== "idle") this.setLivePhase("speaking", token);
+          else if (aborted) {
+            if (this.livePhase !== "starting" && this.livePhase !== "off") {
+              this.setLivePhase("listening", token);
+            }
+          }
+          // Completed tool responses keep "thinking" until the model's next
+          // audio chunk or turnComplete arrives.
+        }
+        this.emitState();
+        this.maybeRenewGemini(token);
+      }
+    }
+  }
+
+  private handleLiveSetupFailure(error: unknown, skipLegacyFallback = false): void {
     const code = error instanceof VoiceError ? error.code : "stt_failed";
     const message = error instanceof Error ? error.message : "Canlı ses başlatılamadı.";
     this.sttError = message;
@@ -1752,7 +3318,7 @@ export class AgentHost {
     this.liveSessionToken++;
     this.teardownLiveSession();
     this.emitAgent({ type: "voice", event: { kind: "phase", phase: "off" }, at: this.now() });
-    if (!isMicError) {
+    if (!isMicError && !skipLegacyFallback) {
       // whisper.cpp could not be installed/started: keep voice usable through
       // the single-shot Windows Speech path (no duplicate "listening" event).
       const fallback = this.startLegacyListening("button", false);
@@ -1763,6 +3329,15 @@ export class AgentHost {
   }
 
   private teardownLiveSession(): void {
+    if (this.liveBackend === "gemini") {
+      this.stopGeminiPlayback(true);
+    }
+    // Keep the geminiToolRun reference so the batch's finally block still
+    // clears running/currentAbort and emits the terminal "finished" event.
+    if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    this.closeGeminiClient();
+    this.resetGeminiTurnState(true);
+    this.liveBackend = null;
     this.liveActive = false;
     this.livePartial = undefined;
     this.liveFollowUpUntil = 0;
@@ -1817,6 +3392,13 @@ export class AgentHost {
   // Drives the speaking phase and tells the renderer VAD when TTS audio is
   // playing so barge-in thresholds can adapt.
   private syncLiveSpeechState(): void {
+    if (this.liveActive && this.liveBackend === "gemini") {
+      // Gemini playback events own the speaking phase; manual SAPI speech only
+      // toggles capture echo suppression here.
+      const speaking = this.pendingSpeaks > 0 || this.geminiPlayback !== "idle";
+      this.notifyTtsSpeaking(speaking);
+      return;
+    }
     const speaking = this.pendingSpeaks > 0;
     this.notifyTtsSpeaking(speaking);
     if (!this.liveActive || this.disposed) return;
@@ -1829,6 +3411,7 @@ export class AgentHost {
 
   private onRunSettled(): void {
     if (!this.liveActive || this.disposed) return;
+    if (this.liveBackend === "gemini") return;
     if (this.pendingSpeaks > 0) {
       this.setLivePhase("speaking");
       return;
@@ -1868,6 +3451,25 @@ export class AgentHost {
       if (this.liveActive && this.livePhase !== "starting") this.stopLiveSession("stopped");
       return;
     }
+    if (type === "playback") {
+      if (this.liveActive && this.liveBackend === "gemini") {
+        this.handleGeminiPlaybackEvent(event.playing === true);
+      }
+      return;
+    }
+    if (type === "audio") {
+      if (!this.liveActive || this.liveBackend !== "gemini" || this.livePhase === "starting") return;
+      const client = this.geminiClient;
+      const data = event.pcmBase64;
+      if (!client || !client.isReady) return;
+      if (typeof data !== "string" || data.length < 4 || data.length > 65536) return;
+      try {
+        client.sendAudio(data);
+      } catch {
+        // A dropped microphone frame must never break capture.
+      }
+      return;
+    }
     if (type === "level") {
       if (!this.liveActive) return;
       const rms =
@@ -1883,6 +3485,10 @@ export class AgentHost {
     }
     if (type === "speech_start") {
       if (!this.liveActive || this.livePhase === "starting" || this.livePhase === "off") return;
+      if (this.liveBackend === "gemini") {
+        this.handleGeminiSpeechStarted(this.liveSessionToken);
+        return;
+      }
       const voice = this.config.voice;
       if (!voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) return;
       if (voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) {
@@ -1897,7 +3503,7 @@ export class AgentHost {
       return;
     }
     if (type === "partial") {
-      if (!this.liveActive || !this.config.voice.livePartials) return;
+      if (!this.liveActive || this.liveBackend === "gemini" || !this.config.voice.livePartials) return;
       if (this.livePhase !== "hearing" && this.livePhase !== "listening") return;
       if (this.livePendingFinals > 0 || this.livePartialBusy) return;
       const wav = decodeAudioPayload(event.wavBase64);
@@ -1906,7 +3512,8 @@ export class AgentHost {
       return;
     }
     if (type === "utterance") {
-      if (!this.liveActive || this.livePhase === "starting" || this.livePhase === "off") return;
+      if (!this.liveActive || this.liveBackend === "gemini") return;
+      if (this.livePhase === "starting" || this.livePhase === "off") return;
       if (!this.config.voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) return;
       const wav = decodeAudioPayload(event.wavBase64);
       if (!wav) return;
@@ -2276,12 +3883,27 @@ export class AgentHost {
       this.sttError = undefined;
     }
     if (this.liveActive) {
+      const backend = this.liveBackend;
+      const privacyChanged =
+        previous.privacy.localOnly !== next.privacy.localOnly ||
+        previous.privacy.shareAudioWithCloud !== next.privacy.shareAudioWithCloud ||
+        previous.privacy.providerConsent.google !== next.privacy.providerConsent.google ||
+        previous.privacy.providerConsent["gemini-voice"] !==
+          next.privacy.providerConsent["gemini-voice"];
+      const geminiSettingsChanged =
+        backend === "gemini" &&
+        (prevVoice.geminiModel !== nextVoice.geminiModel ||
+          prevVoice.geminiVoice !== nextVoice.geminiVoice ||
+          privacyChanged);
+      const localUnsupported = backend !== "gemini" && nextVoice.stt !== "local_whisper";
       const liveStopped =
         disabledNow ||
-        prevVoice.stt !== nextVoice.stt ||
-        prevVoice.liveMode !== nextVoice.liveMode ||
         !nextVoice.liveMode ||
-        nextVoice.stt !== "local_whisper";
+        prevVoice.liveMode !== nextVoice.liveMode ||
+        prevVoice.liveBackend !== nextVoice.liveBackend ||
+        (prevVoice.stt !== nextVoice.stt && backend !== "gemini") ||
+        geminiSettingsChanged ||
+        localUnsupported;
       if (liveStopped) {
         this.stopLiveSession(disabledNow ? "disabled" : "stopped");
       } else {
@@ -2366,11 +3988,20 @@ export class AgentHost {
     const sttError =
       voice.stt === "provider" ? PROVIDER_STT_UNAVAILABLE_MESSAGE : this.sttError;
     const liveAvailable =
-      voice.enabled && voice.liveMode && voice.stt === "local_whisper" && this.hasCaptureFactory;
+      voice.enabled &&
+      voice.liveMode &&
+      this.hasCaptureFactory &&
+      (voice.liveBackend === "gemini"
+        ? this.geminiCanRun()
+        : voice.liveBackend === "local_whisper"
+          ? voice.stt === "local_whisper"
+          : voice.stt === "local_whisper" || this.geminiCanRun());
+    const geminiSpeaking =
+      this.liveActive && this.liveBackend === "gemini" && this.geminiPlayback !== "idle";
     return {
       enabled: voice.enabled,
       listening: this.listening || this.liveActive,
-      speaking: this.pendingSpeaks > 0,
+      speaking: this.pendingSpeaks > 0 || geminiSpeaking,
       hotkey: voice.hotkey,
       pushToTalk: voice.pushToTalk,
       wakeWord: voice.wakeWord,
@@ -2385,6 +4016,14 @@ export class AgentHost {
         active: this.liveActive,
         phase: this.liveActive ? this.livePhase : "off",
         ...(this.livePartial === undefined ? {} : { partial: this.livePartial }),
+        ...(this.liveActive && this.liveBackend ? { backend: this.liveBackend } : {}),
+      },
+      gemini: {
+        keyConfigured: this.resolveGeminiKey() !== undefined,
+        permitted: this.geminiPermitted(),
+        active: this.liveActive && this.liveBackend === "gemini",
+        model: this.geminiModelName(),
+        ...(this.geminiError === undefined ? {} : { error: this.geminiError }),
       },
       whisper: this.whisperSummary(),
       stt: {
@@ -2569,8 +4208,11 @@ export class AgentHost {
   private handleKillSwitch(ts: number): void {
     this.lastKillAt = ts;
     this.helperInfo = { ...this.helperInfo, armed: false };
+    this.releasePointerButtons();
     this.stopListeningSilently();
     this.stopSpeakingInternal();
+    this.stopGeminiPlayback(true);
+    if (this.geminiToolRun) this.geminiToolRun.controller.abort();
     this.cancelInternal();
     this.emit("skyfall:kill-switch", { ts });
     this.emitState();
@@ -2652,6 +4294,7 @@ export class AgentHost {
       perception: summarizePerception(this.perceptionStats, config),
       integrations: this.buildIntegrationsSummary(),
       voice: this.buildVoiceSummary(),
+      memory: this.buildMemorySummary(),
       ...(this.configLoadError === undefined ? {} : { configLoadError: this.configLoadError }),
     };
   }

@@ -6,7 +6,7 @@ import {
   type Point,
   type TargetRef,
 } from "../protocol/actions.ts";
-import { buildPlannerPrompt } from "../providers/prompt.ts";
+import { buildPlannerPrompt, type PlannerPromptContext } from "../providers/prompt.ts";
 import type { PlannerProvider, ProviderImage } from "../providers/types.ts";
 import { planReflex } from "../reflex/reflex.ts";
 import type { ActionExecutor } from "./executor.ts";
@@ -71,6 +71,9 @@ export interface SessionOptions {
   onEvent?: (event: SessionEvent) => void;
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
+  // Local memory, persistent session transcript and pointer capability hints
+  // supplied by the host for the planner prompt.
+  getContext?: () => PlannerPromptContext | null;
 }
 
 type Outcome =
@@ -196,6 +199,14 @@ export class AgentSession {
     }
 
     const history: string[] = [];
+    let promptContext: PlannerPromptContext | null = null;
+    if (this.options.getContext) {
+      try {
+        promptContext = this.options.getContext() ?? null;
+      } catch {
+        promptContext = null;
+      }
+    }
 
     for (let turn = 1; turn <= maxTurns; turn++) {
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
@@ -211,7 +222,7 @@ export class AgentSession {
         }
       }
 
-      const prompt = buildPlannerPrompt(task, currentWorld, history);
+      const prompt = buildPlannerPrompt(task, currentWorld, history, promptContext);
       let frame: ProviderImage | null = null;
       if (this.options.captureFrame) {
         try {

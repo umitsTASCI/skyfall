@@ -7,6 +7,7 @@ import type {
   ConfigUpdateResult,
   HostState,
   IntegrationTokenResult,
+  LiveAudioEvent,
   RunAccepted,
   SkyfallBridge,
   TestProviderResult,
@@ -42,6 +43,12 @@ const api: SkyfallBridge = {
     invoke("skyfall:get-integration-token") as Promise<IntegrationTokenResult>,
   rotateIntegrationToken: () =>
     invoke("skyfall:rotate-integration-token") as Promise<IntegrationTokenResult>,
+  updateMemory: (action: unknown) =>
+    invoke("skyfall:memory-update", action) as Promise<ConfigUpdateResult>,
+  setVoiceKey: (key: string) =>
+    invoke("skyfall:voice-set-key", key) as Promise<ConfigUpdateResult>,
+  clearVoiceKey: () =>
+    invoke("skyfall:voice-clear-key") as Promise<ConfigUpdateResult>,
   copyText: (text: string) => invoke("skyfall:copy-text", text) as Promise<boolean>,
   run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
   cancel: () => invoke("skyfall:cancel") as Promise<void>,
@@ -97,6 +104,9 @@ const api: SkyfallBridge = {
       "skyfall:voice-level",
       (_event, level: { rms: number; peak: number; speaking: boolean }) => cb(level),
     );
+  },
+  onLiveAudio: (cb: (event: LiveAudioEvent) => void) => {
+    ipcRenderer.on("skyfall:live-audio", (_event, event: LiveAudioEvent) => cb(event));
   },
   uiReady: () => invoke("skyfall:ui-ready") as Promise<void>,
 };

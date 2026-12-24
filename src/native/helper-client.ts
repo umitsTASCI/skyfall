@@ -124,6 +124,55 @@ export interface UiaActionResult {
   name?: string;
 }
 
+export interface PointerRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PointerButtons {
+  left: boolean;
+  right: boolean;
+  middle: boolean;
+  any: boolean;
+}
+
+export interface PointerStateResult {
+  x: number;
+  y: number;
+  primary: PointerRect;
+  virtual: PointerRect;
+  buttons: PointerButtons;
+  dryRun?: boolean;
+}
+
+export interface PointerMoveResult {
+  moved: boolean;
+  x: number;
+  y: number;
+  requestedX: number;
+  requestedY: number;
+  dryRun?: boolean;
+}
+
+export type PointerButtonName = "left" | "right" | "middle";
+
+export interface PointerButtonResult {
+  performed: boolean;
+  button: PointerButtonName;
+  op: "down" | "up" | "click";
+  dryRun?: boolean;
+  buttons: PointerButtons;
+}
+
+export interface PointerReleaseResult {
+  released: PointerButtonName[];
+  emitted: boolean;
+  dryRun?: boolean;
+  buttons: PointerButtons;
+}
+
 export type HelperEvent =
   | { type: "hello"; version: string; pid: number; dryRun: boolean; hook: boolean }
   | { type: "kill_switch"; ts: number }
@@ -310,6 +359,36 @@ export class NativeHelperClient {
 
   async input(action: HelperInput): Promise<void> {
     await this.request("input", action, 20000);
+  }
+
+  async pointerState(): Promise<PointerStateResult> {
+    return this.request<PointerStateResult>("pointer_state", undefined, 3000);
+  }
+
+  async pointerMovePx(x: number, y: number): Promise<PointerMoveResult> {
+    return this.request<PointerMoveResult>("pointer_move_px", { x, y }, 3000);
+  }
+
+  async pointerButton(
+    button: PointerButtonName,
+    op: "down" | "up" | "click",
+  ): Promise<PointerButtonResult> {
+    return this.request<PointerButtonResult>("pointer_button", { button, op }, 3000);
+  }
+
+  async pointerPressing(): Promise<PointerButtons> {
+    return this.request<PointerButtons>("pointer_pressing", undefined, 2000);
+  }
+
+  async pointerReleaseAll(): Promise<PointerReleaseResult> {
+    return this.request<PointerReleaseResult>("pointer_release_all", undefined, 3000);
+  }
+
+  async pointerWheel(
+    direction: "up" | "down" | "left" | "right",
+    amount: number,
+  ): Promise<{ performed: boolean; direction: string; amount: number; dryRun?: boolean }> {
+    return this.request("pointer_wheel", { direction, amount }, 3000);
   }
 
   async capture(options: { scale?: number } = {}): Promise<CaptureResult> {

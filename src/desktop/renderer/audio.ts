@@ -11,6 +11,8 @@ export interface VoiceAudioSettings {
   partialIntervalMs: number;
   bargeIn: boolean;
   effects: boolean;
+  // Cloud Live sessions stream raw 16 kHz mono PCM16 chunks instead of WAVs.
+  streamAudio?: boolean;
 }
 
 export interface VoiceAudioCallbacks {
@@ -22,6 +24,7 @@ export interface VoiceAudioCallbacks {
     durationMs: number,
     reason: "silence" | "max_duration" | "stop",
   ): void;
+  onAudioChunk?(pcmBase64: string): void;
   onError(code: string, message: string): void;
   onStopped(): void;
 }
@@ -116,11 +119,11 @@ function stopTracks(stream: MediaStream): void {
   }
 }
 
-// Downsamples captured float chunks to 16 kHz mono PCM16 WAV (base64).
-export function encodeWavBase64(chunks: Float32Array[], inputRate: number): string {
+// Downsamples captured float chunks to 16 kHz mono PCM16 samples.
+export function downsamplePcm16(chunks: Float32Array[], inputRate: number): Int16Array {
   let total = 0;
   for (const chunk of chunks) total += chunk.length;
-  if (total === 0) return "";
+  if (total === 0) return new Int16Array(0);
   const merged = new Float32Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -139,6 +142,20 @@ export function encodeWavBase64(chunks: Float32Array[], inputRate: number): stri
     const clamped = Math.max(-1, Math.min(1, sample));
     pcm[i] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
   }
+  return pcm;
+}
+
+// Raw 16 kHz mono PCM16 (base64) for Gemini Live streaming input.
+export function encodePcm16Base64(chunks: Float32Array[], inputRate: number): string {
+  const pcm = downsamplePcm16(chunks, inputRate);
+  if (pcm.length === 0) return "";
+  return encodeBase64(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+}
+
+// Downsamples captured float chunks to 16 kHz mono PCM16 WAV (base64).
+export function encodeWavBase64(chunks: Float32Array[], inputRate: number): string {
+  const pcm = downsamplePcm16(chunks, inputRate);
+  if (pcm.length === 0) return "";
   const buffer = new ArrayBuffer(44 + pcm.byteLength);
   const view = new DataView(buffer);
   writeAscii(view, 0, "RIFF");
@@ -446,6 +463,17 @@ export class VoiceAudioEngine {
     const rms = Math.sqrt(sumSquares / Math.max(1, chunk.length));
     const inputRate = this.ctx.sampleRate;
 
+    // Cloud Live streaming: forward every chunk (~43 ms at 48 kHz) as raw
+    // 16 kHz mono PCM16 so Gemini's server VAD hears the continuous mic.
+    if (this.settings.streamAudio && this.callbacks.onAudioChunk) {
+      try {
+        const pcm = encodePcm16Base64([chunk], inputRate);
+        if (pcm) this.callbacks.onAudioChunk(pcm);
+      } catch {
+        // Streaming mic frames are best effort and must not stop capture.
+      }
+    }
+
     if (!this.speaking) {
       // Track the ambient noise floor only while idle so speech never raises
       // the threshold that detects it.
@@ -507,6 +535,7 @@ export class VoiceAudioEngine {
         this.finalize("max_duration", inputRate, now);
       } else if (
         this.settings.partials &&
+        !this.settings.streamAudio &&
         elapsedMs >= 420 &&
         now - this.lastPartialAt >= this.settings.partialIntervalMs
       ) {
@@ -534,6 +563,11 @@ export class VoiceAudioEngine {
     this.utteranceSamples = 0;
     this.lastVoiceAt = 0;
     if (durationMs < this.settings.minSpeechMs) {
+      this.emitLevel(0, 0, false);
+      return;
+    }
+    if (this.settings.streamAudio) {
+      // Gemini owns transcription; no WAV utterance is needed.
       this.emitLevel(0, 0, false);
       return;
     }

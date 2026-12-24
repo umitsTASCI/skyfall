@@ -23,6 +23,7 @@ import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultConfigPath } from "../config/store.ts";
 import { FileSecretVault, type VaultCipher } from "../config/vault.ts";
+import { FileMemoryStore } from "../memory/store.ts";
 import type {
   AgentEventView,
   ConfigFileExportResult,
@@ -535,6 +536,11 @@ function sendToRendererWindow(
 
 function emitToRenderer(channel: HostChannel, payload: unknown): void {
   if (channel === "skyfall:state") applyVoiceHotkey(payload as HostState);
+  if (channel === "skyfall:live-audio") {
+    // Gemini Live audio plays only in the main window renderer.
+    sendToRendererWindow(mainWindow, channel, payload);
+    return;
+  }
   sendToRendererWindow(mainWindow, channel, payload);
   sendToRendererWindow(panelWindow, channel, payload);
 }
@@ -745,6 +751,21 @@ function registerIpc(): void {
     assertSender(event);
     if (!host) return { ok: false, errors: ["Host not ready."] };
     return await host.clearApiKey(providerId);
+  });
+  ipcMain.handle("skyfall:memory-update", async (event, action: unknown) => {
+    assertAnySender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.updateMemory(action);
+  });
+  ipcMain.handle("skyfall:voice-set-key", async (event, key: unknown) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.setVoiceKey(key);
+  });
+  ipcMain.handle("skyfall:voice-clear-key", async (event) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.clearVoiceKey();
   });
   ipcMain.handle("skyfall:test-provider", async (event, providerId: unknown) => {
     assertSender(event);
@@ -1367,10 +1388,10 @@ function verifyTrayIcon(): boolean {
   }
 }
 
-async function createVault(configPath: string): Promise<FileSecretVault | null> {
+async function createCipher(): Promise<VaultCipher | null> {
   try {
     if (!(await safeStorage.isAsyncEncryptionAvailable())) return null;
-    const cipher: VaultCipher = {
+    return {
       encrypt: async (plaintext) =>
         (await safeStorage.encryptStringAsync(plaintext)).toString("base64"),
       decrypt: async (encoded) => {
@@ -1380,10 +1401,30 @@ async function createVault(configPath: string): Promise<FileSecretVault | null> 
         return decrypted.result;
       },
     };
-    return new FileSecretVault(join(dirname(configPath), "vault.bin"), cipher);
   } catch {
     // No weak fallback: without OS-backed encryption keys stay session-only.
     return null;
+  }
+}
+
+async function createVault(configPath: string, cipher?: VaultCipher | null): Promise<FileSecretVault | null> {
+  const active = cipher === undefined ? await createCipher() : cipher;
+  if (!active) return null;
+  try {
+    return new FileSecretVault(join(dirname(configPath), "vault.bin"), active);
+  } catch {
+    return null;
+  }
+}
+
+// Encrypted long-term memory + continuous session transcript next to the
+// config. Without OS-backed encryption the store stays RAM-only for this run.
+function createMemoryStore(configPath: string, cipher: VaultCipher | null): FileMemoryStore {
+  if (!cipher) return new FileMemoryStore(null, null);
+  try {
+    return new FileMemoryStore(join(dirname(configPath), "memory.bin"), cipher);
+  } catch {
+    return new FileMemoryStore(null, null);
   }
 }
 
@@ -1422,9 +1463,11 @@ async function startHost(): Promise<AgentHost> {
   const configPath = SMOKE
     ? join(tmpdir(), "skyfall-smoke", randomUUID(), "config.json")
     : defaultConfigPath();
+  const cipher = await createCipher();
   const instance = new AgentHost({
     configPath,
-    vault: await createVault(configPath),
+    vault: await createVault(configPath, cipher),
+    memoryStore: createMemoryStore(configPath, cipher),
     appVersion: resolveAppVersion(),
     helperOptions: SMOKE ? { dryRun: true, noHook: true } : undefined,
     emit: emitToRenderer,

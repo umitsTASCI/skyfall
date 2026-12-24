@@ -101,6 +101,15 @@ export interface VoiceLiveSummary {
   active: boolean;
   phase: VoicePhase;
   partial?: string;
+  backend?: "local" | "gemini";
+}
+
+export interface GeminiVoiceSummary {
+  keyConfigured: boolean;
+  permitted: boolean;
+  active: boolean;
+  model: string;
+  error?: string;
 }
 
 export interface WhisperSummary {
@@ -130,6 +139,7 @@ export interface VoiceSummary {
   effects: boolean;
   ttsVoice: string;
   live: VoiceLiveSummary;
+  gemini: GeminiVoiceSummary;
   whisper: WhisperSummary;
   stt: VoiceEngineSummary;
   tts: VoiceEngineSummary;
@@ -143,6 +153,8 @@ export type VoiceEvent =
     }
   | { kind: "transcript"; text: string; wake: boolean; confidence?: number }
   | { kind: "partial"; text: string }
+  | { kind: "reply_partial"; text: string }
+  | { kind: "reply"; text: string }
   | { kind: "phase"; phase: VoicePhase }
   | { kind: "barge_in" }
   | { kind: "speech"; chars: number; voice?: string; elapsedMs?: number }
@@ -164,6 +176,8 @@ export type VoiceCaptureEvent =
       reason: "silence" | "max_duration" | "stop";
     }
   | { type: "error"; code: string; message: string }
+  | { type: "audio"; pcmBase64: string }
+  | { type: "playback"; playing: boolean }
   | { type: "stopped" };
 
 export interface VoiceCaptureSettings {
@@ -174,6 +188,32 @@ export interface VoiceCaptureSettings {
   partialIntervalMs: number;
   bargeIn: boolean;
   effects: boolean;
+  // Present only for cloud Live sessions: forward raw 16 kHz mono PCM chunks.
+  streamAudio?: boolean;
+}
+
+// Host -> renderer Gemini Live audio playback (24 kHz mono PCM16, base64).
+export type LiveAudioEvent =
+  | { kind: "audio"; data: string; mimeType: "audio/pcm;rate=24000" }
+  | { kind: "flush" }
+  | { kind: "stop" };
+
+export interface MemorySessionView {
+  id: string;
+  startedAt: number;
+  updatedAt: number;
+  turns: number;
+  entries: { role: "user" | "assistant"; text: string; at: number }[];
+}
+
+export interface MemorySummary {
+  enabled: boolean;
+  persistent: boolean;
+  facts: string[];
+  preferences: string[];
+  session: MemorySessionView;
+  updatedAt: number;
+  error?: string;
 }
 
 // Host -> renderer capture commands.
@@ -197,6 +237,7 @@ export interface HostState {
   perception: PerceptionSummary;
   integrations: IntegrationsSummary;
   voice: VoiceSummary;
+  memory: MemorySummary;
   configLoadError?: string;
 }
 
@@ -205,7 +246,8 @@ export type HostChannel =
   | "skyfall:agent-event"
   | "skyfall:kill-switch"
   | "skyfall:voice-capture"
-  | "skyfall:voice-level";
+  | "skyfall:voice-level"
+  | "skyfall:live-audio";
 
 export type ConfigUpdateResult =
   | { ok: true; state: HostState }
@@ -280,6 +322,9 @@ export interface SkyfallBridge {
   refreshCatalog(): Promise<CatalogRefreshResult>;
   getIntegrationToken(): Promise<IntegrationTokenResult>;
   rotateIntegrationToken(): Promise<IntegrationTokenResult>;
+  updateMemory(action: unknown): Promise<ConfigUpdateResult>;
+  setVoiceKey(key: string): Promise<ConfigUpdateResult>;
+  clearVoiceKey(): Promise<ConfigUpdateResult>;
   copyText(text: string): Promise<boolean>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;
@@ -307,5 +352,6 @@ export interface SkyfallBridge {
   onOpenSettings(cb: (tab?: string) => void): void;
   onVoiceCaptureCommand(cb: (command: VoiceCaptureCommand) => void): void;
   onVoiceLevel(cb: (level: { rms: number; peak: number; speaking: boolean }) => void): void;
+  onLiveAudio(cb: (event: LiveAudioEvent) => void): void;
   uiReady(): Promise<void>;
 }

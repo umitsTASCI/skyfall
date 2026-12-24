@@ -1,6 +1,7 @@
 import type { Action, Point } from "../protocol/actions.ts";
 import type { ActionExecutor, ActionObservation, ExecutionContext } from "../core/executor.ts";
 import type { HelperInput, WindowListResult } from "./helper-client.ts";
+import { PointerError, type SkyfallPointer } from "./pointer.ts";
 
 function roundPoint(point: Point): { x: number; y: number } {
   return {
@@ -36,11 +37,18 @@ export interface HelperSink {
   request<T>(cmd: string, payload?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
 }
 
+export interface NativeExecutorOptions {
+  /** Opt-in Skyfall Pointer path; omitted keeps the legacy helper input path. */
+  pointer?: SkyfallPointer | null;
+}
+
 export class NativeExecutor implements ActionExecutor {
   private readonly client: HelperSink;
+  private readonly pointer: SkyfallPointer | null;
 
-  constructor(client: HelperSink) {
+  constructor(client: HelperSink, options: NativeExecutorOptions = {}) {
     this.client = client;
+    this.pointer = options.pointer ?? null;
   }
 
   async execute(
@@ -49,6 +57,7 @@ export class NativeExecutor implements ActionExecutor {
     context: ExecutionContext,
   ): Promise<ActionObservation | void> {
     if (context.dryRun) return;
+    if (this.pointer && (await this.tryPointer(this.pointer, action, target))) return;
     let payload: HelperInput;
     switch (action.action) {
       case "move": {
@@ -165,5 +174,63 @@ export class NativeExecutor implements ActionExecutor {
         throw new Error(`Action ${action.action} is handled by the session core, not the native helper.`);
     }
     await this.client.input(payload);
+  }
+
+  // Runs mouse actions through Skyfall Pointer. Returns false only when the
+  // helper has no pointer primitives (older helper binary) so the caller can
+  // fall back to the legacy single-command path. User takeover and other
+  // pointer failures propagate so the session stops instead of retrying.
+  private async tryPointer(
+    pointer: SkyfallPointer,
+    action: Action,
+    target: Point | null,
+  ): Promise<boolean> {
+    try {
+      switch (action.action) {
+        case "move": {
+          await pointer.moveTo(target ?? { x: action.x, y: action.y });
+          return true;
+        }
+        case "click": {
+          if (!target) throw new Error("Missing target for click.");
+          await pointer.click(target, "left", 1);
+          return true;
+        }
+        case "double_click": {
+          if (!target) throw new Error("Missing target for double_click.");
+          await pointer.click(target, "left", 2);
+          return true;
+        }
+        case "right_click": {
+          if (!target) throw new Error("Missing target for right_click.");
+          await pointer.click(target, "right", 1);
+          return true;
+        }
+        case "middle_click": {
+          if (!target) throw new Error("Missing target for middle_click.");
+          await pointer.click(target, "middle", 1);
+          return true;
+        }
+        case "drag": {
+          const from = asPoint(action.from, "drag.from");
+          const to = asPoint(action.to, "drag.to");
+          await pointer.drag(from, to, action.durationMs ?? 300);
+          return true;
+        }
+        case "scroll": {
+          await pointer.scroll(
+            action.direction,
+            action.amount,
+            action.at ? asPoint(action.at, "scroll.at") : undefined,
+          );
+          return true;
+        }
+        default:
+          return false;
+      }
+    } catch (error) {
+      if (error instanceof PointerError && error.code === "pointer_unavailable") return false;
+      throw error;
+    }
   }
 }

@@ -42,6 +42,10 @@ function normalizeRawConfig(raw: unknown): unknown {
   if (!isRecord(raw)) return raw;
   const next = structuredClone(raw);
   const providers = next.providers;
+  // Older configs may lack entire sections (mouse, memory, newer voice
+  // fields, even providers). coerceConfig fills those from defaults after this
+  // pass; here we only repair the per-profile records that mergeConfig cannot
+  // fill because profiles are keyed by user-defined ids.
   if (!isRecord(providers) || !isRecord(providers.profiles)) return next;
   for (const [id, value] of Object.entries(providers.profiles)) {
     if (!isRecord(value)) continue;

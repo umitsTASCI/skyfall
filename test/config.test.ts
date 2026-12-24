@@ -425,3 +425,123 @@ test("voice live defaults are valid and legacy configs coerce the new voice fiel
   assert.throws(() => mergeConfig(base, { voice: { tts: "cloud" } as never }), ConfigError);
   assert.throws(() => mergeConfig(base, { voice: { liveMode: "yes" } as never }), ConfigError);
 });
+
+test("voice Gemini Live and spoken-reply fields have safe defaults and validate", () => {
+  const base = createDefaultConfig();
+  assert.equal(base.voice.liveBackend, "auto");
+  assert.equal(base.voice.geminiModel, "gemini-4-live");
+  assert.equal(base.voice.geminiVoice, "Zephyr");
+  assert.equal(base.voice.speakReplies, true);
+
+  const legacy = coerceConfig({ voice: { enabled: true } });
+  assert.equal(legacy.voice.liveBackend, "auto");
+  assert.equal(legacy.voice.geminiModel, "gemini-4-live");
+  assert.equal(legacy.voice.geminiVoice, "Zephyr");
+  assert.equal(legacy.voice.speakReplies, true);
+
+  const tuned = mergeConfig(base, {
+    voice: {
+      liveBackend: "gemini",
+      geminiModel: "gemini-live-1",
+      geminiVoice: "Puck",
+      speakReplies: false,
+    },
+  });
+  assert.equal(tuned.voice.liveBackend, "gemini");
+  assert.equal(tuned.voice.geminiModel, "gemini-live-1");
+  assert.equal(tuned.voice.geminiVoice, "Puck");
+  assert.equal(tuned.voice.speakReplies, false);
+  assert.equal(validateConfig(tuned).ok, true);
+
+  assert.throws(() => mergeConfig(base, { voice: { liveBackend: "cloud" } as never }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { geminiModel: 5 } as never }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { geminiVoice: false } as never }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { speakReplies: "yes" } as never }), ConfigError);
+  // Empty strings pass the shared string spec; the Gemini client falls back to
+  // the default model and voice at connection time.
+  assert.equal(mergeConfig(base, { voice: { geminiModel: "", geminiVoice: "" } }).voice.geminiModel, "");
+});
+
+test("mouse pointer settings default safely, validate bounds and coerce legacy configs", () => {
+  const base = createDefaultConfig();
+  assert.deepEqual(base.mouse, {
+    enabled: true,
+    smoothMove: true,
+    moveDurationMs: 180,
+    restoreCursor: true,
+    guardUserDrag: true,
+    takeoverDistancePx: 200,
+    wheelRestMs: 100,
+  });
+
+  const legacy = coerceConfig({ version: 1, general: { language: "tr" } });
+  assert.deepEqual(legacy.mouse, base.mouse);
+
+  const tuned = mergeConfig(base, {
+    mouse: {
+      enabled: false,
+      smoothMove: false,
+      moveDurationMs: 20,
+      restoreCursor: false,
+      guardUserDrag: false,
+      takeoverDistancePx: 2000,
+      wheelRestMs: 0,
+    },
+  });
+  assert.equal(tuned.mouse.enabled, false);
+  assert.equal(tuned.mouse.moveDurationMs, 20);
+  assert.equal(tuned.mouse.takeoverDistancePx, 2000);
+  assert.equal(tuned.mouse.wheelRestMs, 0);
+  assert.equal(validateConfig(tuned).ok, true);
+
+  assert.throws(() => mergeConfig(base, { mouse: { moveDurationMs: 19 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { moveDurationMs: 3001 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { takeoverDistancePx: 19 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { takeoverDistancePx: 2001 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { wheelRestMs: -1 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { wheelRestMs: 2001 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { moveDurationMs: 180.5 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { enabled: "yes" } as never }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { unknown: true } as never }), ConfigError);
+});
+
+test("memory settings default safely, validate bounds and coerce legacy configs", () => {
+  const base = createDefaultConfig();
+  assert.deepEqual(base.memory, {
+    enabled: true,
+    persistSession: true,
+    sessionContextTurns: 6,
+    maxFacts: 24,
+    maxPreferences: 12,
+    autoExtractPreferences: true,
+  });
+
+  const legacy = coerceConfig({ version: 1, capture: { targetFps: 45 } });
+  assert.deepEqual(legacy.memory, base.memory);
+
+  const tuned = mergeConfig(base, {
+    memory: {
+      enabled: false,
+      persistSession: false,
+      sessionContextTurns: 1,
+      maxFacts: 100,
+      maxPreferences: 4,
+      autoExtractPreferences: false,
+    },
+  });
+  assert.equal(tuned.memory.enabled, false);
+  assert.equal(tuned.memory.sessionContextTurns, 1);
+  assert.equal(tuned.memory.maxFacts, 100);
+  assert.equal(tuned.memory.maxPreferences, 4);
+  assert.equal(validateConfig(tuned).ok, true);
+
+  assert.throws(() => mergeConfig(base, { memory: { sessionContextTurns: 0 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { memory: { sessionContextTurns: 21 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { memory: { maxFacts: 3 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { memory: { maxFacts: 101 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { memory: { maxPreferences: 3 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { memory: { maxPreferences: 51 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { memory: { sessionContextTurns: 2.5 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { memory: { enabled: "yes" } as never }), ConfigError);
+  assert.throws(() => mergeConfig(base, { memory: { unknown: true } as never }), ConfigError);
+});

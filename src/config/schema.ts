@@ -79,6 +79,32 @@ export interface SkyfallConfig {
     ttsVoice: string;
     ttsRate: number;
     ttsVolume: number;
+    // "auto" prefers Gemini Live when it is fully permitted and configured,
+    // otherwise the local whisper.cpp loop. "local_whisper" never uses cloud
+    // audio. "gemini" falls back to local when setup fails.
+    liveBackend: "auto" | "local_whisper" | "gemini";
+    geminiModel: string;
+    geminiVoice: string;
+    // When false, automatic replies from agent runs stay silent while manual
+    // speak() and spoken Live replies still work.
+    speakReplies: boolean;
+  };
+  mouse: {
+    enabled: boolean;
+    smoothMove: boolean;
+    moveDurationMs: number;
+    restoreCursor: boolean;
+    guardUserDrag: boolean;
+    takeoverDistancePx: number;
+    wheelRestMs: number;
+  };
+  memory: {
+    enabled: boolean;
+    persistSession: boolean;
+    sessionContextTurns: number;
+    maxFacts: number;
+    maxPreferences: number;
+    autoExtractPreferences: boolean;
   };
   agent: {
     mode: AgentMode;
@@ -231,6 +257,27 @@ export function createDefaultConfig(): SkyfallConfig {
       ttsVoice: "",
       ttsRate: 0,
       ttsVolume: 100,
+      liveBackend: "auto",
+      geminiModel: "gemini-4-live",
+      geminiVoice: "Zephyr",
+      speakReplies: true,
+    },
+    mouse: {
+      enabled: true,
+      smoothMove: true,
+      moveDurationMs: 180,
+      restoreCursor: true,
+      guardUserDrag: true,
+      takeoverDistancePx: 200,
+      wheelRestMs: 100,
+    },
+    memory: {
+      enabled: true,
+      persistSession: true,
+      sessionContextTurns: 6,
+      maxFacts: 24,
+      maxPreferences: 12,
+      autoExtractPreferences: true,
     },
     agent: {
       mode: "dry_run",
@@ -383,6 +430,27 @@ const CONFIG_SPEC = obj({
     ttsVoice: str(),
     ttsRate: num(-10, 10, true),
     ttsVolume: num(0, 100, true),
+    liveBackend: str(["auto", "local_whisper", "gemini"]),
+    geminiModel: str(),
+    geminiVoice: str(),
+    speakReplies: bool(),
+  }),
+  mouse: obj({
+    enabled: bool(),
+    smoothMove: bool(),
+    moveDurationMs: num(20, 3000, true),
+    restoreCursor: bool(),
+    guardUserDrag: bool(),
+    takeoverDistancePx: num(20, 2000, true),
+    wheelRestMs: num(0, 2000, true),
+  }),
+  memory: obj({
+    enabled: bool(),
+    persistSession: bool(),
+    sessionContextTurns: num(1, 20, true),
+    maxFacts: num(4, 100, true),
+    maxPreferences: num(4, 50, true),
+    autoExtractPreferences: bool(),
   }),
   agent: obj({
     mode: str(["dry_run", "guide", "background", "drive", "live"]),

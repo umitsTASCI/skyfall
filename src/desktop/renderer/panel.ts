@@ -29,6 +29,8 @@ const form = byId<HTMLFormElement>("panel-form");
 const taskInput = byId<HTMLInputElement>("panel-task-input");
 const micButton = byId<HTMLButtonElement>("panel-mic-button");
 const runButton = byId<HTMLButtonElement>("panel-run-button");
+const memoryLabel = byId<HTMLSpanElement>("panel-memory");
+const newSessionButton = byId<HTMLButtonElement>("panel-new-session");
 const errorBox = byId<HTMLDivElement>("panel-error");
 const blockerBox = byId<HTMLDivElement>("panel-blocker");
 const blockerText = byId<HTMLSpanElement>("panel-blocker-text");
@@ -267,6 +269,31 @@ function render(): void {
       panelVoiceBar.value = Math.max(0, Math.min(100, voice.whisper.percent));
     }
   }
+
+  // Memory + session footer
+  const memory = state.memory;
+  const memoryCount = memory.facts.length + memory.preferences.length;
+  const sessionCount = memory.session.entries.length;
+  if (!memory.enabled) {
+    memoryLabel.textContent = "Hafıza kapalı";
+    memoryLabel.title = "Hafıza kapalı (Ayarlar → Ajan Davranışı)";
+  } else {
+    memoryLabel.textContent =
+      memoryCount > 0
+        ? `Hafıza · ${memoryCount}`
+        : memory.persistent
+          ? "Hafıza · yerel"
+          : "Hafıza · oturum";
+    memoryLabel.title = `${memory.persistent ? "Şifreli yerel hafıza" : "Oturum belleği"} · ${memoryCount} öğretilen${
+      sessionCount > 0 ? ` · ${sessionCount} mesaj` : ""
+    }`;
+  }
+  newSessionButton.disabled = busy || !memory.enabled;
+  newSessionButton.title = !memory.enabled
+    ? "Hafıza kapalı (Ayarlar → Ajan Davranışı)"
+    : busy
+      ? "Görev çalışırken yeni oturum başlatılamaz"
+      : "Yeni oturum başlat; önceki sohbet bağlamdan çıkar";
 
   // Approval card
   approvalBox.hidden = !pendingApproval;
@@ -519,6 +546,28 @@ function wireEvents(): void {
       .catch((error: unknown) => {
         rearmButton.disabled = false;
         setError(error instanceof Error ? error.message : "Yardımcı yeniden kurulamadı.");
+      });
+  });
+  newSessionButton.addEventListener("click", () => {
+    if (!state || busy || !state.memory.enabled) return;
+    newSessionButton.disabled = true;
+    void skyfall
+      .updateMemory({ op: "new_session" })
+      .then((result) => {
+        if (result.ok) {
+          lastOutcome = {
+            label: "Yeni oturum",
+            detail: "Önceki sohbet bağlamdan çıkarıldı.",
+            tone: "ok",
+          };
+          lastError = "";
+          applyState(result.state);
+        } else {
+          setError(result.errors[0] ?? "Yeni oturum başlatılamadı.");
+        }
+      })
+      .catch((error: unknown) => {
+        setError(error instanceof Error ? error.message : "Yeni oturum başlatılamadı.");
       });
   });
   // Clicking empty panel chrome focuses the task field for quick typing.
