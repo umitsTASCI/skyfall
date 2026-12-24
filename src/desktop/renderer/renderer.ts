@@ -58,6 +58,12 @@ const railPrivacy = byId<HTMLDivElement>("rail-privacy");
 const railCaptureBadge = byId<HTMLSpanElement>("rail-capture-badge");
 const railCapture = byId<HTMLDivElement>("rail-capture");
 const railSafety = byId<HTMLDivElement>("rail-safety");
+const modeDesc = byId<HTMLSpanElement>("mode-desc");
+const statusSummary = byId<HTMLSpanElement>("status-summary");
+const statusButton = byId<HTMLButtonElement>("status-button");
+const statusBackdrop = byId<HTMLDivElement>("status-backdrop");
+const statusSheet = byId<HTMLElement>("status-sheet");
+const statusClose = byId<HTMLButtonElement>("status-close");
 const settingsBackdrop = byId<HTMLDivElement>("settings-backdrop");
 const settingsDrawer = byId<HTMLElement>("settings-drawer");
 const settingsClose = byId<HTMLButtonElement>("settings-close");
@@ -340,11 +346,14 @@ function renderModes(): void {
     const active = state.config.agent.mode === mode;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-pressed", String(active));
+    btn.title = info.desc;
     btn.append(h("span", "mode-name", info.label), h("span", "mode-desc", info.desc));
     btn.addEventListener("click", () => requestMode(mode));
     modeRail.append(btn);
   }
-  composerModeNote.textContent = `${MODE_INFO[state.config.agent.mode].label.toUpperCase()} · ${
+  const modeInfo = MODE_INFO[state.config.agent.mode];
+  modeDesc.textContent = `${modeInfo.label} · ${modeInfo.desc}`;
+  composerModeNote.textContent = `${modeInfo.label.toUpperCase()} · ${
     currentRunDry || state.config.agent.mode === "dry_run" || state.config.agent.mode === "guide"
       ? "GİRDİ ENJEKTE EDİLMEZ"
       : "GİRDİ ETKİN"
@@ -604,6 +613,36 @@ function renderRail(): void {
     kv("Onay zaman aşımı", `${Math.round(cfg.safety.approvalTimeoutMs / 1000)} sn`),
     kv("Güvenli alanlar", "kilitli · asla yazılmaz"),
   );
+
+  const summary = [
+    active ? `${active.id} · ${active.model}` : "sağlayıcı yok",
+    cfg.privacy.localOnly
+      ? "yalnızca yerel"
+      : cfg.privacy.shareFramesWithCloud
+        ? "bulut kare paylaşımı açık"
+        : "kareler RAM'de",
+    live ? `${perception.achievedFps.toFixed(0)} FPS canlı` : `${cfg.capture.targetFps} FPS hedef`,
+    state.killSwitch.armed ? `Esc ×${ks.presses} hazır` : "acil durdurma devrede",
+  ].join(" · ");
+  statusSummary.textContent = summary;
+  statusSummary.title = summary;
+}
+
+/* ---------- Status sheet ---------- */
+
+function openStatusSheet(): void {
+  if (!statusSheet.hidden) return;
+  if (!settingsDrawer.hidden) closeSettings();
+  statusBackdrop.hidden = false;
+  statusSheet.hidden = false;
+  statusButton.setAttribute("aria-expanded", "true");
+}
+
+function closeStatusSheet(): void {
+  if (statusSheet.hidden) return;
+  statusSheet.hidden = true;
+  statusBackdrop.hidden = true;
+  statusButton.setAttribute("aria-expanded", "false");
 }
 
 function renderKillBanner(): void {
@@ -621,8 +660,23 @@ function showKillBanner(ts: number): void {
 
 /* ---------- State application ---------- */
 
+function resolveTheme(theme: "dark" | "light" | "system"): "dark" | "light" {
+  if (theme === "light") return "light";
+  if (theme === "dark") return "dark";
+  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+
+function applyTheme(): void {
+  if (!state) return;
+  const theme = resolveTheme(state.config.general.theme);
+  if (document.documentElement.dataset.theme !== theme) {
+    document.documentElement.dataset.theme = theme;
+  }
+}
+
 function applyState(next: HostState): void {
   state = next;
+  applyTheme();
   busy = next.agent.running;
   if (!next.integrations.enabled) {
     // Hide any revealed token as soon as the bridge is disabled.
@@ -1126,6 +1180,7 @@ function clearIntegrationView(): void {
 
 function openSettings(tab?: string): void {
   if (tab) activeTab = tab;
+  closeStatusSheet();
   if (settingsDrawer.hidden) clearIntegrationView();
   settingsBackdrop.hidden = false;
   settingsDrawer.hidden = false;
@@ -1233,7 +1288,7 @@ function buildGeneralTab(panel: HTMLElement): void {
         { value: "light", label: "Açık" },
         { value: "system", label: "Sistem" },
       ],
-      { help: "Tema uygulaması P1'de tamamlanır; seçim şimdiden kaydedilir." },
+      { help: "Koyu, açık ya da işletim sistemi görünümünü izler." },
     ),
     fToggle("Sistem tepsisi simgesi", "general.showTray", {
       help: "Tepsi simgesi P1'de etkinleşir; ayar şimdiden kaydedilir.",
@@ -2654,6 +2709,15 @@ function wireEvents(): void {
   });
   settingsClose.addEventListener("click", closeSettings);
   settingsBackdrop.addEventListener("click", closeSettings);
+
+  statusButton.addEventListener("click", () => {
+    if (statusSheet.hidden) openStatusSheet();
+    else closeStatusSheet();
+  });
+  statusClose.addEventListener("click", closeStatusSheet);
+  statusBackdrop.addEventListener("click", closeStatusSheet);
+  const colorScheme = window.matchMedia("(prefers-color-scheme: light)");
+  colorScheme.addEventListener("change", applyTheme);
   settingsPanel.addEventListener("focusout", () => {
     window.setTimeout(() => {
       if (!isEditingSettings()) renderSettingsTab(false);
@@ -2752,6 +2816,11 @@ function wireEvents(): void {
     if (event.key !== "Escape") return;
     if (!confirmModal.hidden) {
       closeConfirm();
+      event.preventDefault();
+      return;
+    }
+    if (!statusSheet.hidden) {
+      closeStatusSheet();
       event.preventDefault();
       return;
     }

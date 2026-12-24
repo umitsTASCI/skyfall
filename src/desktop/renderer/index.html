@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="tr">
+<html lang="tr" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta
@@ -14,24 +14,16 @@
     <div id="app" class="app">
       <header class="titlebar">
         <div class="brand">
-          <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
-            <defs>
-              <linearGradient id="sfg" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0" stop-color="#ffb454" />
-                <stop offset="1" stop-color="#5eead4" />
-              </linearGradient>
-            </defs>
-            <rect x="1" y="1" width="30" height="30" rx="9" fill="#11151d" stroke="#2a3142" />
-            <path d="M9 9.5 L16 17 L23 9.5" fill="none" stroke="url(#sfg)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
-            <path d="M9 15.5 L16 23 L23 15.5" fill="none" stroke="url(#sfg)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.55" />
-            <circle cx="16" cy="26.2" r="1.4" fill="#ffb454" />
+          <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4.5 6.5 12 13l7.5-6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M4.5 12.25 12 18.75l7.5-6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" opacity="0.42" />
+            <circle class="brand-dot" cx="12" cy="21.2" r="1.05" />
           </svg>
-          <span class="brand-name">SKYFALL</span>
-          <span class="brand-sub">LOCAL DESKTOP AGENT</span>
+          <span class="brand-name">Skyfall</span>
         </div>
+        <div class="titlebar-spacer"></div>
         <div class="titlebar-meta">
-          <span id="mode-pill" class="pill pill-mint">DRY RUN</span>
-          <span id="helper-pill" class="pill">HELPER…</span>
+          <span id="helper-pill" class="pill">Helper…</span>
         </div>
         <div class="window-controls">
           <button id="pin-button" class="icon-btn" type="button" title="Her zaman üstte" aria-label="Her zaman üstte" aria-pressed="false">
@@ -51,7 +43,10 @@
 
       <main class="workspace">
         <section class="console" aria-label="Görev konsolu">
-          <div id="mode-rail" class="mode-rail" role="group" aria-label="Ajan modu"></div>
+          <div class="mode-bar">
+            <div id="mode-rail" class="mode-rail" role="group" aria-label="Ajan modu"></div>
+            <span id="mode-desc" class="mode-desc"></span>
+          </div>
 
           <div id="kill-banner" class="kill-banner" hidden role="alert">
             <div class="kill-text">
@@ -63,26 +58,31 @@
 
           <div id="approval-panel" class="approval-panel" hidden role="alertdialog" aria-label="Eylem onayı">
             <div class="approval-head">
-              <span>ONAY GEREKLİ</span>
+              <span>Onay gerekli</span>
               <span id="approval-countdown" class="mono"></span>
             </div>
             <div id="approval-action" class="approval-action"></div>
             <div class="approval-actions">
+              <button id="deny-button" class="btn btn-ghost btn-sm" type="button">Reddet</button>
               <button id="approve-button" class="btn btn-primary btn-sm" type="button">Onayla ve çalıştır</button>
-              <button id="deny-button" class="btn btn-danger btn-sm" type="button">Reddet</button>
             </div>
           </div>
 
           <div class="composer">
-            <div class="composer-label">
-              <span>GÖREV</span>
-              <span id="composer-mode-note"></span>
-            </div>
-            <textarea id="task-input" rows="3" placeholder="Örn. Notepad'i aç, 'Merhaba' yaz ve kaydet…" spellcheck="false"></textarea>
+            <textarea
+              id="task-input"
+              rows="3"
+              placeholder="Ne yapmamı istersin?"
+              spellcheck="false"
+              aria-label="Görev"
+            ></textarea>
             <div id="run-blockers" class="blockers" hidden></div>
             <div id="composer-error" class="composer-error" hidden role="alert"></div>
             <div class="composer-foot">
-              <span class="composer-hint">Ctrl+Enter çalıştır · Ctrl+Shift+Space sesli komut · Esc×2 acil durdurur</span>
+              <div class="composer-meta">
+                <span id="composer-mode-note"></span>
+                <span class="composer-hint">Ctrl+Enter çalıştır · Ctrl+Shift+Space ses · Esc×2 durdur</span>
+              </div>
               <div class="composer-actions">
                 <button id="mic-button" class="btn btn-ghost" type="button" aria-pressed="false" title="Sesli komut">Sesli komut</button>
                 <button id="run-button" class="btn btn-primary" type="button">Çalıştır</button>
@@ -92,45 +92,59 @@
 
           <div class="activity-panel">
             <div class="panel-head">
-              <h2>AKIŞ</h2>
-              <span id="session-status" class="mono muted">HAZIR</span>
+              <h2>Akış</h2>
+              <span id="session-status" class="status-text">HAZIR</span>
               <span class="spacer"></span>
-              <button id="clear-log-button" class="btn btn-ghost btn-sm" type="button">Temizle</button>
+              <button id="clear-log-button" class="text-btn" type="button">Temizle</button>
             </div>
             <div id="activity-empty" class="activity-empty">
               <strong>Henüz bir çalıştırma yok.</strong>
-              <span>Yazdığınız görev planlayıcıya gider; her eylem yerel güvenlik kapısından geçer ve burada satır satır görünür.</span>
+              <span>Görevi yazın; her adım güvenlik kapısından geçer ve burada satır satır görünür.</span>
             </div>
             <div id="activity" class="activity" aria-live="polite"></div>
           </div>
         </section>
+      </main>
 
-        <aside class="rail" aria-label="Durum ve veri akışı">
+      <footer class="statusbar">
+        <span id="mode-pill" class="pill pill-mint">Dry run</span>
+        <span id="status-summary" class="status-summary"></span>
+        <span class="spacer"></span>
+        <button id="status-button" class="text-btn" type="button" aria-expanded="false" aria-controls="status-sheet">Sistem durumu</button>
+      </footer>
+
+      <div id="status-backdrop" class="sheet-backdrop" hidden></div>
+      <aside id="status-sheet" class="status-sheet" hidden aria-label="Sistem durumu">
+        <header class="sheet-head">
+          <h2>Sistem durumu</h2>
+          <button id="status-close" class="icon-btn" type="button" aria-label="Durumu kapat">✕</button>
+        </header>
+        <div class="status-sheet-body">
           <section class="rail-card">
-            <div class="rail-title"><span>SAĞLAYICI</span><span id="rail-provider-badge"></span></div>
+            <div class="rail-title"><span>Sağlayıcı</span><span id="rail-provider-badge"></span></div>
             <div id="rail-provider" class="rail-body"></div>
           </section>
           <section class="rail-card">
-            <div class="rail-title"><span>GİZLİLİK</span><span class="badge badge-mint">YEREL ÖNCE</span></div>
+            <div class="rail-title"><span>Gizlilik</span><span class="badge badge-mint">Yerel önce</span></div>
             <div id="rail-privacy" class="rail-body"></div>
           </section>
           <section class="rail-card">
-            <div class="rail-title"><span>YAKALAMA</span><span id="rail-capture-badge"></span></div>
+            <div class="rail-title"><span>Yakalama</span><span id="rail-capture-badge"></span></div>
             <div id="rail-capture" class="rail-body"></div>
           </section>
           <section class="rail-card">
-            <div class="rail-title"><span>ACİL DURDURMA</span></div>
+            <div class="rail-title"><span>Acil durdurma</span></div>
             <div id="rail-safety" class="rail-body"></div>
           </section>
-        </aside>
-      </main>
+        </div>
+      </aside>
 
-      <div id="settings-backdrop" class="drawer-backdrop" hidden></div>
+      <div id="settings-backdrop" class="sheet-backdrop" hidden></div>
       <aside id="settings-drawer" class="drawer" hidden aria-label="Ayarlar">
         <header class="drawer-head">
-          <div>
+          <div class="drawer-head-text">
             <h2>Ayarlar</h2>
-            <p id="config-path" class="mono muted"></p>
+            <p id="config-path" class="mono"></p>
           </div>
           <button id="settings-close" class="icon-btn" type="button" aria-label="Ayarları kapat">✕</button>
         </header>
