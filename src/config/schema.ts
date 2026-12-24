@@ -164,7 +164,7 @@ export interface SkyfallConfig {
 }
 
 export const PROVIDER_PRESETS: Record<
-  "opencode-zen" | "deepseek" | "ollama",
+  "opencode-zen" | "deepseek" | "ollama" | "google",
   Omit<ProviderProfile, "preset" | "consentToSendFrames">
 > = {
   "opencode-zen": {
@@ -194,7 +194,41 @@ export const PROVIDER_PRESETS: Record<
     maxTokens: 1024,
     temperature: 0.2,
   },
+  google: {
+    transport: "direct",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    model: "gemini-flash-latest",
+    local: false,
+    vision: true,
+    maxTokens: 1024,
+    temperature: 0.2,
+  },
 };
+
+export const GEMINI_DIRECT_BASE_URL = PROVIDER_PRESETS.google.baseUrl;
+export const GEMINI_LEGACY_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+export const GEMINI_ALLOWED_HOST = "generativelanguage.googleapis.com";
+
+// The Gemini API exposes an OpenAI-compatible surface at /v1beta/openai. Old
+// Skyfall configs and OpenCode catalog entries point at the native REST root
+// (/v1beta); route those to the OpenAI-compatible base URL, and leave custom
+// proxy URLs untouched.
+export function geminiOpenAIBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) return GEMINI_DIRECT_BASE_URL;
+  try {
+    const url = new URL(trimmed);
+    if (url.hostname.toLowerCase() === GEMINI_ALLOWED_HOST) {
+      const path = url.pathname.replace(/\/+$/, "");
+      if (path === "" || path === "/v1" || path === "/v1beta") {
+        return `${url.origin}/v1beta/openai`;
+      }
+    }
+  } catch {
+    // Non-URL values pass through; validation/blockers report them.
+  }
+  return trimmed;
+}
 
 export function createDefaultConfig(): SkyfallConfig {
   return {
@@ -216,6 +250,7 @@ export function createDefaultConfig(): SkyfallConfig {
         "opencode-zen": { preset: "opencode-zen", ...PROVIDER_PRESETS["opencode-zen"], consentToSendFrames: false },
         deepseek: { preset: "deepseek", ...PROVIDER_PRESETS.deepseek, consentToSendFrames: false },
         ollama: { preset: "ollama", ...PROVIDER_PRESETS.ollama, consentToSendFrames: true },
+        google: { preset: "google", ...PROVIDER_PRESETS.google, consentToSendFrames: false },
       },
     },
     capture: {
@@ -303,6 +338,7 @@ export function createDefaultConfig(): SkyfallConfig {
         "opencode-zen": false,
         deepseek: false,
         ollama: true,
+        google: false,
       },
       shareFramesWithCloud: false,
       shareAudioWithCloud: false,
@@ -316,7 +352,13 @@ export function createDefaultConfig(): SkyfallConfig {
       proxyMode: "system",
       proxyUrl: "",
       allowlistOnly: true,
-      allowedHosts: ["opencode.ai", "api.deepseek.com", "127.0.0.1", "localhost"],
+      allowedHosts: [
+        "opencode.ai",
+        "api.deepseek.com",
+        "generativelanguage.googleapis.com",
+        "127.0.0.1",
+        "localhost",
+      ],
     },
     integrations: {
       mcp: { enabled: false, port: 43110, bind: "127.0.0.1" },

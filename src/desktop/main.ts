@@ -411,8 +411,10 @@ function placePanelWindow(bounds: PanelBounds): void {
 
 function showPanelWindow(win: BrowserWindow): void {
   if (win.isMinimized()) win.restore();
-  win.setAlwaysOnTop(true, "floating");
   win.showInactive();
+  // Windows can drop WS_EX_TOPMOST when a hidden window is shown inactive;
+  // re-apply after showing so the panel stays above other apps.
+  win.setAlwaysOnTop(true, "floating");
 }
 
 function setPanelPreference(visible: boolean): ConfigUpdateResult {

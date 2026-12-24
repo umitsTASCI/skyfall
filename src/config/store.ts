@@ -3,8 +3,10 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   ConfigError,
+  GEMINI_ALLOWED_HOST,
   PROVIDER_PRESETS,
   createDefaultConfig,
+  geminiOpenAIBaseUrl,
   mergeConfig,
   parseConfig,
   type ProviderProfile,
@@ -47,8 +49,16 @@ function normalizeRawConfig(raw: unknown): unknown {
   // pass; here we only repair the per-profile records that mergeConfig cannot
   // fill because profiles are keyed by user-defined ids.
   if (!isRecord(providers) || !isRecord(providers.profiles)) return next;
+  let ensureGeminiHost = false;
   for (const [id, value] of Object.entries(providers.profiles)) {
     if (!isRecord(value)) continue;
+    const isGoogleProfile = id === "google" || value.preset === "google";
+    const googleGatewayLegacy =
+      isGoogleProfile &&
+      value.transport === "gateway" &&
+      typeof value.baseUrl === "string" &&
+      value.baseUrl.trim().length > 0 &&
+      geminiOpenAIBaseUrl(value.baseUrl) !== value.baseUrl.trim().replace(/\/+$/, "");
     const preset =
       typeof value.preset === "string" && value.preset.trim().length > 0
         ? value.preset
@@ -82,6 +92,45 @@ function normalizeRawConfig(raw: unknown): unknown {
       // Legacy/unknown values fall back to the preset transport instead of
       // locking the user out of the whole config.
       value.transport = presetDef.transport;
+    }
+    // Old Skyfall builds forced Google through OpenCode's gateway and stored
+    // the native REST URL (/v1beta). Gemini now talks directly to Google's
+    // OpenAI-compatible endpoint (/v1beta/openai); migrate that auto-created
+    // profile while keeping its chosen model and consent records. A gateway
+    // explicitly chosen later on the new base URL is left untouched.
+    if (isGoogleProfile && typeof value.baseUrl === "string") {
+      const normalized = geminiOpenAIBaseUrl(value.baseUrl);
+      if (googleGatewayLegacy) {
+        value.transport = "direct";
+      }
+      value.baseUrl = normalized;
+      // Any direct/auto Google profile that talks to Google's own host needs
+      // that host on the allowlist; this also covers configs written before
+      // the Gemini host was a built-in default. Gateway profiles never make
+      // direct requests from Skyfall, so their allowlist stays untouched.
+      if (value.transport !== "gateway") {
+        try {
+          if (new URL(normalized).hostname.toLowerCase() === GEMINI_ALLOWED_HOST) {
+            ensureGeminiHost = true;
+          }
+        } catch {
+          // Invalid URLs are reported by config validation.
+        }
+      }
+    }
+  }
+  if (ensureGeminiHost && isRecord(next.network)) {
+    const hosts = next.network.allowedHosts;
+    if (Array.isArray(hosts)) {
+      const allowed = hosts.some((entry) => {
+        if (typeof entry !== "string") return false;
+        const clean = entry.trim().toLowerCase().replace(/^\[|\]$/g, "");
+        return (
+          clean.length > 0 &&
+          (GEMINI_ALLOWED_HOST === clean || GEMINI_ALLOWED_HOST.endsWith(`.${clean}`))
+        );
+      });
+      if (!allowed) hosts.push(GEMINI_ALLOWED_HOST);
     }
   }
   return next;

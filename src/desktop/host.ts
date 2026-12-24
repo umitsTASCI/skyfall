@@ -3,6 +3,7 @@ import {
   ConfigError,
   createDefaultConfig,
   exportConfig,
+  geminiOpenAIBaseUrl,
   mergeConfig,
   type ProviderProfile,
   type ProviderTransport,
@@ -241,7 +242,8 @@ interface PendingApproval {
   timer: NodeJS.Timeout;
 }
 
-const GATEWAY_PROVIDER_IDS = new Set(["anthropic", "google", "cloudflare-workers-ai"]);
+const GATEWAY_PROVIDER_IDS = new Set(["anthropic", "cloudflare-workers-ai"]);
+const DIRECT_PROVIDER_IDS = new Set(["google"]);
 
 // Dedicated Gemini Live voice key lives in the same encrypted vault under a
 // reserved id that is never a provider profile.
@@ -307,6 +309,7 @@ function matchingMemoryIndexes(items: readonly string[], needleLower: string): n
 // falls back to the gateway on transport failures.
 function transportForDiscovered(provider: DiscoveredProvider): ProviderTransport {
   if (provider.local === true) return "direct";
+  if (DIRECT_PROVIDER_IDS.has(provider.id)) return "direct";
   if (provider.gatewayOnly === true || GATEWAY_PROVIDER_IDS.has(provider.id)) return "gateway";
   return "auto";
 }
@@ -614,7 +617,9 @@ export class AgentHost {
   updateConfig(patch: unknown): ConfigUpdateResult {
     try {
       const previous = this.config;
-      const next = mergeConfig(previous, patch);
+      // Re-run the config normalizer so editable fields keep their canonical
+      // form (for example Google profiles always target /v1beta/openai).
+      const next = coerceConfig(mergeConfig(previous, patch));
       const state = this.persistConfig(previous, next);
       return { ok: true, state };
     } catch (error) {
@@ -1352,10 +1357,12 @@ export class AgentHost {
           : discovered.id;
       if (Object.hasOwn(profiles, profileId)) continue;
       const models = Array.isArray(discovered.models) ? discovered.models : [];
+      const baseUrl =
+        discovered.id === "google" ? geminiOpenAIBaseUrl(discovered.baseUrl) : discovered.baseUrl;
       profiles[profileId] = {
         preset: discovered.id,
         transport: transportForDiscovered(discovered),
-        baseUrl: discovered.baseUrl,
+        baseUrl,
         model: models[0]?.id ?? "",
         local: discovered.local === true,
         vision: models.length > 0,
@@ -1364,7 +1371,7 @@ export class AgentHost {
         temperature: 0.2,
       };
       added += 1;
-      const endpoint = discovered.baseUrl ? parseEndpoint(discovered.baseUrl) : null;
+      const endpoint = baseUrl ? parseEndpoint(baseUrl) : null;
       if (endpoint && !hostAllowed(endpoint.hostname, next.network.allowedHosts)) {
         next.network.allowedHosts.push(endpoint.hostname);
       }
@@ -4246,7 +4253,14 @@ export class AgentHost {
           name:
             id === "opencode-zen"
               ? "OpenCode Zen"
-              : (discovered?.name ?? (id === "deepseek" ? "DeepSeek" : id === "ollama" ? "Ollama (yerel)" : id)),
+              : discovered?.name ??
+                (id === "deepseek"
+                  ? "DeepSeek"
+                  : id === "ollama"
+                    ? "Ollama (yerel)"
+                    : id === "google" || profile.preset === "google"
+                      ? "Google Gemini"
+                      : id),
           preset: profile.preset,
           transport: profile.transport,
           model: profile.model,

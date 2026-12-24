@@ -2793,15 +2793,22 @@ function buildProviderTab(panel: HTMLElement): void {
   const keyVaultNote = keyVaultAvailable
     ? "Anahtar Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz, ayar dosyasına veya günlüklere girmez."
     : "Şifreli kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.";
+  const isGoogleProfile = active.id === "google" || active.preset === "google";
   const keyTransportNote =
     active.transport === "gateway"
       ? "Bu profil OpenCode gateway üzerinden çalışır ve OpenCode'un kendi kimlik bilgilerini kullanır; Skyfall kasasında anahtar gerekmez. İsterseniz yine de kaydedebilirsiniz. "
-      : active.local
-        ? "Yerel sağlayıcılar çoğunlukla anahtar istemez; gerekirse ekleyebilirsiniz. "
-        : "";
+      : isGoogleProfile
+        ? "Google AI Studio anahtarı doğrudan Gemini API'ye (generativelanguage.googleapis.com/v1beta/openai) gider; aynı anahtar Gemini Live için de kullanılır. "
+        : active.local
+          ? "Yerel sağlayıcılar çoğunlukla anahtar istemez; gerekirse ekleyebilirsiniz. "
+          : "";
   const keyField = h("div", "field field-wide");
   const keyInfo = h("div", "field-info");
-  const keyLabel = h("span", "field-label", `${active.name} API anahtarı`);
+  const keyLabel = h(
+    "span",
+    "field-label",
+    isGoogleProfile ? `${active.name} API anahtarı (AI Studio)` : `${active.name} API anahtarı`,
+  );
   keyInfo.append(keyLabel, h("span", "field-help", `${keyTransportNote}${keyVaultNote}`));
   const keyRow = h("div", "key-row");
   const keyInput = h("input", "inp");
@@ -2812,9 +2819,11 @@ function buildProviderTab(panel: HTMLElement): void {
   keyInput.setAttribute("aria-label", `${active.id} API anahtarı`);
   keyInput.placeholder = active.apiKeyConfigured
     ? "Yeni anahtar gir (mevcut anahtar gizli)"
-    : keyVaultAvailable
-      ? "API anahtarı (DPAPI kasasına şifreli kaydedilir)"
-      : "Oturumluk anahtar (kaydedilmez)";
+    : isGoogleProfile
+      ? "AIza… (Google AI Studio API anahtarı)"
+      : keyVaultAvailable
+        ? "API anahtarı (DPAPI kasasına şifreli kaydedilir)"
+        : "Oturumluk anahtar (kaydedilmez)";
   const saveKeyButton = h(
     "button",
     "btn btn-sm",
@@ -2926,7 +2935,9 @@ function buildProviderTab(panel: HTMLElement): void {
         "tab-note model-empty",
         state.catalog.error
           ? `Katalog alınamadı: ${state.catalog.error} Özel profillerde model alanını aşağıdaki profil ayarlarından düzenleyebilirsiniz.`
-          : "Bu profil OpenCode kataloğunda bulunamadı. Görüntü destekli modelleri otomatik listelemek için “Kataloğu yenile”ye basın; özel profillerde model alanı aşağıdaki profil ayarlarındadır.",
+          : active.id === "google" || active.preset === "google"
+            ? `Google Gemini doğrudan API ile çalışır; varsayılan model ${active.model || "gemini-flash-latest"}. Görüntü destekli model listesini görmek için “Kataloğu yenile”ye basın; modeli gelişmiş profil ayarlarından da değiştirebilirsiniz.`
+            : "Bu profil OpenCode kataloğunda bulunamadı. Görüntü destekli modelleri otomatik listelemek için “Kataloğu yenile”ye basın; özel profillerde model alanı aşağıdaki profil ayarlarındadır.",
       ),
     );
   } else if (discovered.models.length === 0) {
@@ -3114,6 +3125,7 @@ function buildProviderTab(panel: HTMLElement): void {
     { value: "opencode-zen", label: "OpenCode Zen" },
     { value: "deepseek", label: "DeepSeek" },
     { value: "ollama", label: "Ollama (yerel)" },
+    { value: "google", label: "Google Gemini (AI Studio)" },
     { value: "custom", label: "Özel (OpenAI uyumlu)" },
   ];
   if (!presetOptions.some((option) => option.value === active.preset)) {
@@ -3137,7 +3149,7 @@ function buildProviderTab(panel: HTMLElement): void {
     }),
     fText("Base URL", `${base}.baseUrl`, {
       level: "advanced",
-      help: "Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1 veya http://127.0.0.1:11434/v1",
+      help: "Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1, https://generativelanguage.googleapis.com/v1beta/openai veya http://127.0.0.1:11434/v1",
     }),
     fText("Model", `${base}.model`, {
       level: "advanced",

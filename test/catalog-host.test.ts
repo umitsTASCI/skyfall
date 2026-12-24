@@ -168,7 +168,11 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
     temperature: 0.2,
   });
   assert.equal(profiles.anthropic?.transport, "gateway");
-  assert.equal(profiles.google?.transport, "gateway");
+  // Google is a built-in direct Gemini profile now; the catalog must not
+  // rewrite its transport or base URL.
+  assert.equal(profiles.google?.transport, "direct");
+  assert.equal(profiles.google?.baseUrl, "https://generativelanguage.googleapis.com/v1beta/openai");
+  assert.equal(profiles.google?.model, "gemini-flash-latest");
   assert.equal(profiles["cloudflare-workers-ai"]?.transport, "gateway");
   assert.equal(profiles["mystery-gw"]?.transport, "gateway");
   assert.equal(profiles["mystery-gw"]?.baseUrl, "");

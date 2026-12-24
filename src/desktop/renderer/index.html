@@ -12,20 +12,35 @@
   </head>
   <body>
     <div id="app" class="app">
-      <header class="titlebar">
-        <div class="brand">
-          <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4.5 6.5 12 13l7.5-6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
-            <path d="M4.5 12.25 12 18.75l7.5-6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" opacity="0.42" />
-            <circle class="brand-dot" cx="12" cy="21.2" r="1.05" />
-          </svg>
-          <span class="brand-name">Skyfall</span>
+      <aside class="sidebar" aria-label="Kenar çubuğu">
+        <div class="sidebar-head">
+          <div class="brand">
+            <span class="brand-mark-wrap" aria-hidden="true">
+              <svg class="brand-mark" viewBox="0 0 24 24">
+                <path d="M4.5 6.5 12 13l7.5-6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M4.5 12.25 12 18.75l7.5-6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.45" />
+                <circle class="brand-dot" cx="12" cy="21.2" r="1.05" />
+              </svg>
+            </span>
+            <span class="brand-name">Skyfall</span>
+          </div>
         </div>
-        <div class="titlebar-spacer"></div>
-        <div class="titlebar-meta">
+
+        <div class="sidebar-actions">
+          <button
+            id="new-session-button"
+            class="side-btn side-btn-new"
+            type="button"
+            title="Yeni oturum başlat; önceki sohbet bağlamdan çıkar"
+          >
+            <svg class="side-icon" viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M10 4.2v11.6M4.2 10h11.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            <span>Yeni oturum</span>
+          </button>
           <button
             id="palette-button"
-            class="palette-trigger"
+            class="side-btn side-btn-search"
             type="button"
             title="Komut paleti (Ctrl+K)"
             aria-label="Komut paleti"
@@ -33,140 +48,200 @@
             aria-controls="command-palette"
             aria-expanded="false"
           >
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.4" />
-              <path d="M10.2 10.2 13.5 13.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            <svg class="side-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <circle cx="9" cy="9" r="5.3" />
+              <path d="M13.1 13.1 17 17" />
             </svg>
-            <span>Komut</span>
+            <span>Ara</span>
             <kbd>Ctrl K</kbd>
           </button>
-          <span id="helper-pill" class="pill">Helper…</span>
         </div>
-        <div class="window-controls">
-          <button id="panel-button" class="icon-btn" type="button" title="Yüzen panel" aria-label="Yüzen panel" aria-pressed="true">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.6" width="12.4" height="10.8" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="7.3" y="7.2" width="5.4" height="4" rx="1.1" fill="currentColor"/></svg>
-          </button>
-          <button id="pin-button" class="icon-btn" type="button" title="Her zaman üstte" aria-label="Her zaman üstte" aria-pressed="false">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5 13.5 6.5 11.8 6.9 9.4 9.3 9.8 11.6 8.7 12.7 6.1 10.1 3 13.2 2.8 13 5.9 9.9 3.3 7.3 4.4 6.2 6.7 6.6 9.1 4.2Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
-          </button>
-          <button id="settings-button" class="icon-btn" type="button" title="Ayarlar" aria-label="Ayarlar">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.7v1.5M8 12.8v1.5M1.7 8h1.5M12.8 8h1.5M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-          </button>
-          <button id="minimize-button" class="icon-btn" type="button" title="Küçült" aria-label="Küçült">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-          </button>
-          <button id="close-button" class="icon-btn icon-btn-danger" type="button" title="Kapat" aria-label="Kapat">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-          </button>
-        </div>
-      </header>
 
-      <main class="workspace">
-        <section class="console" aria-label="Görev konsolu">
-          <div class="mode-bar">
-            <div id="mode-rail" class="mode-rail" role="group" aria-label="Ajan modu"></div>
+        <div class="sidebar-group">
+          <div class="sidebar-label">Ajan modu</div>
+          <div id="mode-rail" class="mode-rail" role="group" aria-label="Ajan modu"></div>
+        </div>
+
+        <div class="sidebar-spacer"></div>
+
+        <div class="sidebar-group sidebar-utility">
+          <button
+            id="memory-button"
+            class="side-btn side-btn-icon"
+            type="button"
+            aria-expanded="false"
+            aria-controls="memory-strip"
+            title="Hafızayı ve öğretilenleri aç"
+          >Hafıza</button>
+          <button
+            id="details-toggle"
+            class="side-btn side-btn-icon"
+            type="button"
+            aria-expanded="false"
+            aria-controls="activity-panel"
+            title="Adım adım ayrıntılı akışı göster"
+          >Ayrıntılar</button>
+          <button id="settings-button" class="side-btn" type="button" title="Ayarlar" aria-label="Ayarlar">
+            <svg class="side-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <circle cx="10" cy="10" r="2.5" />
+              <path d="M10 2.6v1.9M10 15.5v1.9M2.6 10h1.9M15.5 10h1.9M4.8 4.8l1.3 1.3M13.9 13.9l1.3 1.3M15.2 4.8l-1.3 1.3M6.1 13.9l-1.3 1.3" />
+            </svg>
+            <span class="side-label">Ayarlar</span>
+          </button>
+        </div>
+
+        <footer class="statusbar">
+          <div class="statusbar-row">
+            <span id="mode-pill" class="pill pill-mint">Dry run</span>
+            <span class="spacer"></span>
+            <button
+              id="status-button"
+              class="side-btn side-btn-compact"
+              type="button"
+              aria-expanded="false"
+              aria-controls="status-sheet"
+              title="Sistem durumu"
+            >Sistem durumu</button>
+          </div>
+          <span id="status-summary" class="status-summary"></span>
+        </footer>
+      </aside>
+
+      <div class="main-pane">
+        <header class="titlebar">
+          <div class="titlebar-title">
             <span id="mode-desc" class="mode-desc"></span>
           </div>
-
-          <div id="kill-banner" class="kill-banner" hidden role="alert">
-            <div class="kill-text">
-              <strong>Acil durdurma tetiklendi.</strong>
-              <span id="kill-banner-detail">Esc ×2 algılandı; tüm eylemler durduruldu ve yardımcı devre dışı bırakıldı.</span>
-            </div>
-            <button id="rearm-button" class="btn btn-sm" type="button">Yeniden kur</button>
+          <div class="titlebar-spacer"></div>
+          <div class="titlebar-meta">
+            <span id="helper-pill" class="pill">Helper…</span>
           </div>
-
-          <div id="approval-panel" class="approval-panel" hidden role="alertdialog" aria-label="Eylem onayı">
-            <div class="approval-head">
-              <span>Onay gerekli</span>
-              <span id="approval-countdown" class="mono"></span>
-            </div>
-            <div id="approval-action" class="approval-action"></div>
-            <div class="approval-actions">
-              <button id="deny-button" class="btn btn-ghost btn-sm" type="button">Reddet</button>
-              <button id="approve-button" class="btn btn-primary btn-sm" type="button">Onayla ve çalıştır</button>
-            </div>
+          <div class="window-controls">
+            <button id="panel-button" class="icon-btn" type="button" title="Yüzen panel" aria-label="Yüzen panel" aria-pressed="true">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.6" width="12.4" height="10.8" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="7.3" y="7.2" width="5.4" height="4" rx="1.2" fill="currentColor"/></svg>
+            </button>
+            <button id="pin-button" class="icon-btn" type="button" title="Her zaman üstte" aria-label="Her zaman üstte" aria-pressed="false">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5 13.5 6.5 11.8 6.9 9.4 9.3 9.8 11.6 8.7 12.7 6.1 10.1 3 13.2 2.8 13 5.9 9.9 3.3 7.3 4.4 6.2 6.7 6.6 9.1 4.2Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="minimize-button" class="icon-btn" type="button" title="Küçült" aria-label="Küçült">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
+            <button id="close-button" class="icon-btn icon-btn-danger" type="button" title="Kapat" aria-label="Kapat">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            </button>
           </div>
+        </header>
 
-          <section class="session-panel" aria-label="Skyfall oturumu">
-            <div class="panel-head session-head">
-              <h2>Oturum</h2>
-              <span id="session-meta" class="session-meta"></span>
-              <span class="spacer"></span>
-              <button id="voice-reply-toggle" class="chip-toggle" type="button" aria-pressed="true" title="Otomatik sesli yanıt">Sesli yanıt</button>
-              <button id="new-session-button" class="text-btn" type="button" title="Yeni oturum başlat; önceki sohbet bağlamdan çıkar">Yeni oturum</button>
-              <button id="memory-button" class="text-btn" type="button" aria-expanded="false" aria-controls="memory-strip" title="Hafızayı ve öğretilenleri aç">Hafıza</button>
-              <button id="details-toggle" class="text-btn" type="button" aria-expanded="false" aria-controls="activity-panel" title="Adım adım ayrıntılı akışı göster">Ayrıntılar</button>
-            </div>
-            <div id="memory-strip" class="memory-strip" hidden></div>
-            <div id="session-timeline" class="session-timeline" aria-live="polite">
-              <div id="session-empty" class="session-empty">
-                <strong>Sürekli oturum hazır.</strong>
-                <span>Bir görev yazın; Skyfall siz durdurana kadar aynı oturumu ve öğrettiklerinizi hatırlar.</span>
-                <span class="session-empty-hint">Öğret: “hatırla: …” · Sil: “unut: …” · Güncelle: “güncelle: eski =&gt; yeni” · “yeni oturum”</span>
+        <main class="workspace">
+          <section class="console" aria-label="Görev konsolu">
+            <div id="kill-banner" class="kill-banner" hidden role="alert">
+              <div class="kill-text">
+                <strong>Acil durdurma tetiklendi.</strong>
+                <span id="kill-banner-detail">Esc ×2 algılandı; tüm eylemler durduruldu ve yardımcı devre dışı bırakıldı.</span>
               </div>
-              <div id="session-entries" class="session-entries"></div>
+              <button id="rearm-button" class="btn btn-sm" type="button">Yeniden kur</button>
+            </div>
+
+            <div id="approval-panel" class="approval-panel" hidden role="alertdialog" aria-label="Eylem onayı">
+              <div class="approval-head">
+                <span>Onay gerekli</span>
+                <span id="approval-countdown" class="mono"></span>
+              </div>
+              <div id="approval-action" class="approval-action"></div>
+              <div class="approval-actions">
+                <button id="deny-button" class="btn btn-ghost btn-sm" type="button">Reddet</button>
+                <button id="approve-button" class="btn btn-primary btn-sm" type="button">Onayla ve çalıştır</button>
+              </div>
+            </div>
+
+            <section id="session-panel" class="session-panel" aria-label="Skyfall oturumu">
+              <div class="panel-head session-head">
+                <h2>Skyfall</h2>
+                <span id="session-meta" class="session-meta"></span>
+                <span class="spacer"></span>
+                <button id="voice-reply-toggle" class="chip-toggle" type="button" aria-pressed="true" title="Otomatik sesli yanıt">Sesli yanıt</button>
+              </div>
+              <div id="memory-strip" class="memory-strip" hidden></div>
+              <div id="session-timeline" class="session-timeline" aria-live="polite">
+                <div id="session-empty" class="session-empty">
+                  <div class="session-empty-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24">
+                      <path d="M4.5 6.5 12 13l7.5-6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                      <path d="M4.5 12.25 12 18.75l7.5-6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.45" />
+                      <circle cx="12" cy="21.2" r="1.05" fill="currentColor" />
+                    </svg>
+                  </div>
+                  <h1 class="session-empty-title">Nereden başlayalım?</h1>
+                  <p class="session-empty-lead">
+                    Skyfall bu bilgisayarda çalışır; ekranını görür, senin adına tıklar ve yazar.
+                    Görevi yaz, her adım güvenlik kapısından geçsin.
+                  </p>
+                  <div class="session-empty-tips">
+                    <span class="session-empty-hint"><code>hatırla: …</code> bilgi ekle</span>
+                    <span class="session-empty-hint"><code>unut: …</code> kaydı sil</span>
+                    <span class="session-empty-hint"><code>güncelle: eski =&gt; yeni</code> düzelt</span>
+                    <span class="session-empty-hint"><code>yeni oturum</code> bağlamı temizle</span>
+                  </div>
+                </div>
+                <div id="session-entries" class="session-entries"></div>
+              </div>
+            </section>
+
+            <div class="composer-dock">
+              <div class="composer">
+                <textarea
+                  id="task-input"
+                  rows="2"
+                  placeholder="Skyfall'a bir görev yaz…  Örn. hatırla: Sunucu 10.0.0.5"
+                  spellcheck="false"
+                  aria-label="Görev"
+                ></textarea>
+                <div id="voice-live" class="voice-live" hidden aria-live="polite">
+                  <span class="voice-wave" aria-hidden="true">
+                    <i></i><i></i><i></i><i></i><i></i>
+                  </span>
+                  <span class="voice-live-body">
+                    <span class="voice-live-head">
+                      <span id="voice-phase" class="voice-phase">Dinliyor</span>
+                      <span id="voice-mode-tag" class="voice-mode-tag">CANLI</span>
+                    </span>
+                    <span id="voice-partial" class="voice-partial" hidden></span>
+                    <span id="voice-whisper" class="voice-whisper" hidden></span>
+                    <progress id="voice-whisper-bar" class="voice-progress" max="100" value="0" hidden></progress>
+                  </span>
+                </div>
+                <div id="run-blockers" class="blockers" hidden></div>
+                <div id="composer-error" class="composer-error" hidden role="alert"></div>
+                <div class="composer-foot">
+                  <div class="composer-meta">
+                    <span id="composer-mode-note"></span>
+                    <span class="composer-hint">Ctrl+Enter çalıştır · Ctrl+Shift+Space ses · Esc×2 durdur</span>
+                  </div>
+                  <div class="composer-actions">
+                    <button id="mic-button" class="btn btn-ghost" type="button" aria-pressed="false" title="Sesli komut">Sesli komut</button>
+                    <button id="run-button" class="btn btn-primary" type="button">Çalıştır</button>
+                  </div>
+                </div>
+              </div>
+              <p class="composer-footnote">Skyfall bilgisayarını senin adına kullanır; eylemler yerel güvenlik kapısından geçer.</p>
+            </div>
+
+            <div id="activity-panel" class="activity-panel" hidden>
+              <div class="panel-head">
+                <h2>Akış</h2>
+                <span id="session-status" class="status-text">HAZIR</span>
+                <span class="spacer"></span>
+                <button id="clear-log-button" class="text-btn" type="button">Temizle</button>
+              </div>
+              <div id="activity-empty" class="activity-empty">
+                <strong>Henüz bir çalıştırma yok.</strong>
+                <span>Görevi yazın; her adım güvenlik kapısından geçer ve burada satır satır görünür.</span>
+              </div>
+              <div id="activity" class="activity" aria-live="polite"></div>
             </div>
           </section>
-
-          <div class="composer">
-            <textarea
-              id="task-input"
-              rows="2"
-              placeholder="Ne yapmamı istersin? Örn. hatırla: Sunucu 10.0.0.5"
-              spellcheck="false"
-              aria-label="Görev"
-            ></textarea>
-            <div id="voice-live" class="voice-live" hidden aria-live="polite">
-              <span class="voice-wave" aria-hidden="true">
-                <i></i><i></i><i></i><i></i><i></i>
-              </span>
-              <span class="voice-live-body">
-                <span class="voice-live-head">
-                  <span id="voice-phase" class="voice-phase">Dinliyor</span>
-                  <span id="voice-mode-tag" class="voice-mode-tag">CANLI</span>
-                </span>
-                <span id="voice-partial" class="voice-partial" hidden></span>
-                <span id="voice-whisper" class="voice-whisper" hidden></span>
-                <progress id="voice-whisper-bar" class="voice-progress" max="100" value="0" hidden></progress>
-              </span>
-            </div>
-            <div id="run-blockers" class="blockers" hidden></div>
-            <div id="composer-error" class="composer-error" hidden role="alert"></div>
-            <div class="composer-foot">
-              <div class="composer-meta">
-                <span id="composer-mode-note"></span>
-                <span class="composer-hint">Ctrl+Enter çalıştır · Ctrl+Shift+Space ses · Esc×2 durdur</span>
-              </div>
-              <div class="composer-actions">
-                <button id="mic-button" class="btn btn-ghost" type="button" aria-pressed="false" title="Sesli komut">Sesli komut</button>
-                <button id="run-button" class="btn btn-primary" type="button">Çalıştır</button>
-              </div>
-            </div>
-          </div>
-
-          <div id="activity-panel" class="activity-panel" hidden>
-            <div class="panel-head">
-              <h2>Akış</h2>
-              <span id="session-status" class="status-text">HAZIR</span>
-              <span class="spacer"></span>
-              <button id="clear-log-button" class="text-btn" type="button">Temizle</button>
-            </div>
-            <div id="activity-empty" class="activity-empty">
-              <strong>Henüz bir çalıştırma yok.</strong>
-              <span>Görevi yazın; her adım güvenlik kapısından geçer ve burada satır satır görünür.</span>
-            </div>
-            <div id="activity" class="activity" aria-live="polite"></div>
-          </div>
-        </section>
-      </main>
-
-      <footer class="statusbar">
-        <span id="mode-pill" class="pill pill-mint">Dry run</span>
-        <span id="status-summary" class="status-summary"></span>
-        <span class="spacer"></span>
-        <button id="status-button" class="text-btn" type="button" aria-expanded="false" aria-controls="status-sheet">Sistem durumu</button>
-      </footer>
+        </main>
+      </div>
 
       <div id="status-backdrop" class="sheet-backdrop" hidden></div>
       <aside id="status-sheet" class="status-sheet" hidden aria-label="Sistem durumu">

@@ -1,0 +1,360 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { TAB_MIN_LEVEL } from "../src/desktop/renderer/config-ux.ts";
+
+// Static contract checks between the Electron renderer sources, their HTML
+// documents and the design-system stylesheets. These catch missing IDs,
+// CSP regressions, unstyled dynamic markup and settings-tab drift without
+// needing a display server.
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const RENDERER_DIR = join(ROOT, "src", "desktop", "renderer");
+
+function read(name: string): string {
+  return readFileSync(join(RENDERER_DIR, name), "utf8");
+}
+
+const mainHtml = read("index.html");
+const mainCss = read("styles.css");
+const rendererTs = read("renderer.ts");
+const panelHtml = read("panel.html");
+const panelCss = read("panel.css");
+const panelTs = read("panel.ts");
+
+function htmlIds(html: string): string[] {
+  return [...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1] ?? "");
+}
+
+function assertUniqueIds(html: string, label: string): void {
+  const seen = new Set<string>();
+  const duplicates: string[] = [];
+  for (const id of htmlIds(html)) {
+    if (seen.has(id)) duplicates.push(id);
+    seen.add(id);
+  }
+  assert.deepEqual(duplicates, [], `${label} contains duplicate ids`);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasClassSelector(css: string, className: string): boolean {
+  return new RegExp(`\\.${escapeRegExp(className)}(?![A-Za-z0-9_-])`).test(css);
+}
+
+function hasHiddenRule(css: string): boolean {
+  return /\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important/s.test(css);
+}
+
+function byIdLiterals(source: string): string[] {
+  return [...source.matchAll(/byId(?:<[^>]*>)?\(\s*"([^"]+)"\s*\)/g)].map(
+    (match) => match[1] ?? "",
+  );
+}
+
+function runtimeIdLiterals(source: string): string[] {
+  return [...source.matchAll(/\.id\s*=\s*"([^"]+)"/g)].map((match) => match[1] ?? "");
+}
+
+function getElementByIdLiterals(source: string): string[] {
+  return [...source.matchAll(/getElementById\(\s*"([^"]+)"\s*\)/g)].map(
+    (match) => match[1] ?? "",
+  );
+}
+
+function querySelectorIdLiterals(source: string): string[] {
+  return [...source.matchAll(/querySelector(?:All)?(?:<[^>]*>)?\(\s*"#([A-Za-z0-9_-]+)/g)].map(
+    (match) => match[1] ?? "",
+  );
+}
+
+function definedCssClasses(html: string): Set<string> {
+  const classes = new Set<string>();
+  for (const match of html.matchAll(/\bclass="([^"]+)"/g)) {
+    for (const token of (match[1] ?? "").split(/\s+/)) {
+      if (token) classes.add(token);
+    }
+  }
+  return classes;
+}
+
+function emittedRendererClasses(source: string): Set<string> {
+  const classes = new Set<string>();
+  const add = (literal: string): void => {
+    for (const token of literal.split(/\s+/)) {
+      if (/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/i.test(token)) classes.add(token);
+    }
+  };
+  for (const match of source.matchAll(/\bh\(\s*"[a-z0-9]+"\s*,\s*"([^"]+)"/g)) {
+    add(match[1] ?? "");
+  }
+  for (const match of source.matchAll(/\bh\(\s*"[a-z0-9]+"\s*,\s*`([^`]+)`/g)) {
+    add((match[1] ?? "").replace(/\$\{[^}]*\}/g, " "));
+  }
+  for (const match of source.matchAll(/class(?:Name)?\s*=\s*"([^"]+)"/g)) {
+    add(match[1] ?? "");
+  }
+  for (const match of source.matchAll(/classList\.(?:add|toggle|remove)\(\s*"([^"]+)"/g)) {
+    add(match[1] ?? "");
+  }
+  return classes;
+}
+
+function assertLockedCsp(html: string, label: string): void {
+  const match = html.match(/http-equiv="Content-Security-Policy"[\s\S]*?content="([^"]+)"/);
+  assert.ok(match, `${label}: CSP meta tag missing`);
+  const csp = match[1] ?? "";
+  for (const directive of [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "connect-src 'none'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ]) {
+    assert.ok(csp.includes(directive), `${label}: CSP missing "${directive}"`);
+  }
+  assert.ok(!csp.includes("unsafe-inline"), `${label}: CSP allows unsafe-inline`);
+  assert.ok(!csp.includes("unsafe-eval"), `${label}: CSP allows unsafe-eval`);
+  assert.ok(!csp.includes("*"), `${label}: CSP contains wildcard source`);
+  assert.ok(!/\son[a-z]+\s*=/i.test(html), `${label}: inline event handler found`);
+  assert.ok(!/\sstyle\s*=/i.test(html), `${label}: inline style attribute found`);
+  assert.ok(!/javascript:/i.test(html), `${label}: javascript: URI found`);
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+  assert.ok(scripts.length > 0, `${label}: no module script tag found`);
+  for (const script of scripts) {
+    assert.equal((script[1] ?? "").trim(), "", `${label}: inline script body found`);
+    assert.match(script[0], /\bsrc="\.\//, `${label}: script must load from self`);
+  }
+}
+
+/* ---------- Main window document contracts ---------- */
+
+test("main renderer: every byId hook exists in index.html or is created at runtime", () => {
+  const staticIds = new Set(htmlIds(mainHtml));
+  const runtimeIds = new Set(runtimeIdLiterals(rendererTs));
+  const referenced = [
+    ...byIdLiterals(rendererTs),
+    ...getElementByIdLiterals(rendererTs),
+    ...querySelectorIdLiterals(rendererTs),
+  ];
+  const missing = [...new Set(referenced)].filter(
+    (id) => !staticIds.has(id) && !runtimeIds.has(id),
+  );
+  assert.deepEqual(missing, []);
+});
+
+test("main renderer: required smoke and UI hook IDs are present", () => {
+  const staticIds = new Set(htmlIds(mainHtml));
+  const runtimeIds = new Set(runtimeIdLiterals(rendererTs));
+  const requiredStatic = [
+    // Core shell + smoke hooks
+    "settings-drawer",
+    "settings-panel",
+    "settings-button",
+    "settings-tabs",
+    "settings-close",
+    "settings-backdrop",
+    "settings-search",
+    "settings-search-clear",
+    "settings-level-switch",
+    "save-status",
+    "key-storage-note",
+    "config-path",
+    "run-button",
+    "task-input",
+    "palette-button",
+    "command-palette",
+    "palette-list",
+    "palette-command",
+    "palette-close",
+    "palette-run",
+    "palette-settings",
+    "palette-layer",
+    "palette-scrim",
+    "onboarding-overlay",
+    "onboarding-card",
+    // Session + memory + voice UI hooks
+    "session-panel",
+    "session-meta",
+    "voice-reply-toggle",
+    "new-session-button",
+    "memory-button",
+    "memory-strip",
+    "details-toggle",
+    "activity-panel",
+    "session-timeline",
+    "session-entries",
+    "session-empty",
+    "session-status",
+    "clear-log-button",
+    "voice-live",
+    "voice-phase",
+    "voice-mode-tag",
+    "voice-partial",
+    "voice-whisper",
+    "voice-whisper-bar",
+    "composer-error",
+    "run-blockers",
+    "kill-banner",
+    "approval-panel",
+    "confirm-modal",
+    "confirm-title",
+    "confirm-text",
+    "confirm-ok",
+    "confirm-cancel",
+    // Titlebar / window controls
+    "app",
+    "panel-button",
+    "pin-button",
+    "minimize-button",
+    "close-button",
+    "helper-pill",
+    "mode-pill",
+    "status-button",
+    "status-sheet",
+    "status-close",
+    "status-backdrop",
+    "status-summary",
+  ];
+  const missingStatic = requiredStatic.filter((id) => !staticIds.has(id));
+  assert.deepEqual(missingStatic, []);
+
+  // Hooks created at runtime by onboarding / settings / voice views.
+  const requiredRuntime = [
+    "onboarding-api-key-input",
+    "onboarding-next",
+    "onboarding-skip",
+    "config-export",
+    "config-import",
+    "voice-gemini-key-input",
+    "voice-gemini-key-save",
+    "voice-gemini-key-clear",
+  ];
+  const missingRuntime = requiredRuntime.filter((id) => !runtimeIds.has(id));
+  assert.deepEqual(missingRuntime, []);
+
+  // Markup hooks the smoke runner depends on.
+  assert.match(mainHtml, /\bclass="drawer-body"/);
+  assert.match(mainHtml, /data-config-level="basic"/);
+  assert.match(mainHtml, /data-config-level="advanced"/);
+  assert.match(mainHtml, /data-config-level="expert"/);
+});
+
+test("main renderer: static IDs are unique and aria-controls targets exist", () => {
+  assertUniqueIds(mainHtml, "index.html");
+  const staticIds = new Set(htmlIds(mainHtml));
+  const runtimeIds = new Set(runtimeIdLiterals(rendererTs));
+  const missingControls: string[] = [];
+  for (const match of mainHtml.matchAll(/\baria-controls="([^"]+)"/g)) {
+    const target = match[1] ?? "";
+    if (!staticIds.has(target) && !runtimeIds.has(target)) missingControls.push(target);
+  }
+  assert.deepEqual(missingControls, []);
+});
+
+test("settings tabs contract matches TAB_MIN_LEVEL and renders data-settings-tab buttons", () => {
+  const blockMatch = rendererTs.match(/const SETTINGS_TABS: SettingsTab\[\]\s*=\s*\[([\s\S]*?)\n\];/);
+  assert.ok(blockMatch, "SETTINGS_TABS literal not found");
+  const tabIds = [...(blockMatch[1] ?? "").matchAll(/\{\s*id:\s*"([^"]+)"/g)].map(
+    (match) => match[1] ?? "",
+  );
+  assert.ok(tabIds.length >= 10, `expected at least 10 settings tabs, got ${tabIds.length}`);
+  assert.equal(new Set(tabIds).size, tabIds.length, "SETTINGS_TABS contains duplicate ids");
+  assert.deepEqual([...tabIds].sort(), Object.keys(TAB_MIN_LEVEL).sort());
+  for (const level of Object.values(TAB_MIN_LEVEL)) {
+    assert.ok(
+      level === "basic" || level === "advanced" || level === "expert",
+      `unexpected level ${level}`,
+    );
+  }
+  assert.match(rendererTs, /dataset\.settingsTab\s*=\s*tab\.id/);
+  assert.match(rendererTs, /aria-selected/);
+});
+
+test("main renderer: CSP, inline-script and inline-style lockdown", () => {
+  assertLockedCsp(mainHtml, "index.html");
+});
+
+/* ---------- Main window stylesheet contracts ---------- */
+
+test("main stylesheet: covers every static and dynamically emitted renderer class", () => {
+  const missingStatic = [...definedCssClasses(mainHtml)]
+    .filter((className) => !hasClassSelector(mainCss, className))
+    .sort();
+  assert.deepEqual(missingStatic, [], "static index.html classes missing from styles.css");
+
+  const dynamicClasses = emittedRendererClasses(rendererTs);
+  const missingDynamic = [...dynamicClasses]
+    .filter((className) => !hasClassSelector(mainCss, className))
+    .sort();
+  assert.deepEqual(missingDynamic, [], "dynamic renderer classes missing from styles.css");
+});
+
+test("main stylesheet: themes, hidden rule, accessibility and motion safeguards", () => {
+  assert.ok(hasHiddenRule(mainCss), "styles.css must define [hidden] { display: none !important }");
+  assert.match(mainCss, /:root\[data-theme="dark"\]/);
+  assert.match(mainCss, /:root\[data-theme="light"\]/);
+  assert.match(mainCss, /:focus-visible/);
+  assert.match(mainCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(mainCss, /-webkit-app-region:\s*drag/);
+  assert.match(mainCss, /-webkit-app-region:\s*no-drag/);
+});
+
+/* ---------- Floating panel document + stylesheet contracts ---------- */
+
+test("floating panel: byId hooks, smoke IDs and unique IDs", () => {
+  assertUniqueIds(panelHtml, "panel.html");
+  const ids = new Set(htmlIds(panelHtml));
+  const missingById = [...new Set(byIdLiterals(panelTs))].filter((id) => !ids.has(id));
+  assert.deepEqual(missingById, []);
+  for (const id of [
+    "panel-root",
+    "panel-task-input",
+    "panel-run-button",
+    "panel-mic-button",
+    "panel-open-main",
+    "panel-settings",
+    "panel-hide",
+    "panel-provider",
+    "panel-status-text",
+    "panel-status-line",
+    "panel-status-pill",
+    "panel-memory",
+    "panel-new-session",
+    "panel-voice",
+    "panel-error",
+    "panel-blocker",
+    "panel-approval",
+    "panel-kill",
+  ]) {
+    assert.ok(ids.has(id), `panel.html missing #${id}`);
+  }
+});
+
+test("floating panel: CSP lockdown", () => {
+  assertLockedCsp(panelHtml, "panel.html");
+});
+
+test("floating panel: stylesheet covers every class and live-voice state", () => {
+  const missing = [...definedCssClasses(panelHtml)]
+    .filter((className) => !hasClassSelector(panelCss, className))
+    .sort();
+  assert.deepEqual(missing, [], "panel.html classes missing from panel.css");
+  for (const className of ["is-busy", "panel-banner-warn", "panel-banner-danger"]) {
+    assert.ok(hasClassSelector(panelCss, className), `panel.css missing .${className}`);
+  }
+  assert.ok(hasHiddenRule(panelCss), "panel.css must define [hidden] { display: none !important }");
+  assert.match(panelCss, /:root\[data-theme="light"\]/);
+  assert.match(panelCss, /:root\[data-theme="dark"\]/);
+  assert.match(panelCss, /--voice-level/);
+  assert.match(panelCss, /\[data-voice-phase/);
+  assert.match(panelCss, /\[data-tone/);
+});

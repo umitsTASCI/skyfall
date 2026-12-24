@@ -127,10 +127,12 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         });
       } catch (error) {
         if (prompt.signal?.aborted) return;
-        throw new ProviderError(
-          `Provider request failed: ${error instanceof Error ? error.message : "network error"}`,
-          { cause: error },
-        );
+        const raw = error instanceof Error ? error.message : "network error";
+        const message = redactKey(raw, apiKey);
+        // Keep the original error as a cause only when it carries no secret.
+        throw new ProviderError(`Provider request failed: ${message}`, {
+          ...(message === raw ? { cause: error } : {}),
+        });
       }
 
       if (!response.ok) {
@@ -188,10 +190,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         }
       } catch (error) {
         if (prompt.signal?.aborted) return;
-        throw new ProviderError(
-          `Provider stream failed: ${error instanceof Error ? error.message : "stream error"}`,
-          { cause: error },
-        );
+        const raw = error instanceof Error ? error.message : "stream error";
+        const message = redactKey(raw, apiKey);
+        throw new ProviderError(`Provider stream failed: ${message}`, {
+          ...(message === raw ? { cause: error } : {}),
+        });
       } finally {
         reader.releaseLock();
       }
