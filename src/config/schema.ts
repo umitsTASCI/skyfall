@@ -198,8 +198,8 @@ export function createDefaultConfig(): SkyfallConfig {
     agent: {
       mode: "dry_run",
       plannerHz: 1,
-      maxTurns: 5,
-      maxStepsPerTask: 40,
+      maxTurns: 12,
+      maxStepsPerTask: 80,
       stepTimeoutMs: 30000,
       verifyAfterAction: true,
       confirmIrreversible: true,

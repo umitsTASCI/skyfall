@@ -159,6 +159,84 @@ test("helper scanTargets returns normalized UI Automation targets", { skip: !has
   }
 });
 
+test("helper OpenSky-parity commands are dry-run safe and capture_image returns JPEG", { skip: !hasHelper }, async () => {
+  const client = new NativeHelperClient({ dryRun: true, noHook: true });
+  try {
+    await client.start();
+
+    const list = await client.listWindows();
+    assert.ok(Array.isArray(list.windows));
+    assert.equal(list.count, list.windows.length);
+    assert.ok(list.count <= 60);
+    assert.equal(typeof list.activeWindow, "string");
+    for (const item of list.windows) {
+      assert.match(item.id, /^0x[0-9A-F]+$/);
+      assert.ok(item.title.length > 0 && item.title.length <= 160);
+    }
+
+    if (list.windows.length > 0) {
+      const control = await client.windowControl({ op: "minimize", id: list.windows[0]!.id });
+      assert.equal(control.performed, false);
+      assert.equal(control.dryRun, true);
+      assert.equal(control.op, "minimize");
+    }
+    await assert.rejects(
+      () => client.windowControl({ op: "explode", id: "0x1" }),
+      (error: unknown) => error instanceof HelperError && error.code === "invalid_action",
+    );
+    await assert.rejects(
+      () => client.windowControl({ op: "close", id: "0xDEADBEEF" }),
+      (error: unknown) => error instanceof HelperError && error.code === "window_not_found",
+    );
+
+    const opened = await client.request<{ opened: boolean; dryRun?: boolean }>("open_target", {
+      target: "https://example.com",
+    });
+    assert.equal(opened.opened, false);
+    assert.equal(opened.dryRun, true);
+    await assert.rejects(
+      () => client.request("open_target", { target: "bad\u0001target" }),
+      (error: unknown) => error instanceof HelperError && error.code === "invalid_action",
+    );
+
+    const read = await client.clipboardRead();
+    assert.equal(read.text, "");
+    const write = await client.request<{ written: boolean; dryRun?: boolean }>("clipboard_write", {
+      text: "dry run",
+    });
+    assert.equal(write.written, false);
+    assert.equal(write.dryRun, true);
+    await assert.rejects(
+      () => client.clipboardWrite("x".repeat(100001)),
+      (error: unknown) => error instanceof HelperError && error.code === "text_too_long",
+    );
+
+    const invoke = await client.request<{ performed: boolean; dryRun?: boolean }>("uia_invoke", {
+      x: 500,
+      y: 500,
+    });
+    assert.equal(invoke.performed, false);
+    assert.equal(invoke.dryRun, true);
+    const setValue = await client.request<{ performed: boolean; dryRun?: boolean }>("uia_set_value", {
+      x: 500,
+      y: 500,
+      text: "hello",
+    });
+    assert.equal(setValue.performed, false);
+    assert.equal(setValue.dryRun, true);
+
+    await client.input({ action: "middle_click", x: 500, y: 500 });
+
+    const image = await client.captureImage({ scale: 0.25, quality: 70 });
+    assert.equal(image.mimeType, "image/jpeg");
+    assert.ok(image.width > 0 && image.height > 0);
+    assert.ok(image.dataBase64.length > 100);
+    assert.ok(image.dataBase64.startsWith("/9j/"));
+  } finally {
+    client.stop();
+  }
+});
+
 test("perception worker sustains the preview loop with the real helper", { skip: !hasHelper }, async () => {
   const client = new NativeHelperClient({ dryRun: true, noHook: true });
   try {

@@ -1,7 +1,13 @@
 import type { AgentMode } from "../config/schema.ts";
-import { ActionStreamParser, type Action, type Point } from "../protocol/actions.ts";
+import {
+  ActionStreamParser,
+  redactAction,
+  type Action,
+  type Point,
+  type TargetRef,
+} from "../protocol/actions.ts";
 import { buildPlannerPrompt } from "../providers/prompt.ts";
-import type { PlannerProvider } from "../providers/types.ts";
+import type { PlannerProvider, ProviderImage } from "../providers/types.ts";
 import { planReflex } from "../reflex/reflex.ts";
 import type { ActionExecutor } from "./executor.ts";
 import { SafetyGate, type SafetyDecision } from "./safety.ts";
@@ -21,6 +27,8 @@ export interface ActionRecord {
   executed: boolean;
   target?: Point;
   note?: string;
+  // Safe, short observation summary (never raw clipboard text or typed text).
+  result?: string;
 }
 
 export type SessionEvent =
@@ -48,12 +56,15 @@ export interface SessionOptions {
   executor: ActionExecutor;
   safetyGate?: SafetyGate;
   getWorld?: (options: { fresh: boolean }) => Promise<WorldState | null> | WorldState | null;
+  // Latest screen image for vision-capable providers. Called at most once per
+  // planner turn, never per capture frame, and only when policy allows egress.
+  captureFrame?: () => Promise<ProviderImage | null> | ProviderImage | null;
   mode?: AgentMode;
   maxSteps?: number;
   maxTurns?: number;
   approve?: (action: Action) => Promise<boolean>;
-  // Re-checks the focused control right before typing, key presses or
-  // hotkeys so a password field focused mid-task still blocks input.
+  // Re-checks the focused control right before typing, key presses, hotkeys
+  // or setting a field value so a password field focused mid-task blocks input.
   probeSecureField?: () => Promise<boolean> | boolean;
   // Tries the deterministic local reflex fast path before any provider call.
   reflex?: boolean;
@@ -70,12 +81,19 @@ type Outcome =
 
 type TerminalOutcome = Exclude<Outcome, { kind: "continue" }>;
 
-// Typed text is only represented by length in records, events and logs.
-function redactAction(action: Action): Action {
-  if (action.action === "type") {
-    return { action: "type", text: `[redacted:${action.text.length} chars]` };
-  }
-  return action;
+const MAX_HISTORY = 40;
+const MAX_ACTION_FEEDBACK = 1800;
+
+function clip(text: string, max: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+// Records are already redacted before they reach history; never redact twice
+// or the placeholder length would change.
+function describeAction(action: Action, target: Point | null): string {
+  const base = JSON.stringify(action);
+  return target ? `${base} @(${Math.round(target.x)},${Math.round(target.y)})` : base;
 }
 
 interface HandlerContext {
@@ -84,11 +102,14 @@ interface HandlerContext {
   nextStep: () => number;
   getWorld: () => WorldState | null;
   setWorld: (world: WorldState | null) => void;
+  observations: string[];
 }
 
 // Observe -> decide -> safety gate -> resolve target -> execute -> verify.
 // A provider response is streamed line by line; each completed action runs
-// before the next line is consumed.
+// before the next line is consumed. When a turn ends without `done` the session
+// automatically observes the result and calls the planner again with redacted
+// action history and observations until `done` or a budget limit.
 export class AgentSession {
   private readonly options: SessionOptions;
   private readonly safety: SafetyGate;
@@ -133,6 +154,7 @@ export class AgentSession {
           setWorld: (world) => {
             reflexWorld = world;
           },
+          observations: [],
         };
         let outcome: TerminalOutcome | null = null;
         for (const action of plan.actions) {
@@ -173,6 +195,8 @@ export class AgentSession {
       }
     }
 
+    const history: string[] = [];
+
     for (let turn = 1; turn <= maxTurns; turn++) {
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
       turns = turn;
@@ -187,7 +211,17 @@ export class AgentSession {
         }
       }
 
-      const prompt = buildPlannerPrompt(task, currentWorld);
+      const prompt = buildPlannerPrompt(task, currentWorld, history);
+      let frame: ProviderImage | null = null;
+      if (this.options.captureFrame) {
+        try {
+          frame = await this.options.captureFrame();
+        } catch {
+          frame = null;
+        }
+      }
+      if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
+
       const parser = new ActionStreamParser();
       const controller = new AbortController();
       const onExternalAbort = () => controller.abort();
@@ -196,6 +230,8 @@ export class AgentSession {
         else signal.addEventListener("abort", onExternalAbort, { once: true });
       }
 
+      const recordsAtStart = records.length;
+      const observations: string[] = [];
       const context: HandlerContext = {
         task,
         records,
@@ -204,6 +240,7 @@ export class AgentSession {
         setWorld: (world) => {
           currentWorld = world;
         },
+        observations,
       };
 
       let outcome: TerminalOutcome | null = null;
@@ -219,10 +256,12 @@ export class AgentSession {
       };
 
       try {
-        stream: for await (const chunk of this.options.provider.stream({
+        const request = {
           ...prompt,
           signal: controller.signal,
-        })) {
+          ...(frame ? { images: [frame] } : {}),
+        };
+        stream: for await (const chunk of this.options.provider.stream(request)) {
           if (signal?.aborted) break;
           outcome = await handleActions(parser.push(chunk));
           if (outcome) break stream;
@@ -240,15 +279,21 @@ export class AgentSession {
       }
 
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
-      if (!outcome) {
-        return {
-          status: "incomplete",
-          records,
-          turns,
-          error: "Provider stream ended without done.",
-        };
+
+      // Feed the next turn with redacted actions, outcomes and observations.
+      const turnRecords = records.slice(recordsAtStart);
+      for (const record of turnRecords) {
+        const shown = describeAction(record.action, record.target ?? null);
+        const outcomeText = record.executed ? "ok" : (record.note ?? "not executed");
+        const result = record.result ? ` -> ${clip(record.result, 200)}` : "";
+        history.push(`T${turn} ${shown}: ${outcomeText}${result}`);
       }
-      if (outcome.kind === "done") {
+      for (const observation of observations) {
+        history.push(`T${turn} result: ${clip(observation, MAX_ACTION_FEEDBACK)}`);
+      }
+      if (history.length > MAX_HISTORY) history.splice(0, history.length - MAX_HISTORY);
+
+      if (outcome?.kind === "done") {
         this.emit({
           type: "done",
           ...(outcome.message === undefined ? {} : { message: outcome.message }),
@@ -260,20 +305,40 @@ export class AgentSession {
           ...(outcome.message === undefined ? {} : { message: outcome.message }),
         };
       }
-      if (outcome.kind === "look") {
+      if (outcome?.kind === "look") {
         if (turn === maxTurns) {
           return { status: "incomplete", records, turns, error: "Turn limit reached." };
         }
+        history.push(`T${turn} note: fresh observation requested.`);
         continue;
       }
-      this.emit({ type: "error", message: outcome.error ?? outcome.status });
-      return {
-        status: outcome.status,
-        records,
-        turns,
-        ...(outcome.error === undefined ? {} : { error: outcome.error }),
-        ...(outcome.message === undefined ? {} : { message: outcome.message }),
-      };
+      if (outcome) {
+        this.emit({ type: "error", message: outcome.error ?? outcome.status });
+        return {
+          status: outcome.status,
+          records,
+          turns,
+          ...(outcome.error === undefined ? {} : { error: outcome.error }),
+          ...(outcome.message === undefined ? {} : { message: outcome.message }),
+        };
+      }
+
+      // The provider stream ended without a terminal action. An empty response
+      // is reported as incomplete; otherwise the autonomous loop observes the
+      // result and asks the planner to continue, bounded by maxTurns.
+      if (turnRecords.length === 0) {
+        return {
+          status: "incomplete",
+          records,
+          turns,
+          error: "Provider stream ended without done.",
+        };
+      }
+      if (turn === maxTurns) {
+        return { status: "incomplete", records, turns, error: "Turn limit reached." };
+      }
+      history.push(`T${turn} note: response ended without done; observe the result and continue.`);
+      continue;
     }
 
     return { status: "incomplete", records, turns, error: "Turn limit reached." };
@@ -290,7 +355,10 @@ export class AgentSession {
     let secureField = world?.secureField === true;
     if (
       this.options.probeSecureField &&
-      (action.action === "type" || action.action === "press" || action.action === "hotkey")
+      (action.action === "type" ||
+        action.action === "press" ||
+        action.action === "hotkey" ||
+        action.action === "set_value")
     ) {
       try {
         if ((await this.options.probeSecureField()) === true) secureField = true;
@@ -365,31 +433,53 @@ export class AgentSession {
     }
 
     let target: Point | null = null;
+    let execAction: Action = action;
+    // One fresh observation per action even when several refs (drag from/to)
+    // must be revalidated.
+    let freshWorld: WorldState | null | undefined;
+    const fetchFreshWorld = async (): Promise<WorldState | null> => {
+      if (!this.options.getWorld) return null;
+      try {
+        if (freshWorld === undefined) {
+          freshWorld = await this.options.getWorld({ fresh: true });
+          context.setWorld(freshWorld);
+        }
+        return freshWorld;
+      } catch (error) {
+        throw new TargetError(
+          error instanceof Error ? `Fresh frame failed: ${error.message}` : "Fresh frame failed.",
+        );
+      }
+    };
+    const resolveRef = async (ref: TargetRef): Promise<Point> => {
+      if ("id" in ref) {
+        // Target ids must be revalidated against a fresh frame before use.
+        const fresh = await fetchFreshWorld();
+        return resolveTarget(ref, fresh);
+      }
+      return resolveTarget(ref, context.getWorld());
+    };
     try {
       if (action.action === "move") {
         target = { x: action.x, y: action.y };
       } else if (
         action.action === "click" ||
         action.action === "double_click" ||
-        action.action === "right_click"
+        action.action === "right_click" ||
+        action.action === "middle_click" ||
+        action.action === "invoke" ||
+        action.action === "set_value"
       ) {
-        if ("id" in action.target) {
-          // Target ids must be revalidated against a fresh frame before any click.
-          let fresh: WorldState | null = null;
-          if (this.options.getWorld) {
-            try {
-              fresh = await this.options.getWorld({ fresh: true });
-            } catch (error) {
-              throw new TargetError(
-                error instanceof Error ? `Fresh frame failed: ${error.message}` : "Fresh frame failed.",
-              );
-            }
-          }
-          context.setWorld(fresh);
-          target = resolveTarget(action.target, fresh);
-        } else {
-          target = resolveTarget(action.target, context.getWorld());
-        }
+        target = await resolveRef(action.target);
+      } else if (action.action === "drag") {
+        const from = await resolveRef(action.from);
+        const to = await resolveRef(action.to);
+        execAction = {
+          action: "drag",
+          from,
+          to,
+          ...(action.durationMs === undefined ? {} : { durationMs: action.durationMs }),
+        };
       } else if (action.action === "scroll" && action.at) {
         target = action.at;
       }
@@ -402,11 +492,13 @@ export class AgentSession {
     }
 
     try {
-      await this.options.executor.execute(action, target, {
+      const observation = await this.options.executor.execute(execAction, target, {
         dryRun: this.dryRun,
         world: context.getWorld(),
         task: context.task,
       });
+      if (observation?.summary) record.result = observation.summary;
+      if (observation?.feedback) context.observations.push(observation.feedback);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Action execution failed.";
       record.note = message;

@@ -41,6 +41,34 @@ function redactKey(text: string, apiKey: string | undefined): string {
   return text.split(apiKey).join("[redacted]");
 }
 
+const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+// Vision payloads follow the OpenAI chat-completions content-parts shape. The
+// image is only attached when the provider is vision-capable; text-only
+// providers never receive pixel data.
+export function buildUserContent(
+  prompt: ProviderPrompt,
+  supportsVision: boolean,
+): string | Array<Record<string, unknown>> {
+  const images = supportsVision && Array.isArray(prompt.images) ? prompt.images : [];
+  const usable = images.filter(
+    (image) =>
+      image &&
+      typeof image.dataBase64 === "string" &&
+      image.dataBase64.length > 0 &&
+      typeof image.mimeType === "string" &&
+      ALLOWED_IMAGE_TYPES.has(image.mimeType),
+  );
+  if (usable.length === 0) return prompt.user;
+  return [
+    { type: "text", text: prompt.user },
+    ...usable.map((image) => ({
+      type: "image_url",
+      image_url: { url: `data:${image.mimeType};base64,${image.dataBase64}` },
+    })),
+  ];
+}
+
 export class OpenAICompatibleProvider implements PlannerProvider {
   readonly id: string;
   readonly model: string;
@@ -65,7 +93,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       stream: true,
       messages: [
         { role: "system", content: prompt.system },
-        { role: "user", content: prompt.user },
+        { role: "user", content: buildUserContent(prompt, this.supportsVision) },
       ],
     };
     if (temperature !== undefined) body.temperature = temperature;

@@ -1,7 +1,14 @@
+export interface ProviderImage {
+  mimeType: string;
+  dataBase64: string;
+}
+
 export interface ProviderPrompt {
   system: string;
   user: string;
   signal?: AbortSignal;
+  // Policy-approved screen frames; only sent by vision-capable providers.
+  images?: ProviderImage[];
 }
 
 export interface PlannerProvider {

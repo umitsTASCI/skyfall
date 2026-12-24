@@ -4,6 +4,7 @@ import {
   ActionParseError,
   ActionStreamParser,
   parseActionLine,
+  redactAction,
 } from "../src/protocol/actions.ts";
 
 test("parses JSON action lines", () => {
@@ -81,4 +82,107 @@ test("stream parser flushes trailing line and skips fences", () => {
   const parser2 = new ActionStreamParser();
   assert.deepEqual(parser2.push('{"action":"done","message":"ok"}'), []);
   assert.deepEqual(parser2.finish(), [{ action: "done", message: "ok" }]);
+});
+
+test("parses OpenSky-parity JSON actions and DSL lines", () => {
+  assert.deepEqual(parseActionLine('{"action":"middle_click","id":"e4"}'), {
+    action: "middle_click",
+    target: { id: "e4" },
+  });
+  assert.deepEqual(parseActionLine('{"action":"window","op":"maximize","title":"Notepad"}'), {
+    action: "window",
+    op: "maximize",
+    title: "Notepad",
+  });
+  assert.deepEqual(parseActionLine('{"action":"window","op":"CLOSE","id":"0x1A"}'), {
+    action: "window",
+    op: "close",
+    id: "0x1A",
+  });
+  assert.deepEqual(parseActionLine('{"action":"invoke","x":10,"y":20}'), {
+    action: "invoke",
+    target: { x: 10, y: 20 },
+  });
+  assert.deepEqual(parseActionLine('{"action":"set_value","id":"e5","text":""}'), {
+    action: "set_value",
+    target: { id: "e5" },
+    text: "",
+  });
+  assert.deepEqual(parseActionLine('{"action":"clipboard_write","text":"hello"}'), {
+    action: "clipboard_write",
+    text: "hello",
+  });
+  assert.deepEqual(parseActionLine('{"action":"open","target":"https://example.com"}'), {
+    action: "open",
+    target: "https://example.com",
+  });
+  assert.deepEqual(parseActionLine("window restore #0x2B"), {
+    action: "window",
+    op: "restore",
+    id: "0x2B",
+  });
+  assert.deepEqual(parseActionLine("middle_click #e1"), {
+    action: "middle_click",
+    target: { id: "e1" },
+  });
+  assert.deepEqual(parseActionLine("set_value #e5 hello world"), {
+    action: "set_value",
+    target: { id: "e5" },
+    text: "hello world",
+  });
+  assert.deepEqual(parseActionLine("invoke 25,75"), {
+    action: "invoke",
+    target: { x: 25, y: 75 },
+  });
+  assert.deepEqual(parseActionLine("clipboard_write copied text"), {
+    action: "clipboard_write",
+    text: "copied text",
+  });
+  assert.deepEqual(parseActionLine("open https://example.com"), {
+    action: "open",
+    target: "https://example.com",
+  });
+  assert.deepEqual(parseActionLine("list_windows"), { action: "list_windows" });
+  assert.deepEqual(parseActionLine("clipboard_read"), { action: "clipboard_read" });
+});
+
+test("rejects invalid new action payloads", () => {
+  assert.throws(() => parseActionLine('{"action":"window","op":"explode","id":"0x1"}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"window","op":"close"}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"window","op":"close","id":"0x1","title":"x"}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"open","target":"bad\\u0007url"}'), ActionParseError);
+  assert.throws(() => parseActionLine(`{"action":"open","target":"${"a".repeat(2050)}"}`), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"open"}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"invoke"}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"set_value","id":"e1"}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"set_value","id":"e1","text":5}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"clipboard_write"}'), ActionParseError);
+  assert.throws(() => parseActionLine("window close"), ActionParseError);
+  assert.throws(() => parseActionLine("open a\u0001b"), ActionParseError);
+});
+
+test("redactAction masks sensitive text payloads only", () => {
+  assert.deepEqual(redactAction({ action: "clipboard_write", text: "secret!" }), {
+    action: "clipboard_write",
+    text: "[redacted:7 chars]",
+  });
+  assert.deepEqual(redactAction({ action: "set_value", target: { id: "e1" }, text: "hello" }), {
+    action: "set_value",
+    target: { id: "e1" },
+    text: "[redacted:5 chars]",
+  });
+  assert.deepEqual(redactAction({ action: "type", text: "abcd" }), {
+    action: "type",
+    text: "[redacted:4 chars]",
+  });
+  // Read/observation actions are not payloads written by the model.
+  assert.deepEqual(redactAction({ action: "open", target: "https://example.com" }), {
+    action: "open",
+    target: "https://example.com",
+  });
+  assert.deepEqual(redactAction({ action: "window", op: "close", title: "Notepad" }), {
+    action: "window",
+    op: "close",
+    title: "Notepad",
+  });
 });

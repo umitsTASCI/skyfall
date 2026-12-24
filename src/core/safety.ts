@@ -8,6 +8,7 @@ export const DEFAULT_SAFETY_RULES: Record<ActionKind, SafetyDecision> = {
   click: "allow",
   double_click: "allow",
   right_click: "allow",
+  middle_click: "allow",
   drag: "allow",
   scroll: "allow",
   type: "allow",
@@ -15,7 +16,14 @@ export const DEFAULT_SAFETY_RULES: Record<ActionKind, SafetyDecision> = {
   hotkey: "allow",
   wait: "allow",
   focus_window: "allow",
+  window: "allow",
   launch_app: "ask",
+  open: "ask",
+  clipboard_read: "ask",
+  clipboard_write: "allow",
+  invoke: "allow",
+  set_value: "allow",
+  list_windows: "allow",
   say: "allow",
   done: "allow",
 };
@@ -23,6 +31,16 @@ export const DEFAULT_SAFETY_RULES: Record<ActionKind, SafetyDecision> = {
 export interface SafetyContext {
   secureField?: boolean;
 }
+
+// Input-like actions are blocked while a password field has focus.
+const SECURE_FIELD_DENIED: ReadonlySet<ActionKind> = new Set<ActionKind>([
+  "type",
+  "press",
+  "hotkey",
+  "set_value",
+  "clipboard_read",
+  "clipboard_write",
+]);
 
 // Local policy, not model output, decides whether an action may run.
 export class SafetyGate {
@@ -35,16 +53,10 @@ export class SafetyGate {
   evaluate(action: Action, context: SafetyContext = {}): SafetyDecision {
     const rule = this.rules[action.action];
     if (rule === "deny") return "deny";
-    if (context.secureField) {
-      if (
-        action.action === "type" ||
-        action.action === "press" ||
-        action.action === "hotkey"
-      )
-        return "deny";
-    }
-    // Even an allowed hotkey policy asks for known destructive combinations.
+    if (context.secureField && SECURE_FIELD_DENIED.has(action.action)) return "deny";
+    // Even an allowed policy asks for known destructive combinations/actions.
     if (action.action === "hotkey" && isDestructiveHotkey(action.keys)) return "ask";
+    if (action.action === "window" && action.op === "close") return "ask";
     return rule;
   }
 }

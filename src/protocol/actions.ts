@@ -4,6 +4,7 @@ export const ACTION_KINDS = [
   "click",
   "double_click",
   "right_click",
+  "middle_click",
   "drag",
   "scroll",
   "type",
@@ -11,7 +12,14 @@ export const ACTION_KINDS = [
   "hotkey",
   "wait",
   "focus_window",
+  "window",
   "launch_app",
+  "open",
+  "clipboard_read",
+  "clipboard_write",
+  "invoke",
+  "set_value",
+  "list_windows",
   "say",
   "done",
 ] as const;
@@ -20,15 +28,17 @@ export type ActionKind = (typeof ACTION_KINDS)[number];
 export type Point = { x: number; y: number };
 export type TargetRef = { id: string } | Point;
 export type ScrollDirection = "up" | "down" | "left" | "right";
+export const WINDOW_OPS = ["minimize", "maximize", "restore", "close", "focus"] as const;
+export type WindowOp = (typeof WINDOW_OPS)[number];
 
 export type Action =
   | { action: "look" }
   | { action: "move"; x: number; y: number }
   | {
-      action: "click" | "double_click" | "right_click";
+      action: "click" | "double_click" | "right_click" | "middle_click";
       target: TargetRef;
     }
-  | { action: "drag"; from: Point; to: Point; durationMs?: number }
+  | { action: "drag"; from: TargetRef; to: TargetRef; durationMs?: number }
   | {
       action: "scroll";
       direction: ScrollDirection;
@@ -40,9 +50,30 @@ export type Action =
   | { action: "hotkey"; keys: string[] }
   | { action: "wait"; ms: number }
   | { action: "focus_window"; id?: string; title?: string }
+  | { action: "window"; op: WindowOp; id?: string; title?: string }
   | { action: "launch_app"; name: string }
+  | { action: "open"; target: string }
+  | { action: "clipboard_read" }
+  | { action: "clipboard_write"; text: string }
+  | { action: "invoke"; target: TargetRef }
+  | { action: "set_value"; target: TargetRef; text: string }
+  | { action: "list_windows" }
   | { action: "say"; text: string }
   | { action: "done"; message?: string };
+
+// Sensitive payloads are only represented by length in records, events and logs.
+export function redactAction(action: Action): Action {
+  switch (action.action) {
+    case "type":
+      return { action: "type", text: `[redacted:${action.text.length} chars]` };
+    case "set_value":
+      return { action: "set_value", target: action.target, text: `[redacted:${action.text.length} chars]` };
+    case "clipboard_write":
+      return { action: "clipboard_write", text: `[redacted:${action.text.length} chars]` };
+    default:
+      return action;
+  }
+}
 
 export class ActionParseError extends Error {
   constructor(message: string) {
@@ -73,6 +104,13 @@ function nonEmptyText(value: unknown, name: string): string {
 function rawText(value: unknown, name: string): string {
   if (typeof value !== "string" || value.length === 0)
     fail(`${name} must be a non-empty string.`);
+  return value;
+}
+
+function boundedText(value: unknown, name: string, allowEmpty: boolean, maxLength: number): string {
+  if (typeof value !== "string") fail(`${name} must be a string.`);
+  if (!allowEmpty && value.length === 0) fail(`${name} must be a non-empty string.`);
+  if (value.length > maxLength) fail(`${name} exceeds ${maxLength} characters.`);
   return value;
 }
 
@@ -111,7 +149,9 @@ function parsePointObject(value: unknown, name: string): Point {
   };
 }
 
-function parseTarget(obj: Record<string, unknown>): TargetRef {
+function parseTarget(value: unknown, name = "target"): TargetRef {
+  if (!isRecord(value)) fail(`${name} must be an object with id or x/y.`);
+  const obj = value;
   const hasId = obj.id !== undefined;
   const hasX = obj.x !== undefined;
   const hasY = obj.y !== undefined;
@@ -123,7 +163,7 @@ function parseTarget(obj: Record<string, unknown>): TargetRef {
       x: coordinate(obj.x, "x"),
       y: coordinate(obj.y, "y"),
     };
-  fail("Target needs an id or x/y coordinates.");
+  fail(`${name} needs an id or x/y coordinates.`);
 }
 
 function parseKeys(value: unknown): string[] {
@@ -141,6 +181,23 @@ function parseKeys(value: unknown): string[] {
   return keys;
 }
 
+function parseWindowTarget(
+  obj: Record<string, unknown>,
+  allowTitle: boolean,
+): { id?: string; title?: string } {
+  const id = obj.id === undefined ? undefined : nonEmptyText(obj.id, "id");
+  const title =
+    allowTitle && obj.title !== undefined ? nonEmptyText(obj.title, "title") : undefined;
+  if (obj.title !== undefined && !allowTitle)
+    fail("window uses id or title, not both.");
+  if (id && title) fail("window uses id or title, not both.");
+  if (!id && !title) fail("Window action needs an id or title.");
+  return {
+    ...(id === undefined ? {} : { id }),
+    ...(title === undefined ? {} : { title }),
+  };
+}
+
 function normalizeJsonAction(input: unknown): Action {
   const obj = asRecord(input);
   const kind = nonEmptyText(obj.action, "action");
@@ -156,6 +213,7 @@ function normalizeJsonAction(input: unknown): Action {
     case "click":
     case "double_click":
     case "right_click":
+    case "middle_click":
       return { action: kind, target: parseTarget(obj) };
     case "drag": {
       const durationMs =
@@ -164,8 +222,8 @@ function normalizeJsonAction(input: unknown): Action {
           : integerInRange(obj.durationMs, "durationMs", 0, 60000);
       return {
         action: "drag",
-        from: parsePointObject(obj.from, "from"),
-        to: parsePointObject(obj.to, "to"),
+        from: parseTarget(obj.from, "from"),
+        to: parseTarget(obj.to, "to"),
         ...(durationMs === undefined ? {} : { durationMs }),
       };
     }
@@ -187,7 +245,10 @@ function normalizeJsonAction(input: unknown): Action {
       };
     }
     case "type":
-      return { action: "type", text: rawText(obj.text, "text") };
+      return {
+        action: "type",
+        text: boundedText(obj.text, "text", false, 100000),
+      };
     case "press":
       return { action: "press", key: nonEmptyText(obj.key, "key") };
     case "hotkey":
@@ -197,20 +258,44 @@ function normalizeJsonAction(input: unknown): Action {
         action: "wait",
         ms: integerInRange(obj.ms, "ms", 0, 60000),
       };
-    case "focus_window": {
-      const id =
-        obj.id === undefined ? undefined : nonEmptyText(obj.id, "id");
-      const title =
-        obj.title === undefined ? undefined : nonEmptyText(obj.title, "title");
-      if (!id && !title) fail("focus_window needs an id or title.");
+    case "focus_window":
+      return { action: "focus_window", ...parseWindowTarget(obj, true) };
+    case "window": {
+      const op = nonEmptyText(obj.op, "op").toLowerCase();
+      if (!(WINDOW_OPS as readonly string[]).includes(op))
+        fail("op must be minimize, maximize, restore, close or focus.");
       return {
-        action: "focus_window",
-        ...(id === undefined ? {} : { id }),
-        ...(title === undefined ? {} : { title }),
+        action: "window",
+        op: op as WindowOp,
+        ...parseWindowTarget(obj, true),
       };
     }
     case "launch_app":
       return { action: "launch_app", name: nonEmptyText(obj.name, "name") };
+    case "open": {
+      const target = nonEmptyText(obj.target, "target");
+      if (/[\u0000-\u001f\u007f]/.test(target))
+        fail("open target cannot contain control characters.");
+      if (target.length > 2048) fail("open target exceeds 2048 characters.");
+      return { action: "open", target };
+    }
+    case "clipboard_read":
+      return { action: "clipboard_read" };
+    case "clipboard_write":
+      return {
+        action: "clipboard_write",
+        text: boundedText(obj.text, "text", true, 100000),
+      };
+    case "invoke":
+      return { action: "invoke", target: parseTarget(obj) };
+    case "set_value":
+      return {
+        action: "set_value",
+        target: parseTarget(obj),
+        text: boundedText(obj.text, "text", true, 100000),
+      };
+    case "list_windows":
+      return { action: "list_windows" };
     case "say":
       return { action: "say", text: rawText(obj.text, "text") };
     case "done": {
@@ -236,10 +321,10 @@ function parseCoordinatePair(token: string, name: string): Point {
   };
 }
 
-function parseDslTarget(token: string | undefined): TargetRef {
-  if (!token) fail("Missing click target.");
+function parseDslTarget(token: string | undefined, name = "target"): TargetRef {
+  if (!token) fail(`Missing ${name}.`);
   if (token.startsWith("#")) return { id: nonEmptyText(token.slice(1), "id") };
-  return parseCoordinatePair(token, "target");
+  return parseCoordinatePair(token, name);
 }
 
 function parseDslLine(line: string): Action {
@@ -258,13 +343,14 @@ function parseDslLine(line: string): Action {
     case "click":
     case "double_click":
     case "right_click":
+    case "middle_click":
       return { action: command, target: parseDslTarget(rest) };
     case "drag": {
       const parts = rest.split(/\s+/).filter(Boolean);
       if (parts.length < 2 || parts.length > 3)
-        fail("drag needs: x1,y1 x2,y2 [durationMs].");
-      const from = parseCoordinatePair(parts[0] ?? "", "drag.from");
-      const to = parseCoordinatePair(parts[1] ?? "", "drag.to");
+        fail("drag needs: from to [durationMs] (each #id or x,y).");
+      const from = parseDslTarget(parts[0], "drag.from");
+      const to = parseDslTarget(parts[1], "drag.to");
       const durationMs =
         parts[2] === undefined
           ? undefined
@@ -313,13 +399,50 @@ function parseDslLine(line: string): Action {
     case "wait":
       if (!rest) fail("wait needs milliseconds.");
       return { action: "wait", ms: integerInRange(Number(rest), "ms", 0, 60000) };
-    case "focus_window":
+    case "focus_window": {
       if (!rest) fail("focus_window needs an id or title.");
       return rest.startsWith("#")
         ? { action: "focus_window", id: nonEmptyText(rest.slice(1), "id") }
         : { action: "focus_window", title: rest };
+    }
+    case "window": {
+      const parts = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest);
+      if (!parts) fail("window needs: op (#id | title).");
+      const op = (parts[1] ?? "").toLowerCase();
+      if (!(WINDOW_OPS as readonly string[]).includes(op))
+        fail("window op must be minimize, maximize, restore, close or focus.");
+      const target = (parts[2] ?? "").trim();
+      if (!target) fail("window needs an id or title.");
+      return target.startsWith("#")
+        ? { action: "window", op: op as WindowOp, id: nonEmptyText(target.slice(1), "id") }
+        : { action: "window", op: op as WindowOp, title: target };
+    }
     case "launch_app":
       return { action: "launch_app", name: nonEmptyText(rest, "name") };
+    case "open": {
+      const target = nonEmptyText(rest, "target");
+      if (/[\u0000-\u001f\u007f]/.test(target))
+        fail("open target cannot contain control characters.");
+      return { action: "open", target };
+    }
+    case "clipboard_read":
+      if (rest) fail("clipboard_read takes no arguments.");
+      return { action: "clipboard_read" };
+    case "clipboard_write":
+      if (!rest) fail("clipboard_write needs text.");
+      return { action: "clipboard_write", text: rest };
+    case "invoke":
+      return { action: "invoke", target: parseDslTarget(rest) };
+    case "set_value": {
+      const parts = /^(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+      if (!parts) fail("set_value needs: target text.");
+      const target = parseDslTarget(parts[1], "set_value.target");
+      const text = parts[2] ?? "";
+      return { action: "set_value", target, text };
+    }
+    case "list_windows":
+      if (rest) fail("list_windows takes no arguments.");
+      return { action: "list_windows" };
     case "say":
       if (!rest) fail("say needs text.");
       return { action: "say", text: rest };

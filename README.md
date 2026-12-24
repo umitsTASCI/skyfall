@@ -25,11 +25,20 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > console plus a 12-tab settings drawer), `AgentHost` runtime, policy/safety
 > gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
 > the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 152 passing tests; the Electron smoke test passes. The eval harness
+> covered by 168 passing tests; the Electron smoke test passes. The eval harness
 > covers 40 tile clicks, 22 reflex commands (each verified provider-free with
-> p95 well under 50 ms), multi-step fallback cases and 4 safety scenarios. Live perception
-> measured ~58 FPS (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a
-> 1920×1080 source while scanning UIA targets every 500 ms.
+> p95 well under 50 ms), multi-step fallback cases and 4 safety scenarios.
+> OpenSky-parity computer control is implemented end to end: on-demand JPEG
+> screen frames for vision-capable profiles (only with full frame egress
+> consent; text-only profiles never receive pixels), automatic planner
+> continuation when a stream ends without `done` (fresh world + redacted action
+> history + observation feedback, bounded by `agent.maxTurns`), and expanded
+> actions — `middle_click`, target-ref `drag`, window list/control
+> (`list_windows`, `window` minimize/maximize/restore/close/focus), `open`
+> URLs/files, `clipboard_read`/`clipboard_write`, and UI Automation `invoke` /
+> `set_value` with password-field refusal. Live perception measured ~58 FPS
+> (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a 1920×1080 source
+> while scanning UIA targets every 500 ms.
 
 ## Requirements
 
@@ -63,7 +72,7 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (152 tests) |
+| `npm test` | Runs all Node tests (168 tests) |
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
@@ -139,6 +148,14 @@ call:
 - Frames may only be sent to a provider when the profile's
   `consentToSendFrames` is true and, for cloud providers, both
   `privacy.shareFramesWithCloud` and provider consent are true.
+- Frames are captured on demand at most once per planner turn, JPEG-encoded by
+  the helper (`capture_image`, bounded by `capture.maxWidth`/`maxHeight`/
+  `jpegQuality`), and attached as OpenAI-style `image_url` content parts. They
+  are sent only when the active profile is vision-capable and frame egress is
+  allowed by `consentToSendFrames` (plus `shareFramesWithCloud` and provider
+  consent for cloud); if any eligible fallback is text-only or lacks frame
+  consent, no image is captured or attached. Text-only providers always receive
+  plain text. Live preview frames stay in RAM only.
 - API keys are stored in an encrypted vault at `<config dir>/vault.bin` using
   Electron `safeStorage` async API (Windows DPAPI), written atomically with
   `0o600` permissions and an envelope (`format: "skyfall-vault"`, `alg:
@@ -146,12 +163,16 @@ call:
   read/written, the failure is surfaced and the host fails closed; there is no
   plaintext fallback. Without a vault, keys stay in memory for the session.
   Keys are never returned in state, events, config exports or logs. Typed text
-  is redacted in logs and in approval prompts.
+  and `set_value`/`clipboard_write` payloads are redacted in records, events,
+  approval prompts and logs.
 - Every action passes `SafetyGate` with per-action rules (`allow`/`ask`/`deny`);
-  protected system shortcuts are always forced to `ask`. `state.secureField`
-  blocks `type`/`press`/`hotkey`, and the host also queries the native
-  `probe_secure_field` command right before text/key input, failing closed in
-  input modes if the probe is unavailable.
+  protected system shortcuts are always forced to `ask`, `window` close always
+  asks, and `launch_app`, `open` and `clipboard_read` default to `ask`.
+  `state.secureField` blocks `type`/`press`/`hotkey`/`set_value` and clipboard
+  actions, and the host also queries the native `probe_secure_field` command
+  right before text/key input, failing closed in input modes if the probe is
+  unavailable. The helper independently refuses UI Automation `set_value` on
+  password controls (`IsPassword`).
 - After a kill-switch event the active run is aborted, pending approvals are
   cancelled, and the UI shows the disarmed state.
 - Telemetry is hard-locked off in config (`privacy.telemetry === false`).
@@ -169,8 +190,26 @@ environment variables are restricted to an allowlist.
 - **Input:** `SendInput` mouse/keyboard/Unicode; `dry-run` never injects input;
   `no-hook` disables the Esc×2 keyboard kill switch for smoke/tests.
 - **Control commands:** `ping`, `arm`, `status`, `input`, `capture`,
-  `bench_capture`, `focus_window`, `launch_app`, `probe_secure_field`,
+  `bench_capture`, `capture_image`, `focus_window`, `window_control`,
+  `list_windows`, `launch_app`, `open_target`, `clipboard_read`,
+  `clipboard_write`, `uia_invoke`, `uia_set_value`, `probe_secure_field`,
   `uia_targets`.
+- **Input actions:** `move`, `click`, `double_click`, `right_click`,
+  `middle_click`, `drag` (left button from/to points, kill-checked, button
+  released in `finally`), `scroll` (optional at point), `type` (Unicode),
+  `press`, `hotkey`. `dry-run` never injects input; live input requires armed.
+- **Clipboard / windows / shell:** `clipboard_read`/`clipboard_write` use
+  `CF_UNICODETEXT` with bounded global-memory reads (≤200k chars) and 6 retries;
+  `list_windows` returns up to 60 visible titled windows with hex handles and
+  the active title; `window_control` supports minimize/maximize/restore/close/
+  focus; `open_target`/`launch_app` use `ShellExecute`. All mutating commands
+  refuse to run while the kill switch is active and are no-ops in dry-run.
+- **UI Automation actions:** `uia_invoke` toggles/selects/invokes the control
+  at a normalized point (walking up ≤8 ancestors); `uia_set_value` writes a
+  non-read-only, non-password `ValuePattern`. Both run off the capture loop.
+- **`capture_image`:** captures a fresh frame at a clamped scale and returns a
+  base64 JPEG (`mimeType`, `width`, `height`, `backend`, `fresh`) for
+  consented vision planner turns.
 - **Secure-field probe:** read-only check of the focused control — Win32
   `Edit`/`RichEdit` via `ES_PASSWORD`, otherwise UI Automation `IsPassword`
   with a bounded timeout that fails secure.
@@ -227,7 +266,7 @@ src/
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (152)
+test/                          Node test runner tests (168)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -240,21 +279,45 @@ DSL is accepted for instant/local commands.
 {"action":"look"}
 {"action":"click","id":"e3"}
 {"action":"click","x":500,"y":300}
+{"action":"middle_click","id":"e3"}
+{"action":"drag","from":{"id":"e3"},"to":{"id":"e7"},"durationMs":300}
 {"action":"scroll","direction":"down","amount":3}
 {"action":"type","text":"hello"}
 {"action":"press","key":"enter"}
+{"action":"hotkey","keys":["ctrl","s"]}
+{"action":"window","op":"maximize","title":"Notepad"}
+{"action":"list_windows"}
+{"action":"open","target":"https://example.com"}
+{"action":"clipboard_read"}
+{"action":"clipboard_write","text":"hello"}
+{"action":"invoke","id":"e5"}
+{"action":"set_value","id":"e6","text":"Ali"}
 {"action":"done","message":"Finished"}
 ```
 
-Text DSL examples: `click #e3`, `click 500,300`, `scroll down 3`,
-`type "hello"`, `press enter`, `wait 100`, `done Finished`.
+Text DSL examples: `click #e3`, `click 500,300`, `middle_click #e3`,
+`drag #e3 #e7 300`, `scroll down 3`, `type "hello"`, `press enter`,
+`window maximize Notepad`, `open https://example.com`, `clipboard_read`,
+`clipboard_write hello`, `invoke #e5`, `set_value #e6 Ali`, `done Finished`.
 
 - Coordinates are normalized 0–1000 on the selected display.
 - Actions execute only after a complete line is validated, and only after
   passing `SafetyGate`.
-- `state.secureField` blocks `type`/`press`/`hotkey`.
+- `state.secureField` blocks `type`/`press`/`hotkey`/`set_value` and clipboard
+  actions.
 - Target IDs are resolved against the latest `WorldState`; missing or stale IDs
-  fail instead of clicking blindly.
+  fail instead of clicking blindly. Click, drag, invoke and set_value revalidate
+  their target refs against one fresh frame per action before executing.
+- When a provider stream ends without `done`, the session keeps going: it
+  fetches a fresh world, appends redacted action records, outcomes and
+  observation feedback (`clipboard_read`, `list_windows`, `open`, `window`,
+  `invoke`, `set_value`) to `recentActivity`, and calls the planner again up to
+  `agent.maxTurns` (default 12) or `agent.maxStepsPerTask` (default 80). An
+  empty response ends as `incomplete`; an explicit `look` re-prompts with a
+  fresh world immediately.
+- `clipboard_read` content and observation feedback are treated as untrusted
+  data in the prompt; action records/events keep only short safe summaries
+  such as `[clipboard:19 chars]`.
 
 ## Provider
 

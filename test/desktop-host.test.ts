@@ -58,6 +58,7 @@ function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOpti
   scanCalls: () => number;
   maxActiveScans: () => number;
   captureCalls: () => number;
+  captureImageCalls: () => number;
 } {
   const listeners = new Set<(event: HelperEvent) => void>();
   let armed = true;
@@ -69,6 +70,7 @@ function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOpti
   let activeScans = 0;
   let maxActiveScans = 0;
   let captureCalls = 0;
+  let captureImageCalls = 0;
   let started = false;
   const ping = (): HelperPing => ({
     pong: true,
@@ -106,6 +108,18 @@ function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOpti
         method: "win32",
         className: options.secure === true ? "Edit" : "",
         hwnd: "0x1",
+      };
+    },
+    captureImage: async (captureOptions: { scale?: number; quality?: number } = {}) => {
+      captureImageCalls++;
+      const scale = captureOptions.scale ?? 0.5;
+      return {
+        mimeType: "image/jpeg" as const,
+        dataBase64: "ZmFrZS1mcmFtZQ==",
+        width: Math.round(1920 * scale),
+        height: Math.round(1080 * scale),
+        backend: "gdi",
+        fresh: true,
       };
     },
     ...(options.perception
@@ -158,6 +172,7 @@ function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOpti
     scanCalls: () => scanCalls,
     maxActiveScans: () => maxActiveScans,
     captureCalls: () => captureCalls,
+    captureImageCalls: () => captureImageCalls,
   };
 }
 
@@ -1001,6 +1016,110 @@ test("host: perception stops capturing on cancel and stays stopped", async () =>
   assert.equal(fake.captureCalls(), capturesAtStop);
   assert.equal(host.getState().perception.frames, after.frames);
   host.dispose();
+});
+
+test("host: frame egress reaches vision providers only with full consent and never for text-only profiles", async () => {
+  const configPath = testConfigPath();
+  const fake = fakeHelper({
+    perception: {
+      targets: [{ label: "Save", role: "Button", x: 100, y: 200, width: 200, height: 100 }],
+      activeWindow: "Document - Editor",
+      scanDelayMs: 5,
+    },
+  });
+  const events: AgentEventView[] = [];
+  const prompts: Array<{ text: string; images?: { mimeType: string; dataBase64: string }[] }> = [];
+  const host = new AgentHost({
+    configPath,
+    helper: fake.helper,
+    perceptionOptions: {
+      targetFps: 60,
+      previewLongSide: 96,
+      updateIntervalMs: 0,
+      scanWaitMs: 800,
+      firstFrameWaitMs: 800,
+      analyzeHz: 2,
+    },
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream(prompt) {
+        prompts.push({
+          text: prompt.user,
+          ...(prompt.images === undefined ? {} : { images: prompt.images }),
+        });
+        yield '{"action":"done","message":"baktım"}\n';
+      },
+    }),
+  });
+  try {
+    await host.start();
+    host.updateConfig({
+      agent: { mode: "drive", reflexEnabled: false },
+      privacy: { providerConsent: { "opencode-zen": true }, shareFramesWithCloud: true },
+      providers: {
+        profiles: {
+          "opencode-zen": { vision: true, consentToSendFrames: true },
+        },
+      },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+
+    const finishedCount = () => events.filter((event) => event.type === "finished").length;
+    assert.deepEqual(host.run("ekrana bak"), { accepted: true });
+    await waitFor(() => finishedCount() === 1);
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0]?.images?.length, 1);
+    assert.equal(prompts[0]?.images?.[0]?.mimeType, "image/jpeg");
+    assert.equal(prompts[0]?.images?.[0]?.dataBase64, "ZmFrZS1mcmFtZQ==");
+    assert.equal(fake.captureImageCalls(), 1);
+    await waitFor(() => host.getState().agent.running === false);
+
+    // Turning off cloud frame sharing stops capture and strips images entirely.
+    host.updateConfig({ privacy: { shareFramesWithCloud: false } });
+    assert.deepEqual(host.run("ekrana bak"), { accepted: true });
+    await waitFor(() => finishedCount() === 2);
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[1]?.images, undefined);
+    assert.equal(fake.captureImageCalls(), 1);
+    await waitFor(() => host.getState().agent.running === false);
+
+    // A text-only profile never receives pixels even when frame sharing is on.
+    host.updateConfig({
+      privacy: { shareFramesWithCloud: true },
+      providers: { profiles: { "opencode-zen": { vision: false } } },
+    });
+    assert.deepEqual(host.run("ekrana bak"), { accepted: true });
+    await waitFor(() => finishedCount() === 3);
+    assert.equal(prompts[2]?.images, undefined);
+    assert.equal(fake.captureImageCalls(), 1);
+    await waitFor(() => host.getState().agent.running === false);
+
+    // Local-only mode still allows a local vision profile's frames but blocks cloud.
+    host.updateConfig({
+      privacy: { localOnly: true },
+      providers: { active: "ollama" },
+    });
+    assert.deepEqual(host.run("yerel bak"), { accepted: true });
+    await waitFor(() => finishedCount() === 4);
+    assert.equal(prompts[3]?.images?.length, 1);
+    assert.equal(fake.captureImageCalls(), 2);
+    await waitFor(() => host.getState().agent.running === false);
+
+    // Cloud profile is blocked in local-only mode (no frame egress, no call).
+    host.updateConfig({ providers: { active: "opencode-zen" } });
+    const blocked = host.run("bulut bak");
+    assert.equal(blocked.accepted, false);
+    assert.equal(blocked.accepted === false && blocked.code, "local_only");
+    assert.equal(prompts.length, 4);
+    assert.equal(fake.captureImageCalls(), 2);
+  } finally {
+    host.dispose();
+  }
 });
 
 function fakeVoiceEngines(initialTranscript = "skyfall not defterini aç"): {

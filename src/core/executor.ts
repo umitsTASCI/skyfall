@@ -7,8 +7,19 @@ export interface ExecutionContext {
   task: string;
 }
 
+// Optional observation produced by an action (for example clipboard or window
+// lists). `feedback` goes back to the planner; `summary` is safe for UI records.
+export interface ActionObservation {
+  feedback?: string;
+  summary?: string;
+}
+
 export interface ActionExecutor {
-  execute(action: Action, target: Point | null, context: ExecutionContext): Promise<void>;
+  execute(
+    action: Action,
+    target: Point | null,
+    context: ExecutionContext,
+  ): Promise<ActionObservation | void>;
 }
 
 export interface ExecutedAction {

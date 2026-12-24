@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -18,7 +21,7 @@ internal sealed class HelperException : Exception
 
 internal static class Program
 {
-    private const string Version = "0.1.0";
+    private const string Version = "0.2.0";
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_SYSKEYDOWN = 0x0104;
@@ -35,6 +38,7 @@ internal static class Program
     private static IntPtr _hookHandle = IntPtr.Zero;
     private static LowLevelKeyboardProc? _hookDelegate;
     private static bool _dryRun;
+    private static bool _jpegCodecMissing;
     private static bool _noDxgi;
     private static DxgiCapture? _dxgi;
     private static long _dxgiNextRetryMs;
@@ -214,6 +218,22 @@ internal static class Program
                 return FocusWindow(payload);
             case "launch_app":
                 return LaunchApp(payload);
+            case "open_target":
+                return OpenTarget(payload);
+            case "window_control":
+                return WindowControl(payload);
+            case "list_windows":
+                return ListWindows();
+            case "clipboard_read":
+                return ClipboardRead();
+            case "clipboard_write":
+                return ClipboardWrite(payload);
+            case "uia_invoke":
+                return UiaInvoke(payload);
+            case "uia_set_value":
+                return UiaSetValue(payload);
+            case "capture_image":
+                return CaptureImagePayload(payload);
             case "probe_secure_field":
                 return ProbeSecureField();
             case "uia_targets":
@@ -375,12 +395,14 @@ internal static class Program
             case "click":
             case "double_click":
             case "right_click":
+            case "middle_click":
             {
                 int x = Normalized(action, "x");
                 int y = Normalized(action, "y");
                 bool right = kind == "right_click";
-                uint down = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
-                uint up = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+                bool middle = kind == "middle_click";
+                uint down = right ? MOUSEEVENTF_RIGHTDOWN : middle ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN;
+                uint up = right ? MOUSEEVENTF_RIGHTUP : middle ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP;
                 Emit(MouseAbsMove(x, y), MouseButton(down), MouseButton(up));
                 if (kind == "double_click")
                 {
@@ -738,6 +760,74 @@ internal static class Program
         };
     }
 
+    private static object CaptureImagePayload(JsonElement payload)
+    {
+        double scale = Math.Clamp(OptionalNumber(payload, "scale", 0.5), 0.05, 1.0);
+        int quality = (int)Math.Clamp(OptionalNumber(payload, "quality", 70), 20, 95);
+        byte[] data;
+        int width;
+        int height;
+        bool fresh;
+        string backend;
+        lock (CaptureGate)
+        {
+            data = CaptureFrame(scale, out width, out height, out fresh, out backend);
+        }
+        if (width <= 0 || height <= 0 || data.Length < width * height * 4)
+            throw new HelperException("capture_failed", "Captured frame is smaller than expected.");
+        if (_jpegCodecMissing)
+            throw new HelperException("encode_failed", "No JPEG encoder available.");
+        try
+        {
+            using Bitmap bitmap = new(width, height, PixelFormat.Format32bppArgb);
+            BitmapData locked = bitmap.LockBits(
+                new Rectangle(0, 0, width, height),
+                ImageLockMode.WriteOnly,
+                PixelFormat.Format32bppArgb);
+            try
+            {
+                int rowBytes = width * 4;
+                for (int y = 0; y < height; y++)
+                {
+                    Marshal.Copy(data, y * rowBytes, IntPtr.Add(locked.Scan0, y * locked.Stride), rowBytes);
+                }
+            }
+            finally
+            {
+                bitmap.UnlockBits(locked);
+            }
+            ImageCodecInfo? codec = Array.Find(
+                ImageCodecInfo.GetImageEncoders(),
+                item => item.FormatID == ImageFormat.Jpeg.Guid);
+            if (codec is null)
+            {
+                _jpegCodecMissing = true;
+                throw new HelperException("encode_failed", "No JPEG encoder available.");
+            }
+            using MemoryStream stream = new();
+            using EncoderParameters parameters = new(1);
+            parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+            bitmap.Save(stream, codec, parameters);
+            return new
+            {
+                mimeType = "image/jpeg",
+                dataBase64 = Convert.ToBase64String(stream.ToArray()),
+                width,
+                height,
+                backend,
+                fresh,
+            };
+        }
+        catch (HelperException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new HelperException("encode_failed", $"JPEG encoding failed: {ex.Message}");
+        }
+    }
+
     private static object BenchCapture(JsonElement payload)
     {
         int frames = (int)Math.Clamp(OptionalNumber(payload, "frames", 60), 1, 600);
@@ -945,58 +1035,129 @@ internal static class Program
 
     // ---------- Window / app commands ----------
 
-    private static object FocusWindow(JsonElement payload)
+    private static (IntPtr handle, string title) ResolveWindowTarget(JsonElement payload, string command)
     {
-        IntPtr target = IntPtr.Zero;
-        string? wantedTitle = payload.TryGetProperty("title", out JsonElement titleEl) && titleEl.ValueKind == JsonValueKind.String
-            ? titleEl.GetString()
-            : null;
-        if (payload.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String)
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", $"{command} payload must be an object.");
+        if (payload.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(idEl.GetString()))
         {
             string raw = idEl.GetString()!.Trim();
-            if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                raw = raw[2..];
+            if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) raw = raw[2..];
             if (!long.TryParse(raw, System.Globalization.NumberStyles.HexNumber, null, out long handle))
-                throw new HelperException("invalid_action", "focus_window id must be a hex handle.");
-            target = new IntPtr(handle);
+                throw new HelperException("invalid_action", $"{command} id must be a hex handle.");
+            IntPtr target = new(handle);
+            if (!IsWindow(target))
+                throw new HelperException("window_not_found", "Window handle no longer exists.");
+            return (target, ForegroundTitle(target));
         }
-        else if (!string.IsNullOrWhiteSpace(wantedTitle))
+        string? wantedTitle = payload.TryGetProperty("title", out JsonElement titleEl) &&
+            titleEl.ValueKind == JsonValueKind.String
+            ? titleEl.GetString()
+            : null;
+        if (string.IsNullOrWhiteSpace(wantedTitle))
+            throw new HelperException("invalid_action", $"{command} needs id or title.");
+        string needle = wantedTitle.Trim();
+        IntPtr found = IntPtr.Zero;
+        string matchTitle = string.Empty;
+        EnumWindows((hWnd, _) =>
         {
-            string needle = wantedTitle.Trim();
-            string? matchTitle = null;
-            EnumWindows((hWnd, _) =>
+            if (!IsWindowVisible(hWnd)) return true;
+            string title = ForegroundTitle(hWnd);
+            if (title.Length > 0 && title.Contains(needle, StringComparison.OrdinalIgnoreCase))
             {
-                if (!IsWindowVisible(hWnd)) return true;
-                StringBuilder sb = new(512);
-                GetWindowTextW(hWnd, sb, sb.Capacity);
-                string title = sb.ToString();
-                if (title.Length > 0 && title.Contains(needle, StringComparison.OrdinalIgnoreCase))
-                {
-                    target = hWnd;
-                    matchTitle = title;
-                    return false;
-                }
-                return true;
-            }, IntPtr.Zero);
-            if (target == IntPtr.Zero)
-                throw new HelperException("window_not_found", $"No visible window matches: {needle}");
-            ShowWindow(target, SW_RESTORE);
-            bool focused = SetForegroundWindow(target);
-            if (!focused) BringWindowToTop(target);
-            return new { focused, handle = "0x" + target.ToInt64().ToString("X"), title = matchTitle };
-        }
-        else
-        {
-            throw new HelperException("invalid_action", "focus_window needs id or title.");
-        }
+                found = hWnd;
+                matchTitle = title;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (found == IntPtr.Zero)
+            throw new HelperException("window_not_found", $"No visible window matches: {needle}");
+        return (found, matchTitle);
+    }
 
-        if (!IsWindow(target)) throw new HelperException("window_not_found", "Window handle no longer exists.");
+    private static string WindowHandleHex(IntPtr hwnd) => "0x" + hwnd.ToInt64().ToString("X");
+
+    private static object FocusWindow(JsonElement payload)
+    {
+        (IntPtr target, string title) = ResolveWindowTarget(payload, "focus_window");
+        if (_dryRun)
+            return new { focused = false, dryRun = true, handle = WindowHandleHex(target), title };
         ShowWindow(target, SW_RESTORE);
-        bool ok = SetForegroundWindow(target);
-        if (!ok) BringWindowToTop(target);
-        StringBuilder sb2 = new(512);
-        GetWindowTextW(target, sb2, sb2.Capacity);
-        return new { focused = ok, handle = "0x" + target.ToInt64().ToString("X"), title = sb2.ToString() };
+        bool focused = SetForegroundWindow(target);
+        if (!focused) BringWindowToTop(target);
+        return new { focused, handle = WindowHandleHex(target), title };
+    }
+
+    private static object WindowControl(JsonElement payload)
+    {
+        string op = RequiredString(payload, "op").Trim().ToLowerInvariant();
+        if (op is not ("minimize" or "maximize" or "restore" or "close" or "focus"))
+            throw new HelperException("invalid_action", "window op must be minimize, maximize, restore, close or focus.");
+        (IntPtr target, string title) = ResolveWindowTarget(payload, "window");
+        if (_dryRun)
+            return new { performed = false, dryRun = true, op, handle = WindowHandleHex(target), title };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before controlling windows.");
+        bool performed;
+        switch (op)
+        {
+            case "minimize":
+                performed = ShowWindow(target, SW_MINIMIZE);
+                break;
+            case "maximize":
+                performed = ShowWindow(target, SW_MAXIMIZE);
+                break;
+            case "restore":
+                performed = ShowWindow(target, SW_RESTORE);
+                break;
+            case "close":
+                performed = PostMessageW(target, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                break;
+            default:
+                ShowWindow(target, SW_RESTORE);
+                performed = SetForegroundWindow(target);
+                if (!performed) BringWindowToTop(target);
+                break;
+        }
+        return new { performed = true, requested = performed, dryRun = false, op, handle = WindowHandleHex(target), title };
+    }
+
+    private static object ListWindows()
+    {
+        IntPtr foreground = GetForegroundWindow();
+        string activeTitle = foreground != IntPtr.Zero ? ForegroundTitle(foreground) : string.Empty;
+        List<object> windows = new();
+        EnumWindows((hWnd, _) =>
+        {
+            if (windows.Count >= 60) return false;
+            if (!IsWindowVisible(hWnd)) return true;
+            long exStyle = GetWindowLongPtrW(hWnd, GWL_EXSTYLE).ToInt64();
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0 && hWnd != foreground) return true;
+            string title = ForegroundTitle(hWnd);
+            if (string.IsNullOrWhiteSpace(title)) return true;
+            if (title.Length > 160) title = title[..160];
+            windows.Add(new { id = WindowHandleHex(hWnd), title, active = hWnd == foreground });
+            return true;
+        }, IntPtr.Zero);
+        return new { windows, activeWindow = activeTitle, count = windows.Count };
+    }
+
+    private static object OpenTarget(JsonElement payload)
+    {
+        string target = RequiredString(payload, "target").Trim();
+        if (target.Length == 0 || target.Length > 2048 || target.Any(c => char.IsControl(c)))
+            throw new HelperException("invalid_action", "open target is invalid.");
+        if (_dryRun) return new { opened = false, dryRun = true };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before opening targets.");
+        Process? process = Process.Start(new ProcessStartInfo
+        {
+            FileName = target,
+            UseShellExecute = true,
+        });
+        return new { opened = process != null, pid = process?.Id };
     }
 
     private static object LaunchApp(JsonElement payload)
@@ -1005,12 +1166,287 @@ internal static class Program
         if (name.Length == 0 || name.Any(char.IsControl))
             throw new HelperException("invalid_action", "launch_app name is invalid.");
         if (_dryRun) return new { launched = false, dryRun = true };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before launching apps.");
         Process? process = Process.Start(new ProcessStartInfo
         {
             FileName = name,
             UseShellExecute = true,
         });
         return new { launched = process != null, pid = process?.Id };
+    }
+
+    // ---------- Clipboard commands ----------
+
+    private const uint CF_UNICODETEXT = 13;
+    private const uint GMEM_MOVEABLE = 0x0002;
+
+    private static object ClipboardRead()
+    {
+        if (_dryRun) return new { text = string.Empty, dryRun = true };
+        string text = string.Empty;
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            if (!OpenClipboard(IntPtr.Zero))
+            {
+                Thread.Sleep(15);
+                continue;
+            }
+            try
+            {
+                if (IsClipboardFormatAvailable(CF_UNICODETEXT))
+                {
+                    IntPtr handle = GetClipboardData(CF_UNICODETEXT);
+                    if (handle != IntPtr.Zero)
+                    {
+                        UIntPtr size = GlobalSize(handle);
+                        IntPtr pointer = GlobalLock(handle);
+                        if (pointer != IntPtr.Zero && size.ToUInt64() >= 2)
+                        {
+                            try
+                            {
+                                // Bound the read by the global memory size; never trust the
+                                // clipboard owner to provide a terminator.
+                                ulong maxBytes = Math.Min(size.ToUInt64(), 400002UL);
+                                text = Marshal.PtrToStringUni(pointer, (int)(maxBytes / 2)) ?? string.Empty;
+                                int zero = text.IndexOf('\0');
+                                if (zero >= 0) text = text[..zero];
+                            }
+                            finally
+                            {
+                                GlobalUnlock(handle);
+                            }
+                        }
+                        else if (pointer != IntPtr.Zero)
+                        {
+                            GlobalUnlock(handle);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+            break;
+        }
+        if (text.Length > 200000) text = text[..200000];
+        return new { text };
+    }
+
+    private static object ClipboardWrite(JsonElement payload)
+    {
+        string text = RequiredString(payload, "text", allowEmpty: true);
+        if (text.Length > 100000)
+            throw new HelperException("text_too_long", "Clipboard text exceeds 100000 characters.");
+        if (_dryRun) return new { written = false, dryRun = true };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before changing the clipboard.");
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            if (!OpenClipboard(IntPtr.Zero))
+            {
+                Thread.Sleep(15);
+                continue;
+            }
+            IntPtr memory = IntPtr.Zero;
+            try
+            {
+                EmptyClipboard();
+                byte[] bytes = Encoding.Unicode.GetBytes(text + "\0");
+                memory = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes.Length);
+                if (memory == IntPtr.Zero)
+                    throw new HelperException("clipboard_failed", "GlobalAlloc failed for clipboard text.");
+                IntPtr pointer = GlobalLock(memory);
+                if (pointer == IntPtr.Zero)
+                    throw new HelperException("clipboard_failed", "GlobalLock failed for clipboard text.");
+                try
+                {
+                    Marshal.Copy(bytes, 0, pointer, bytes.Length);
+                }
+                finally
+                {
+                    GlobalUnlock(memory);
+                }
+                if (SetClipboardData(CF_UNICODETEXT, memory) == IntPtr.Zero)
+                    throw new HelperException("clipboard_failed", $"SetClipboardData failed (error {Marshal.GetLastWin32Error()}).");
+                memory = IntPtr.Zero; // Clipboard now owns the memory.
+                return new { written = true };
+            }
+            finally
+            {
+                if (memory != IntPtr.Zero) GlobalFree(memory);
+                CloseClipboard();
+            }
+        }
+        throw new HelperException("clipboard_busy", "Clipboard is busy; try again.");
+    }
+
+    // ---------- UI Automation element actions ----------
+
+    private const int UiaMaxAncestors = 8;
+
+    private static string SafeAutomationName(AutomationElement element)
+    {
+        try
+        {
+            return CollapseWhitespace(element.Current.Name);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static (int px, int py) PixelFromNormalized(JsonElement payload)
+    {
+        int nx = RequiredInt(payload, "x", 0, 1000);
+        int ny = RequiredInt(payload, "y", 0, 1000);
+        int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+        int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+        if (screenWidth <= 0 || screenHeight <= 0)
+            throw new HelperException("uia_failed", "No interactive display available.");
+        int px = (int)Math.Clamp(Math.Round(nx * screenWidth / 1000.0), 0, screenWidth - 1);
+        int py = (int)Math.Clamp(Math.Round(ny * screenHeight / 1000.0), 0, screenHeight - 1);
+        return (px, py);
+    }
+
+    private static AutomationElement? FindUiaElementWithPatterns(
+        JsonElement payload,
+        string[] patternNames,
+        out string patternName)
+    {
+        patternName = string.Empty;
+        (int px, int py) = PixelFromNormalized(payload);
+        AutomationElement? current;
+        try
+        {
+            current = AutomationElement.FromPoint(new System.Windows.Point(px, py));
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or ArgumentException)
+        {
+            return null;
+        }
+        TreeWalker walker = TreeWalker.ControlViewWalker;
+        for (int depth = 0; depth <= UiaMaxAncestors && current is not null; depth++)
+        {
+            foreach (string name in patternNames)
+            {
+                try
+                {
+                    if (name == "invoke" && current.TryGetCurrentPattern(InvokePattern.Pattern, out _))
+                    {
+                        patternName = name;
+                        return current;
+                    }
+                    if (name == "toggle" && current.TryGetCurrentPattern(TogglePattern.Pattern, out _))
+                    {
+                        patternName = name;
+                        return current;
+                    }
+                    if (name == "select" && current.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _))
+                    {
+                        patternName = name;
+                        return current;
+                    }
+                    if (name == "value" && current.TryGetCurrentPattern(ValuePattern.Pattern, out _))
+                    {
+                        patternName = name;
+                        return current;
+                    }
+                }
+                catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+                {
+                    // Try the next pattern or ancestor.
+                }
+            }
+            try
+            {
+                current = walker.GetParent(current);
+            }
+            catch
+            {
+                current = null;
+            }
+        }
+        return null;
+    }
+
+    private static object UiaInvoke(JsonElement payload)
+    {
+        if (_dryRun) return new { performed = false, dryRun = true, name = string.Empty };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before invoking controls.");
+        AutomationElement? element = FindUiaElementWithPatterns(
+            payload,
+            new[] { "invoke", "toggle", "select" },
+            out string pattern);
+        if (element is null)
+            throw new HelperException("uia_pattern_unavailable", "No invokable UI Automation control at target.");
+        string name = SafeAutomationName(element);
+        try
+        {
+            switch (pattern)
+            {
+                case "invoke":
+                    ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+                    break;
+                case "toggle":
+                    ((TogglePattern)element.GetCurrentPattern(TogglePattern.Pattern)).Toggle();
+                    break;
+                default:
+                    ((SelectionItemPattern)element.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+                    break;
+            }
+            return new { performed = true, name };
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or ElementNotEnabledException or InvalidOperationException or COMException)
+        {
+            throw new HelperException("uia_invoke_failed", $"UI Automation invoke failed: {ex.Message}");
+        }
+    }
+
+    private static object UiaSetValue(JsonElement payload)
+    {
+        string text = RequiredString(payload, "text", allowEmpty: true);
+        if (text.Length > 100000)
+            throw new HelperException("text_too_long", "Text exceeds 100000 characters.");
+        if (_dryRun) return new { performed = false, dryRun = true, name = string.Empty };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before setting values.");
+        AutomationElement? element = FindUiaElementWithPatterns(payload, new[] { "value" }, out _);
+        if (element is null)
+            throw new HelperException("uia_pattern_unavailable", "No UI Automation value control at target.");
+        try
+        {
+            if (element.GetCurrentPropertyValue(AutomationElement.IsPasswordProperty) is true)
+                throw new HelperException("secure_field_denied", "Password fields cannot be set through UI Automation.");
+        }
+        catch (HelperException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException)
+        {
+            throw new HelperException("uia_failed", $"Could not inspect UI Automation control: {ex.Message}");
+        }
+        string name = SafeAutomationName(element);
+        try
+        {
+            ValuePattern value = (ValuePattern)element.GetCurrentPattern(ValuePattern.Pattern);
+            if (value.Current.IsReadOnly)
+                throw new HelperException("uia_read_only", "The UI Automation value field is read-only.");
+            value.SetValue(text);
+            return new { performed = true, name };
+        }
+        catch (HelperException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or ElementNotEnabledException or InvalidOperationException or COMException or ArgumentException)
+        {
+            throw new HelperException("uia_set_value_failed", $"UI Automation SetValue failed: {ex.Message}");
+        }
     }
 
     // ---------- Secure-field probe ----------
@@ -1419,7 +1855,12 @@ internal static class Program
 
     private const int SM_CXSCREEN = 0;
     private const int SM_CYSCREEN = 1;
+    private const int SW_MINIMIZE = 6;
+    private const int SW_MAXIMIZE = 3;
     private const int SW_RESTORE = 9;
+    private const int WM_CLOSE = 0x0010;
+    private const int GWL_EXSTYLE = -20;
+    private const long WS_EX_TOOLWINDOW = 0x00000080L;
     private const uint INPUT_MOUSE = 0;
     private const uint INPUT_KEYBOARD = 1;
     private const uint MOUSEEVENTF_MOVE = 0x0001;
@@ -1427,6 +1868,8 @@ internal static class Program
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
     private const uint MOUSEEVENTF_HWHEEL = 0x1000;
     private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
@@ -1619,6 +2062,45 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [DllImport("user32.dll")]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll")]
+    private static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsClipboardFormatAvailable(uint format);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GlobalUnlock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern UIntPtr GlobalSize(IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalFree(IntPtr hMem);
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);

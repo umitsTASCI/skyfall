@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OpenAICompatibleProvider } from "../src/providers/openai-compatible.ts";
-import { ProviderError } from "../src/providers/types.ts";
+import { OpenAICompatibleProvider, buildUserContent } from "../src/providers/openai-compatible.ts";
+import { ProviderError, type ProviderPrompt } from "../src/providers/types.ts";
 
 function sseStream(parts: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -153,6 +153,92 @@ test("network failures become ProviderError and empty config is rejected", async
     (error: unknown) =>
       error instanceof ProviderError && error.message.includes("network down"),
   );
+});
+
+test("buildUserContent attaches allowed JPEG/PNG/WebP images only for vision prompts", () => {
+  const jpeg = { mimeType: "image/jpeg", dataBase64: "ZmFrZS1qcGVn" };
+  const prompt: ProviderPrompt = { system: "s", user: "u", images: [jpeg] };
+  const content = buildUserContent(prompt, true);
+  assert.ok(Array.isArray(content));
+  assert.deepEqual(content, [
+    { type: "text", text: "u" },
+    { type: "image_url", image_url: { url: "data:image/jpeg;base64,ZmFrZS1qcGVn" } },
+  ]);
+  // Text-only providers receive a plain string and never any pixels.
+  assert.equal(buildUserContent(prompt, false), "u");
+  // Missing, empty, or unsupported mime types are dropped.
+  assert.equal(buildUserContent({ system: "s", user: "u", images: [] }, true), "u");
+  assert.equal(
+    buildUserContent(
+      {
+        system: "s",
+        user: "u",
+        images: [
+          { mimeType: "image/svg+xml", dataBase64: "PHN2Zz4=" },
+          { mimeType: "image/png", dataBase64: "" },
+          { mimeType: "image/png", dataBase64: "cG5n" },
+        ],
+      },
+      true,
+    ) instanceof Array,
+    true,
+  );
+  assert.deepEqual(
+    buildUserContent(
+      {
+        system: "s",
+        user: "u",
+        images: [
+          { mimeType: "image/svg+xml", dataBase64: "PHN2Zz4=" },
+          { mimeType: "image/png", dataBase64: "cG5n" },
+        ],
+      },
+      true,
+    ),
+    [
+      { type: "text", text: "u" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,cG5n" } },
+    ],
+  );
+});
+
+test("vision requests send image content parts and text-only requests stay pure text", async () => {
+  const seenBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    seenBodies.push(JSON.parse(String(init?.body)));
+    return new Response(
+      sseStream(['data: {"choices":[{"delta":{"content":"{\\"action\\":\\"done\\"}"}}]}\n\ndata: [DONE]\n\n']),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  }) as typeof fetch;
+  const images = [{ mimeType: "image/jpeg", dataBase64: "aW1hZ2U=" }];
+
+  const vision = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "vision-model",
+    supportsVision: true,
+    fetchImpl,
+  });
+  for await (const _chunk of vision.stream({ system: "s", user: "u", images })) {
+    // consume
+  }
+  const visionUser = seenBodies[0]?.messages[1]?.content;
+  assert.ok(Array.isArray(visionUser));
+  assert.deepEqual(visionUser[1], {
+    type: "image_url",
+    image_url: { url: "data:image/jpeg;base64,aW1hZ2U=" },
+  });
+
+  const textOnly = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "text-model",
+    supportsVision: false,
+    fetchImpl,
+  });
+  for await (const _chunk of textOnly.stream({ system: "s", user: "u", images })) {
+    // consume
+  }
+  assert.equal(seenBodies[1]?.messages[1]?.content, "u");
 });
 
 test("aborted signals stop the stream quietly", async () => {

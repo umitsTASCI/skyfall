@@ -22,7 +22,7 @@ import type {
   IntegrationLastFinished,
   IntegrationStatusSnapshot,
 } from "../integrations/mcp.ts";
-import { NativeExecutor, type InputSink } from "../native/executor.ts";
+import { NativeExecutor, type HelperSink } from "../native/executor.ts";
 import {
   NativeHelperClient,
   type HelperEvent,
@@ -35,8 +35,8 @@ import {
   type ProviderCapabilityResult,
 } from "../providers/capabilities.ts";
 import { FallbackPlannerProvider, type FallbackEntry } from "../providers/fallback.ts";
-import type { PlannerProvider } from "../providers/types.ts";
-import type { Action } from "../protocol/actions.ts";
+import type { PlannerProvider, ProviderImage } from "../providers/types.ts";
+import { redactAction, type Action } from "../protocol/actions.ts";
 import {
   PerceptionWorker,
   perceptionOptionsFromConfig,
@@ -124,8 +124,11 @@ function defaultProviderFactory(input: ProviderFactoryInput): PlannerProvider {
   });
 }
 
-const NO_HELPER: InputSink = {
+const NO_HELPER: HelperSink = {
   input: async () => {
+    throw new Error("Native helper is not running.");
+  },
+  request: async () => {
     throw new Error("Native helper is not running.");
   },
 };
@@ -779,6 +782,10 @@ export class AgentHost {
     this.emitState();
 
     const executor = new NativeExecutor(this.helper ?? NO_HELPER);
+    // Screen frames leave the machine only when the active profile is
+    // vision-capable AND every provider reachable through fallback for this
+    // run (primary + eligible fallbacks) is allowed frame egress and vision.
+    const framesAllowed = this.sessionFramesAllowed(providerId, config) && perception !== null;
     const session = new AgentSession({
       provider: planner,
       executor,
@@ -788,6 +795,38 @@ export class AgentHost {
       maxSteps: config.agent.maxStepsPerTask,
       reflex: config.agent.reflexEnabled,
       signal: controller.signal,
+      ...(framesAllowed
+        ? {
+            captureFrame: async (): Promise<ProviderImage | null> => {
+              if (!this.helper || this.perception !== perception || !perception) return null;
+              try {
+                const latest = perception.latestFrame();
+                const previewScale = perception.getStats().previewScale;
+                let scale = 1;
+                if (latest && previewScale && previewScale > 0) {
+                  const sourceWidth = latest.width / previewScale;
+                  const sourceHeight = latest.height / previewScale;
+                  scale = Math.min(
+                    1,
+                    config.capture.maxWidth / Math.max(1, sourceWidth),
+                    config.capture.maxHeight / Math.max(1, sourceHeight),
+                  );
+                }
+                const quality = Math.round(
+                  Math.min(90, Math.max(35, config.capture.jpegQuality)),
+                );
+                const image = await this.helper.captureImage({
+                  scale: Math.min(1, Math.max(0.05, scale)),
+                  quality,
+                });
+                if (!image || image.mimeType !== "image/jpeg" || !image.dataBase64) return null;
+                return { mimeType: image.mimeType, dataBase64: image.dataBase64 };
+              } catch {
+                return null;
+              }
+            },
+          }
+        : {}),
       getWorld: (options) => {
         if (!perception || this.perception !== perception) return Promise.resolve(null);
         return perception.getWorld(options);
@@ -1246,6 +1285,21 @@ export class AgentHost {
     };
   }
 
+  private sessionFramesAllowed(providerId: string, config: SkyfallConfig): boolean {
+    const primary = config.providers.profiles[providerId];
+    if (!primary || !primary.vision || !canSendFramesToProvider(providerId, config)) return false;
+    for (const raw of config.providers.fallback) {
+      const id = raw.trim();
+      if (!id || id === providerId) continue;
+      const profile = config.providers.profiles[id];
+      if (!profile) continue;
+      // Blocked fallbacks are skipped for this run, so they cannot receive data.
+      if (getProviderBlockers(id, config, this.apiKeys.has(id)).length > 0) continue;
+      if (!profile.vision || !canSendFramesToProvider(id, config)) return false;
+    }
+    return true;
+  }
+
   private wrapProviderWithFallback(
     primaryId: string,
     primary: PlannerProvider,
@@ -1327,10 +1381,7 @@ export class AgentHost {
       1000,
       Math.min(600000, Math.round(this.config.safety.approvalTimeoutMs)),
     );
-    const safeAction: Action =
-      action.action === "type"
-        ? { action: "type", text: `[redacted:${action.text.length} chars]` }
-        : action;
+    const safeAction: Action = redactAction(action);
 
     return new Promise<boolean>((resolve) => {
       let onAbort: (() => void) | undefined;

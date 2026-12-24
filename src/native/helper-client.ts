@@ -90,6 +90,40 @@ export interface TargetScanResult {
   elapsedMs: number;
 }
 
+export interface WindowListEntry {
+  id: string;
+  title: string;
+  active?: boolean;
+}
+
+export interface WindowListResult {
+  windows: WindowListEntry[];
+  activeWindow: string;
+  count: number;
+}
+
+export interface WindowControlResult {
+  performed: boolean;
+  op: string;
+  handle: string;
+  title: string;
+  dryRun?: boolean;
+}
+
+export interface CaptureImageResult {
+  mimeType: "image/jpeg";
+  dataBase64: string;
+  width: number;
+  height: number;
+  backend?: string;
+  fresh?: boolean;
+}
+
+export interface UiaActionResult {
+  performed: boolean;
+  name?: string;
+}
+
 export type HelperEvent =
   | { type: "hello"; version: string; pid: number; dryRun: boolean; hook: boolean }
   | { type: "kill_switch"; ts: number }
@@ -299,6 +333,38 @@ export class NativeHelperClient {
 
   async launchApp(name: string): Promise<{ launched: boolean; pid?: number; dryRun?: boolean }> {
     return this.request("launch_app", { name });
+  }
+
+  async captureImage(options: { scale?: number; quality?: number } = {}): Promise<CaptureImageResult> {
+    return this.request<CaptureImageResult>("capture_image", { ...options }, 5000);
+  }
+
+  async windowControl(payload: {
+    op: string;
+    id?: string;
+    title?: string;
+  }): Promise<WindowControlResult> {
+    return this.request<WindowControlResult>("window_control", { ...payload }, 5000);
+  }
+
+  async listWindows(): Promise<WindowListResult> {
+    return this.request<WindowListResult>("list_windows", undefined, 5000);
+  }
+
+  async clipboardRead(): Promise<{ text: string }> {
+    return this.request<{ text: string }>("clipboard_read", undefined, 5000);
+  }
+
+  async clipboardWrite(text: string): Promise<{ written: boolean }> {
+    return this.request<{ written: boolean }>("clipboard_write", { text }, 5000);
+  }
+
+  async uiaInvoke(point: { x: number; y: number }): Promise<UiaActionResult> {
+    return this.request<UiaActionResult>("uia_invoke", { ...point }, 5000);
+  }
+
+  async uiaSetValue(point: { x: number; y: number }, text: string): Promise<UiaActionResult> {
+    return this.request<UiaActionResult>("uia_set_value", { ...point, text }, 5000);
   }
 
   async probeSecureField(): Promise<SecureFieldResult> {
