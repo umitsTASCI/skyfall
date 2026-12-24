@@ -134,6 +134,14 @@ export type ConfigUpdateResult =
   | { ok: true; state: HostState }
   | { ok: false; errors: string[] };
 
+export type ConfigFileExportResult =
+  | { ok: true; fileName: string }
+  | { ok: false; canceled?: true; errors?: string[] };
+
+export type ConfigFileImportResult =
+  | { ok: true; state: HostState; fileName: string }
+  | { ok: false; canceled?: true; errors?: string[] };
+
 export type CatalogRefreshResult =
   | { ok: true; state: HostState }
   | { ok: false; errors: string[]; state?: HostState };
@@ -185,6 +193,8 @@ export type AgentEventView =
 export interface SkyfallBridge {
   getState(): Promise<HostState>;
   updateConfig(patch: unknown): Promise<ConfigUpdateResult>;
+  exportConfigFile(): Promise<ConfigFileExportResult>;
+  importConfigFile(): Promise<ConfigFileImportResult>;
   setApiKey(providerId: string, key: string): Promise<ConfigUpdateResult>;
   clearApiKey(providerId: string): Promise<ConfigUpdateResult>;
   testProvider(providerId: string): Promise<TestProviderResult>;

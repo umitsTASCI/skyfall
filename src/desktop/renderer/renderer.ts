@@ -1,3 +1,15 @@
+import {
+  CONFIG_LEVEL_DESCRIPTIONS,
+  CONFIG_LEVEL_LABELS,
+  CONFIG_LEVEL_ORDER,
+  isConfigLevel,
+  levelAtLeast,
+  matchesSettingsQuery,
+  searchTokens as settingsSearchTokens,
+  tabMinLevel,
+  type ConfigLevel,
+} from "./config-ux.ts";
+
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
 type VoiceEvent = Extract<AgentEventView, { type: "voice" }>["event"];
@@ -73,6 +85,9 @@ const settingsDrawer = byId<HTMLElement>("settings-drawer");
 const settingsClose = byId<HTMLButtonElement>("settings-close");
 const settingsTabs = byId<HTMLElement>("settings-tabs");
 const settingsPanel = byId<HTMLDivElement>("settings-panel");
+const settingsSearchInput = byId<HTMLInputElement>("settings-search");
+const settingsSearchClear = byId<HTMLButtonElement>("settings-search-clear");
+const settingsLevelSwitch = byId<HTMLDivElement>("settings-level-switch");
 const configPath = byId<HTMLParagraphElement>("config-path");
 const saveStatus = byId<HTMLSpanElement>("save-status");
 const keyStorageNote = byId<HTMLSpanElement>("key-storage-note");
@@ -210,6 +225,9 @@ let integrationBusy = false;
 let modelSearchQuery = "";
 let modelQueryProvider: string | null = null;
 let catalogRefreshing = false;
+let settingsSearch = "";
+let settingsBuildAllLevels = false;
+let configTransferNotice: { text: string; tone: "ok" | "error" } | null = null;
 let lastCommand = "";
 let paletteActions: PaletteAction[] = [];
 let paletteItems: PaletteItem[] = [];
@@ -952,6 +970,22 @@ interface FieldDef {
   unit?: string;
   locked?: boolean;
   placeholder?: string;
+  level?: ConfigLevel;
+}
+
+function currentConfigLevel(): ConfigLevel {
+  const value = state?.config.general.configLevel;
+  return isConfigLevel(value) ? value : "basic";
+}
+
+// Search builds every tab with all levels visible so a Basic user can still
+// find an Expert setting; normal tab rendering honors the active level.
+function effectiveSettingsLevel(): ConfigLevel {
+  return settingsBuildAllLevels ? "expert" : currentConfigLevel();
+}
+
+function fieldLevel(def: FieldDef): ConfigLevel {
+  return def.level ?? "basic";
 }
 
 function readPath(config: SkyfallConfig, path: string): unknown {
@@ -982,13 +1016,14 @@ function buildPatch(path: string, value: unknown): Record<string, unknown> {
 function fToggle(
   label: string,
   path: string,
-  opts: { help?: string; locked?: boolean } = {},
+  opts: { help?: string; locked?: boolean; level?: ConfigLevel } = {},
 ): FieldDef {
   return {
     label,
     type: "toggle",
     ...(opts.help ? { help: opts.help } : {}),
     ...(opts.locked ? { locked: true } : {}),
+    ...(opts.level ? { level: opts.level } : {}),
     get: () => (state ? readPath(state.config, path) === true : false),
     patch: (value) => buildPatch(path, value),
   };
@@ -997,7 +1032,14 @@ function fToggle(
 function fNumber(
   label: string,
   path: string,
-  opts: { help?: string; min?: number; max?: number; step?: number; unit?: string },
+  opts: {
+    help?: string;
+    min?: number;
+    max?: number;
+    step?: number;
+    unit?: string;
+    level?: ConfigLevel;
+  },
 ): FieldDef {
   return {
     label,
@@ -1014,7 +1056,7 @@ function fNumber(
 function fText(
   label: string,
   path: string,
-  opts: { help?: string; placeholder?: string } = {},
+  opts: { help?: string; placeholder?: string; level?: ConfigLevel } = {},
 ): FieldDef {
   return {
     label,
@@ -1032,7 +1074,7 @@ function fSelect(
   label: string,
   path: string,
   options: SelectOption[],
-  opts: { help?: string } = {},
+  opts: { help?: string; level?: ConfigLevel } = {},
 ): FieldDef {
   return {
     label,
@@ -1050,7 +1092,7 @@ function fSelect(
 function fLines(
   label: string,
   path: string,
-  opts: { help?: string; placeholder?: string } = {},
+  opts: { help?: string; placeholder?: string; level?: ConfigLevel } = {},
 ): FieldDef {
   return {
     label,
@@ -1078,11 +1120,19 @@ function renderFieldDef(def: FieldDef): HTMLElement {
   }
   const wide = def.type === "lines";
   const row = h("div", wide ? "field field-wide" : "field");
+  const level = fieldLevel(def);
+  row.dataset.level = level;
   const info = h("div", "field-info");
   const id = `f-${++fieldSeq}`;
   const labelEl = h("label", "field-label", def.label);
   labelEl.htmlFor = id;
-  info.append(labelEl);
+  if (level !== "basic") {
+    const labelRow = h("span", "field-label-row");
+    labelRow.append(labelEl, h("span", "field-level-tag", CONFIG_LEVEL_LABELS[level]));
+    info.append(labelRow);
+  } else {
+    info.append(labelEl);
+  }
   if (def.help) info.append(h("span", "field-help", def.help));
 
   if (def.type === "lines") {
@@ -1171,19 +1221,30 @@ function renderFieldDef(def: FieldDef): HTMLElement {
   return row;
 }
 
-function addIntro(panel: HTMLElement, text: string): void {
+function addIntro(panel: HTMLElement, text: string, level: ConfigLevel = "basic"): void {
+  if (!levelAtLeast(effectiveSettingsLevel(), level)) return;
   panel.append(h("p", "tab-intro", text));
 }
 
-function addNote(panel: HTMLElement, text: string): void {
+function addNote(panel: HTMLElement, text: string, level: ConfigLevel = "basic"): void {
+  if (!levelAtLeast(effectiveSettingsLevel(), level)) return;
   panel.append(h("p", "tab-note", text));
 }
 
-function addGroup(panel: HTMLElement, title: string, fields: FieldDef[]): void {
-  if (fields.length === 0) return;
+function addGroup(
+  panel: HTMLElement,
+  title: string,
+  fields: FieldDef[],
+  opts: { level?: ConfigLevel } = {},
+): void {
+  const active = effectiveSettingsLevel();
+  if (opts.level && !levelAtLeast(active, opts.level)) return;
+  const visible = fields.filter((field) => levelAtLeast(active, fieldLevel(field)));
+  if (visible.length === 0) return;
   const group = h("section", "settings-group");
+  group.dataset.groupTitle = title;
   group.append(h("div", "settings-group-title", title));
-  for (const field of fields) group.append(renderFieldDef(field));
+  for (const field of visible) group.append(renderFieldDef(field));
   panel.append(group);
 }
 
@@ -1224,11 +1285,15 @@ function openSettings(tab?: string): void {
   if (tab) activeTab = tab;
   closeStatusSheet();
   closePalette();
-  if (settingsDrawer.hidden) clearIntegrationView();
+  if (settingsDrawer.hidden) {
+    clearIntegrationView();
+    configTransferNotice = null;
+  }
   settingsBackdrop.hidden = false;
   settingsDrawer.hidden = false;
   configPath.textContent = state?.configPath ?? "";
   setSaveStatus("Değişiklikler anında kaydedilir.", null);
+  syncConfigUxControls();
   renderSettingsTab(true, true);
 }
 
@@ -1236,38 +1301,265 @@ function closeSettings(): void {
   settingsDrawer.hidden = true;
   settingsBackdrop.hidden = true;
   clearIntegrationView();
+  clearSettingsSearch();
+  configTransferNotice = null;
 }
 
-function renderSettingsTab(force: boolean, resetScroll = false): void {
-  if (!state || settingsDrawer.hidden) return;
-  if (!force && isEditingSettings()) return;
-  if (!SETTINGS_TABS.some((tab) => tab.id === activeTab)) activeTab = "general";
+function canShowLevel(level: ConfigLevel): boolean {
+  return levelAtLeast(effectiveSettingsLevel(), level);
+}
 
+function syncConfigUxControls(): void {
+  const level = currentConfigLevel();
+  for (const btn of settingsLevelSwitch.querySelectorAll<HTMLButtonElement>("[data-config-level]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.configLevel === level));
+  }
+  if (settingsSearchInput.value !== settingsSearch) settingsSearchInput.value = settingsSearch;
+  settingsSearchClear.hidden = settingsSearch.length === 0;
+}
+
+function clearSettingsSearch(): void {
+  settingsSearch = "";
+  settingsSearchInput.value = "";
+  settingsSearchClear.hidden = true;
+}
+
+function groupTitleOf(group: HTMLElement): string {
+  return (
+    group.dataset.groupTitle ??
+    group.querySelector(".settings-group-title")?.textContent ??
+    ""
+  ).trim();
+}
+
+function fieldInfoText(field: HTMLElement): string {
+  return (field.querySelector(".field-info") ?? field).textContent ?? "";
+}
+
+interface SearchTabEntry {
+  tab: SettingsTab;
+  minLevel: ConfigLevel;
+  groups: HTMLElement[];
+  hitCount: number;
+}
+
+interface SearchResults {
+  element: HTMLElement;
+  counts: Map<string, number>;
+  totalHits: number;
+  totalTabs: number;
+}
+
+// Builds every tab with all levels enabled, then keeps only matching groups or
+// matching field rows. Moving live field nodes keeps their change handlers and
+// lets a Basic user edit an Advanced/Expert setting right from the results.
+function buildSearchResults(tokens: string[]): SearchResults {
+  const counts = new Map<string, number>();
+  const entries: SearchTabEntry[] = [];
+  let totalHits = 0;
+  const previousAll = settingsBuildAllLevels;
+  settingsBuildAllLevels = true;
+  try {
+    for (const tab of SETTINGS_TABS) {
+      const temp = document.createElement("div");
+      buildSettingsTab(tab.id, temp);
+      const groups: HTMLElement[] = [];
+      let hitCount = 0;
+      for (const group of Array.from(temp.querySelectorAll<HTMLElement>(".settings-group"))) {
+        const title = groupTitleOf(group);
+        const titleMatches = matchesSettingsQuery(title, tokens);
+        const fields = Array.from(group.querySelectorAll<HTMLElement>(".field"));
+        if (fields.length === 0) {
+          if (titleMatches || matchesSettingsQuery(group.textContent ?? "", tokens)) {
+            groups.push(group);
+            hitCount += 1;
+          }
+          continue;
+        }
+        if (titleMatches) {
+          group.classList.add("search-group-hit");
+          groups.push(group);
+          hitCount += fields.length;
+          continue;
+        }
+        const matched = fields.filter((field) =>
+          matchesSettingsQuery(fieldInfoText(field), tokens),
+        );
+        if (matched.length === 0) continue;
+        const filtered = h("section", "settings-group search-group-hit");
+        filtered.dataset.groupTitle = title;
+        filtered.append(h("div", "settings-group-title", title));
+        for (const field of matched) {
+          field.classList.add("search-hit");
+          filtered.append(field);
+        }
+        groups.push(filtered);
+        hitCount += matched.length;
+      }
+      if (groups.length === 0 && matchesSettingsQuery(tab.label, tokens)) {
+        for (const group of Array.from(temp.querySelectorAll<HTMLElement>(".settings-group"))) {
+          groups.push(group);
+          hitCount += Math.max(1, group.querySelectorAll(".field").length);
+        }
+      }
+      if (groups.length === 0) continue;
+      entries.push({ tab, minLevel: tabMinLevel(tab.id), groups, hitCount });
+      counts.set(tab.id, hitCount);
+      totalHits += hitCount;
+    }
+  } finally {
+    settingsBuildAllLevels = previousAll;
+  }
+
+  const element = h("div", "settings-results");
+  if (entries.length === 0) {
+    const empty = h("div", "search-empty");
+    const title = h("p", "search-empty-title", "Eşleşen ayar bulunamadı.");
+    const help = h(
+      "p",
+      "search-empty-help",
+      "Farklı bir kelime deneyin ya da aramayı temizleyip bölümlere göz atın.",
+    );
+    const clearButton = h("button", "btn btn-sm", "Aramayı temizle");
+    clearButton.type = "button";
+    clearButton.addEventListener("click", () => {
+      clearSettingsSearch();
+      renderSettingsTab(true, true);
+      settingsSearchInput.focus();
+    });
+    empty.append(title, help, clearButton);
+    element.append(empty);
+    return { element, counts, totalHits: 0, totalTabs: 0 };
+  }
+
+  element.append(
+    h(
+      "p",
+      "search-summary",
+      `${totalHits} eşleşme · ${entries.length} bölüm · Tüm düzeylerde arandı`,
+    ),
+  );
+  for (const entry of entries) {
+    const section = h("section", "search-result-tab");
+    const head = h("button", "search-result-tab-head");
+    head.type = "button";
+    head.append(
+      h("span", "search-result-tab-name", entry.tab.label),
+      h("span", "search-result-tab-count", `${entry.hitCount} eşleşme`),
+    );
+    if (entry.minLevel !== "basic") {
+      head.append(
+        h("span", "search-result-tab-level", CONFIG_LEVEL_LABELS[entry.minLevel]),
+      );
+    }
+    head.append(h("span", "search-result-tab-go", "Bölümü aç →"));
+    head.addEventListener("click", () => {
+      clearSettingsSearch();
+      clearIntegrationView();
+      activeTab = entry.tab.id;
+      renderSettingsTab(true, true);
+    });
+    section.append(head);
+    for (const group of entry.groups) section.append(group);
+    element.append(section);
+  }
+  return { element, counts, totalHits, totalTabs: entries.length };
+}
+
+function renderSettingsSidebar(
+  currentLevel: ConfigLevel,
+  searchResults: SearchResults | null,
+): void {
   settingsTabs.replaceChildren();
   SETTINGS_TABS.forEach((tab, index) => {
+    const minLevel = tabMinLevel(tab.id);
+    const hits = searchResults?.counts.get(tab.id) ?? 0;
+    const locked = !searchResults && !levelAtLeast(currentLevel, minLevel);
     const btn = h("button", "settings-tab");
+    if (locked) btn.classList.add("tab-locked");
+    if (searchResults && hits > 0) btn.classList.add("has-search-hits");
     btn.type = "button";
     btn.setAttribute("role", "tab");
     btn.dataset.settingsTab = tab.id;
-    btn.setAttribute("aria-selected", String(tab.id === activeTab));
-    btn.append(h("span", "idx", String(index + 1).padStart(2, "0")), h("span", "", tab.label));
+    btn.setAttribute("aria-selected", String(!searchResults && tab.id === activeTab));
+    btn.title = locked
+      ? `${tab.label} · ${CONFIG_LEVEL_LABELS[minLevel]} düzeyde açılır`
+      : tab.label;
+    btn.append(
+      h("span", "idx", String(index + 1).padStart(2, "0")),
+      h("span", "settings-tab-label", tab.label),
+    );
+    if (searchResults) {
+      if (hits > 0) btn.append(h("span", "tab-hit-count", String(hits)));
+    } else if (minLevel !== "basic") {
+      btn.append(h("span", "tab-level-tag", CONFIG_LEVEL_LABELS[minLevel]));
+    }
     btn.addEventListener("click", () => {
-      if (activeTab === tab.id) return;
+      if (activeTab === tab.id && !settingsSearch) return;
+      clearSettingsSearch();
       clearIntegrationView();
       activeTab = tab.id;
       renderSettingsTab(true, true);
     });
     settingsTabs.append(btn);
   });
+}
+
+function renderLevelGate(panel: HTMLElement, tabId: string, required: ConfigLevel): void {
+  const tab = SETTINGS_TABS.find((item) => item.id === tabId);
+  const gate = h("section", "level-gate");
+  gate.append(
+    h(
+      "h3",
+      "level-gate-title",
+      `${tab?.label ?? tabId} · ${CONFIG_LEVEL_LABELS[required]} düzey`,
+    ),
+    h(
+      "p",
+      "level-gate-text",
+      `${CONFIG_LEVEL_DESCRIPTIONS[required]} Bu bölümü açmak için ayar düzeyini ${CONFIG_LEVEL_LABELS[required]} yapın. Dilediğiniz ayarı üstteki arama alanından düzey fark etmeksizin bulabilirsiniz.`,
+    ),
+  );
+  const upgrade = h("button", "btn btn-primary btn-sm", `${CONFIG_LEVEL_LABELS[required]} düzeye geç ve aç`);
+  upgrade.type = "button";
+  upgrade.addEventListener("click", () => {
+    void savePatch({ general: { configLevel: required } });
+  });
+  gate.append(upgrade);
+  panel.append(gate);
+}
+
+function renderSettingsTab(force: boolean, resetScroll = false): void {
+  if (!state || settingsDrawer.hidden) return;
+  if (!force && isEditingSettings()) return;
+  if (!SETTINGS_TABS.some((tab) => tab.id === activeTab)) activeTab = "general";
+  syncConfigUxControls();
+
+  const tokens = settingsSearchTokens(settingsSearch);
+  const searching = tokens.length > 0;
+  const searchResults = searching ? buildSearchResults(tokens) : null;
+  renderSettingsSidebar(currentConfigLevel(), searchResults);
 
   const scroll = settingsPanel.scrollTop;
   settingsPanel.replaceChildren();
-  buildSettingsTab(activeTab, settingsPanel);
+  if (searchResults) settingsPanel.append(searchResults.element);
+  else buildSettingsTab(activeTab, settingsPanel, { ignoreLevel: false });
   settingsPanel.scrollTop = resetScroll ? 0 : scroll;
 }
 
-function buildSettingsTab(tabId: string, panel: HTMLElement): void {
+function buildSettingsTab(
+  tabId: string,
+  panel: HTMLElement,
+  opts: { ignoreLevel?: boolean } = {},
+): void {
   if (!state) return;
+  if (opts.ignoreLevel !== true) {
+    const required = tabMinLevel(tabId);
+    if (!levelAtLeast(effectiveSettingsLevel(), required)) {
+      renderLevelGate(panel, tabId, required);
+      return;
+    }
+  }
   switch (tabId) {
     case "general":
       buildGeneralTab(panel);
@@ -1333,6 +1625,17 @@ function buildGeneralTab(panel: HTMLElement): void {
       ],
       { help: "Koyu, açık ya da işletim sistemi görünümünü izler." },
     ),
+    fSelect(
+      "Ayar düzeyi",
+      "general.configLevel",
+      CONFIG_LEVEL_ORDER.map((level) => ({
+        value: level,
+        label: CONFIG_LEVEL_LABELS[level],
+      })),
+      {
+        help: "Temel günlük ayarları, Gelişmiş yakalama/görü/ağ/seçenekleri, Uzman tanılama ve eylem kurallarını gösterir. Arama her düzeyde çalışır.",
+      },
+    ),
     fToggle("Sistem tepsisi simgesi", "general.showTray", {
       help: "Açıkken pencereyi kapatmak Skyfall'u sistem tepsisine gizler; tepsi simgesine tıklayarak geri açabilirsiniz.",
     }),
@@ -1345,6 +1648,7 @@ function buildGeneralTab(panel: HTMLElement): void {
       help: "Tepsi simgesi açıksa pencere tepside bekler; kapalıysa görev çubuğuna küçültülür.",
     }),
     fToggle("İlk kurulum tamamlandı", "general.onboardingComplete", {
+      level: "advanced",
       help: "Kapalıyken kurulum sihirbazı açılır; kapatmak için sihirbazı tamamlayın veya atlayın.",
     }),
   ]);
@@ -1376,12 +1680,117 @@ function buildGeneralTab(panel: HTMLElement): void {
   });
   wizardRow.append(wizardInfo, wizardButton);
   wizardGroup.append(wizardRow);
-  panel.append(wizardGroup);
+  if (canShowLevel("advanced")) panel.append(wizardGroup);
   addGroup(panel, "UYGULAMA BİLGİSİ", [
     fInfo("Sürüm", state.appVersion),
     fInfo("Ayar dosyası", state.configPath),
     fInfo("Veri akışı", "Yerel · telemetri yok"),
   ]);
+
+  // Backup and migration is always visible; the exported JSON never contains
+  // API keys or proxy credentials and imports are validated atomically.
+  const backupGroup = h("section", "settings-group");
+  backupGroup.dataset.groupTitle = "YEDEKLEME VE TAŞIMA";
+  backupGroup.append(h("div", "settings-group-title", "YEDEKLEME VE TAŞIMA"));
+  const backupField = h("div", "field field-wide");
+  const backupInfo = h("div", "field-info");
+  backupInfo.append(
+    h("span", "field-label", "Yapılandırmayı dışa/içe aktar"),
+    h(
+      "span",
+      "field-help",
+      "Dışa aktarılan JSON yalnızca ayarları içerir; API anahtarları kasada kalır, proxy URL kimlik bilgileri maskelenir. İçe aktarma eksik alanları varsayılanlarla tamamlar, şemayı doğrular ve görev çalışırken reddedilir.",
+    ),
+  );
+  const backupRow = h("div", "key-row config-transfer-row");
+  const exportButton = h("button", "btn btn-sm", "Dışa aktar");
+  exportButton.type = "button";
+  exportButton.id = "config-export";
+  exportButton.addEventListener("click", () => {
+    void exportConfigThroughDialog();
+  });
+  const importButton = h("button", "btn btn-ghost btn-sm", "İçe aktar");
+  importButton.type = "button";
+  importButton.id = "config-import";
+  importButton.disabled = state.agent.running;
+  importButton.title = state.agent.running
+    ? "Görev çalışırken yapılandırma içe aktarılamaz."
+    : "";
+  importButton.addEventListener("click", () => {
+    void importConfigThroughDialog();
+  });
+  backupRow.append(exportButton, importButton);
+  backupField.append(backupInfo, backupRow);
+  backupGroup.append(backupField);
+  if (configTransferNotice) {
+    backupGroup.append(
+      h(
+        "p",
+        `tab-note config-transfer-note ${
+          configTransferNotice.tone === "error" ? "integration-error" : "integration-ok"
+        }`,
+        configTransferNotice.text,
+      ),
+    );
+  }
+  panel.append(backupGroup);
+}
+
+async function exportConfigThroughDialog(): Promise<void> {
+  setSaveStatus("Dışa aktarma penceresi açılıyor…", null);
+  try {
+    const result = await skyfall.exportConfigFile();
+    if (result.ok) {
+      configTransferNotice = {
+        text: `${result.fileName} kaydedildi. API anahtarları ve kimlik bilgileri dışa aktarılmadı.`,
+        tone: "ok",
+      };
+      setSaveStatus("Yapılandırma dışa aktarıldı.", "ok");
+    } else if (result.canceled) {
+      setSaveStatus("Dışa aktarma iptal edildi.", null);
+    } else {
+      const message = result.errors?.[0] ?? "Yapılandırma dışa aktarılamadı.";
+      configTransferNotice = { text: message, tone: "error" };
+      setSaveStatus(message, "error");
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Yapılandırma dışa aktarılamadı.";
+    configTransferNotice = { text: message, tone: "error" };
+    setSaveStatus(message, "error");
+  } finally {
+    renderSettingsTab(true);
+  }
+}
+
+async function importConfigThroughDialog(): Promise<void> {
+  if (!state || state.agent.running) {
+    setSaveStatus("Görev çalışırken yapılandırma içe aktarılamaz.", "error");
+    return;
+  }
+  setSaveStatus("İçe aktarma penceresi açılıyor…", null);
+  try {
+    const result = await skyfall.importConfigFile();
+    if (result.ok) {
+      configTransferNotice = {
+        text: `${result.fileName} içe aktarıldı. Eksik alanlar varsayılanlarla tamamlandı; API anahtarları kasada kaldı.`,
+        tone: "ok",
+      };
+      applyState(result.state);
+      setSaveStatus("Yapılandırma içe aktarıldı.", "ok");
+    } else if (result.canceled) {
+      setSaveStatus("İçe aktarma iptal edildi.", null);
+    } else {
+      const message = result.errors?.[0] ?? "Yapılandırma içe aktarılamadı.";
+      configTransferNotice = { text: message, tone: "error" };
+      setSaveStatus(message, "error");
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Yapılandırma içe aktarılamadı.";
+    configTransferNotice = { text: message, tone: "error" };
+    setSaveStatus(message, "error");
+  } finally {
+    renderSettingsTab(true);
+  }
 }
 
 function capabilityShort(cap: ProviderCapabilityResult): string {
@@ -2024,7 +2433,7 @@ function buildProviderTab(panel: HTMLElement): void {
       });
   });
   capGroup.append(testBtn);
-  panel.append(capGroup);
+  if (canShowLevel("advanced")) panel.append(capGroup);
 
   addGroup(panel, "İZİNLER", [
     {
@@ -2044,10 +2453,11 @@ function buildProviderTab(panel: HTMLElement): void {
 
   addGroup(panel, "YEDEKLEME", [
     fLines("Yedek sağlayıcılar (sırayla)", "providers.fallback", {
+      level: "advanced",
       placeholder: "ollama\ndeepseek",
       help: "Aktif sağlayıcı ilk yanıt gelmeden başarısız olursa (ağ hatası, HTTP hatası, zaman aşımı) bu profiller sırayla denenir. Yalnızca yerel mod, izin, API anahtarı ve ağ listesi kurallarını geçen profiller kullanılabilir. Boşsa yedek denenmez.",
     }),
-  ]);
+  ], { level: "advanced" });
 
   const base = `providers.profiles.${active.id}`;
   const presetOptions: SelectOption[] = [
@@ -2068,26 +2478,32 @@ function buildProviderTab(panel: HTMLElement): void {
       { value: "direct", label: "Doğrudan HTTP" },
       { value: "gateway", label: "OpenCode gateway" },
     ], {
+      level: "advanced",
       help: "Doğrudan HTTP, sağlayıcıya Skyfall API anahtarıyla gider. OpenCode gateway, OpenCode'un kendi kimlik bilgilerini kullanır ve Skyfall kasasında anahtar istemez. Otomatik önce doğrudanı dener, ilk parça gelmeden hata olursa gateway'e düşer.",
     }),
     fSelect("Ön ayar", `${base}.preset`, presetOptions, {
+      level: "expert",
       help: "Profilin sağlayıcı ailesi; katalog eşlemesi ve varsayılan alanlar bu ön ayardan türetilir.",
     }),
     fText("Base URL", `${base}.baseUrl`, {
+      level: "advanced",
       help: "Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1 veya http://127.0.0.1:11434/v1",
     }),
     fText("Model", `${base}.model`, {
+      level: "advanced",
       help: "Katalogdaki sağlayıcılar için modeli yukarıdaki görüntü destekli model listesinden seçin. Bu alan yalnızca katalog dışı özel profiller içindir.",
     }),
     fToggle("Yerel uç nokta", `${base}.local`, {
+      level: "advanced",
       help: "Yalnızca loopback (127.0.0.1 / localhost) adresleri gerçekten yerel sayılır; uzak adres bulut kuralına tabidir.",
     }),
     fToggle("Görüntü (vision) desteği", `${base}.vision`, {
+      level: "advanced",
       help: "Katalogdan görüntü destekli model seçildiğinde otomatik açılır. Katalog dışı profillerde kapatılırsa planlayıcı yalnızca metin ve yerel algı durumunu kullanır.",
     }),
-    fNumber("Maks. çıktı token", `${base}.maxTokens`, { min: 64, max: 32768, step: 1 }),
-    fNumber("Sıcaklık", `${base}.temperature`, { min: 0, max: 2, step: 0.05 }),
-  ]);
+    fNumber("Maks. çıktı token", `${base}.maxTokens`, { level: "expert", min: 64, max: 32768, step: 1 }),
+    fNumber("Sıcaklık", `${base}.temperature`, { level: "expert", min: 0, max: 2, step: 0.05 }),
+  ], { level: "advanced" });
 
   if (active.blockers.length > 0) {
     const warn = h("section", "settings-group");
@@ -2114,9 +2530,10 @@ function buildCaptureTab(panel: HTMLElement): void {
         { value: "gdi", label: "GDI BitBlt (yedek)" },
         { value: "desktop_capturer", label: "Desktop Capturer (P1)" },
       ],
-      { help: "DXGI önerilir; kilit ekranı veya GPU kaybında GDI'ya düşer." },
+      { level: "advanced", help: "DXGI önerilir; kilit ekranı veya GPU kaybında GDI'ya düşer." },
     ),
     fNumber("Hedef FPS", "capture.targetFps", {
+      level: "advanced",
       min: 1,
       max: 120,
       step: 1,
@@ -2124,28 +2541,31 @@ function buildCaptureTab(panel: HTMLElement): void {
       help: "Yerel yakalama hedefi (P0 doğrulaması 60 FPS).",
     }),
     fNumber("Kare bütçesi", "capture.frameBudgetMs", {
+      level: "advanced",
       min: 1,
       max: 100,
       step: 1,
       unit: "ms",
       help: "16 ms = 60 FPS bütçesi.",
     }),
-    fNumber("Azami genişlik", "capture.maxWidth", { min: 160, max: 7680, step: 1, unit: "px" }),
-    fNumber("Azami yükseklik", "capture.maxHeight", { min: 120, max: 4320, step: 1, unit: "px" }),
-  ]);
+    fNumber("Azami genişlik", "capture.maxWidth", { level: "expert", min: 160, max: 7680, step: 1, unit: "px" }),
+    fNumber("Azami yükseklik", "capture.maxHeight", { level: "expert", min: 120, max: 4320, step: 1, unit: "px" }),
+  ], { level: "advanced" });
   addGroup(panel, "TAMPON VE KALİTE", [
-    fNumber("JPEG kalitesi", "capture.jpegQuality", { min: 10, max: 100, step: 1 }),
+    fNumber("JPEG kalitesi", "capture.jpegQuality", { level: "expert", min: 10, max: 100, step: 1 }),
     fNumber("Değişim eşiği", "capture.diffThreshold", {
+      level: "expert",
       min: 0,
       max: 1,
       step: 0.005,
       help: "İki kare arasındaki fark bu oranın altındaysa değişmemiş sayılır.",
     }),
-    fNumber("Halka tampon kare", "capture.ringBufferFrames", { min: 1, max: 240, step: 1 }),
+    fNumber("Halka tampon kare", "capture.ringBufferFrames", { level: "expert", min: 1, max: 240, step: 1 }),
     fToggle("Kareleri diske kaydet", "capture.saveFrames", {
+      level: "expert",
       help: "Varsayılan kapalı. Açılsa bile kayıt yalnızca açık rıza ile ve şifreli kasada yapılır (P1).",
     }),
-  ]);
+  ], { level: "expert" });
 }
 
 function buildVisionTab(panel: HTMLElement): void {
@@ -2155,27 +2575,30 @@ function buildVisionTab(panel: HTMLElement): void {
   );
   addGroup(panel, "HEDEFLER", [
     fToggle("Set-of-Mark hedef kimlikleri", "vision.somEnabled", {
+      level: "advanced",
       help: "Hedeflere e1, e2… kimlikleri atanır; tıklamalar taze karede yeniden doğrulanır.",
     }),
-    fNumber("Azami hedef sayısı", "vision.somMaxTargets", { min: 1, max: 500, step: 1 }),
-  ]);
+    fNumber("Azami hedef sayısı", "vision.somMaxTargets", { level: "expert", min: 1, max: 500, step: 1 }),
+  ], { level: "advanced" });
   addGroup(panel, "YEREL METİN TANIMA", [
     fToggle("OCR etkin", "vision.ocrEnabled", {
+      level: "advanced",
       help: "Windows OCR yerel çalışır; ekran görüntüsü diskine yazılmaz ve buluta gönderilmez.",
     }),
     fSelect("OCR arka ucu", "vision.ocrBackend", [
       { value: "off", label: "Kapalı" },
       { value: "windows", label: "Windows OCR (yerel)" },
       { value: "tesseract", label: "Tesseract (yerel · bağlı değil)" },
-    ]),
+    ], { level: "expert" }),
     fNumber("Analiz sıklığı", "vision.analyzeHz", {
+      level: "advanced",
       min: 0.1,
       max: 30,
       step: 0.1,
       unit: "Hz",
       help: "Bulut planlayıcı sıklığından bağımsız yerel görü analizi.",
     }),
-  ]);
+  ], { level: "advanced" });
   addNote(panel, "Güvenli alan (şifre) tespiti OCR'dan bağımsızdır; güvenli alan işaretlendiğinde yazma eylemleri yerel politikayla engellenir. OCR metni yalnızca hedef listesi ve ekran metnine eklenir; bulut sağlayıcıya çerçeve gönderilmez.");
 }
 
@@ -2210,7 +2633,7 @@ function buildVoiceTab(panel: HTMLElement): void {
     fText("Bas-konuş kısayolu", "voice.hotkey", {
       help: "Örn. Ctrl+Shift+Space (Electron hızlandırıcı biçimi).",
     }),
-    fText("Uyandırma kelimesi", "voice.wakeWord"),
+    fText("Uyandırma kelimesi", "voice.wakeWord", { level: "advanced" }),
     fSelect(
       "Konuşma tanıma",
       "voice.stt",
@@ -2220,10 +2643,12 @@ function buildVoiceTab(panel: HTMLElement): void {
         { value: "off", label: "Kapalı" },
       ],
       {
+        level: "advanced",
         help: "Yerel seçenek Windows'un kendi System.Speech tanıyıcısını kullanır; ses buluta gönderilmez.",
       },
     ),
     fText("Yerel Whisper modeli", "voice.localWhisperModel", {
+      level: "expert",
       help: "Ayrılmış ayar: yerel Whisper motoru eklendiğinde kullanılır (şu an System.Speech).",
     }),
   ]);
@@ -2251,6 +2676,7 @@ function buildAgentTab(panel: HTMLElement): void {
   addGroup(panel, "OTURUM", [
     fInfo("Etkin mod", `${MODE_INFO[state.config.agent.mode].label} — ${state.config.agent.mode}`),
     fNumber("Planlayıcı sıklığı", "agent.plannerHz", {
+      level: "advanced",
       min: 0.1,
       max: 10,
       step: 0.1,
@@ -2260,6 +2686,7 @@ function buildAgentTab(panel: HTMLElement): void {
     fNumber("Azami tur", "agent.maxTurns", { min: 1, max: 20, step: 1 }),
     fNumber("Görev başına azami adım", "agent.maxStepsPerTask", { min: 1, max: 200, step: 1 }),
     fNumber("Adım zaman aşımı", "agent.stepTimeoutMs", {
+      level: "advanced",
       min: 1000,
       max: 300000,
       step: 1000,
@@ -2274,6 +2701,7 @@ function buildAgentTab(panel: HTMLElement): void {
   ]);
   addGroup(panel, "DOĞRULAMA", [
     fToggle("Eylem sonrası doğrula", "agent.verifyAfterAction", {
+      level: "advanced",
       help: "Her eylemden sonra taze kare ve durum kontrolü (P1 algı hattıyla etkin).",
     }),
     fToggle("Geri alınamaz eylemleri onaylat", "agent.confirmIrreversible", {
@@ -2290,12 +2718,14 @@ function buildSafetyTab(panel: HTMLElement): void {
   addGroup(panel, "ACİL DURDURMA", [
     fInfo("Tetikleyici", "Esc ×2 (her uygulamada)"),
     fNumber("Basış sayısı", "safety.killSwitch.presses", {
+      level: "advanced",
       min: 1,
       max: 5,
       step: 1,
       help: "Yardımcının tekrar başlatılmasıyla etkinleşir.",
     }),
     fNumber("Zaman penceresi", "safety.killSwitch.windowMs", {
+      level: "advanced",
       min: 100,
       max: 3000,
       step: 50,
@@ -2307,6 +2737,7 @@ function buildSafetyTab(panel: HTMLElement): void {
       help: "Kilitli true: şifre alanlarında type/press/hotkey her zaman reddedilir.",
     }),
     fNumber("Onay zaman aşımı", "safety.approvalTimeoutMs", {
+      level: "advanced",
       min: 1000,
       max: 600000,
       step: 1000,
@@ -2319,6 +2750,7 @@ function buildSafetyTab(panel: HTMLElement): void {
     label: kind,
     help: `Yerleşik varsayılan: ${DEFAULT_RULES[kind]}`,
     type: "select" as const,
+    level: "expert" as const,
     options: [
       { value: "allow", label: "İzin ver" },
       { value: "ask", label: "Onay iste" },
@@ -2330,8 +2762,8 @@ function buildSafetyTab(panel: HTMLElement): void {
     },
     patch: (value: unknown) => buildPatch(`safety.rules.${kind}`, value),
   }));
-  addGroup(panel, "EYLEM KURALLARI", ruleFields);
-  addNote(panel, "Yıkıcı kısayollar (Alt+F4, Ctrl+Alt+Del vb.) politika 'izin ver' dese bile her zaman onay ister.");
+  addGroup(panel, "EYLEM KURALLARI", ruleFields, { level: "expert" });
+  addNote(panel, "Yıkıcı kısayollar (Alt+F4, Ctrl+Alt+Del vb.) politika 'izin ver' dese bile her zaman onay ister.", "expert");
 }
 
 function buildPrivacyTab(panel: HTMLElement): void {
@@ -2373,9 +2805,11 @@ function buildPrivacyTab(panel: HTMLElement): void {
     }),
     fToggle("Bulutla ses paylaş", "privacy.shareAudioWithCloud", { help: "Varsayılan kapalı." }),
     fToggle("Yazılan metni sakla", "privacy.storeTypedText", {
+      level: "advanced",
       help: "Kapalıyken yazılan metin yalnızca uzunluk olarak kaydedilir.",
     }),
     fToggle("Ekran görüntülerini sakla", "privacy.storeScreenshots", {
+      level: "advanced",
       help: "Kapalıyken kareler yalnızca RAM halka tamponunda tutulur.",
     }),
   ]);
@@ -2385,14 +2819,16 @@ function buildPrivacyTab(panel: HTMLElement): void {
       { value: "info", label: "info" },
       { value: "warn", label: "warn" },
       { value: "error", label: "error" },
-    ]),
+    ], { level: "advanced" }),
     fNumber("Günlük saklama", "privacy.logRetentionDays", {
+      level: "advanced",
       min: 1,
       max: 365,
       step: 1,
       unit: "gün",
     }),
     fNumber("Kare saklama", "privacy.frameRetentionSeconds", {
+      level: "expert",
       min: 0,
       max: 3600,
       step: 1,
@@ -2409,18 +2845,20 @@ function buildNetworkTab(panel: HTMLElement): void {
       { value: "system", label: "Sistem proxy'si" },
       { value: "none", label: "Proxy yok" },
       { value: "manual", label: "Elle" },
-    ]),
-    fText("Proxy URL", "network.proxyUrl", { placeholder: "http://127.0.0.1:7890" }),
-  ]);
+    ], { level: "advanced" }),
+    fText("Proxy URL", "network.proxyUrl", { level: "advanced", placeholder: "http://127.0.0.1:7890" }),
+  ], { level: "advanced" });
   addGroup(panel, "ÇIKIŞ İZİN LİSTESİ", [
     fToggle("Yalnızca izin verilen host'lara çıkış", "network.allowlistOnly", {
+      level: "advanced",
       help: "Kapalıyken bile sağlayıcı izni ve yerel politika geçerlidir.",
     }),
     fLines("İzinli host'lar (satır başına bir tane)", "network.allowedHosts", {
+      level: "expert",
       help: "Alt alan adları da eşleşir. Yerel sağlayıcılar için 127.0.0.1 ve localhost satırlarını koruyun.",
       placeholder: "opencode.ai\napi.deepseek.com\n127.0.0.1\nlocalhost",
     }),
-  ]);
+  ], { level: "advanced" });
 }
 
 function buildIntegrationsTab(panel: HTMLElement): void {
@@ -2432,21 +2870,27 @@ function buildIntegrationsTab(panel: HTMLElement): void {
   );
   addGroup(panel, "MCP SUNUCUSU", [
     fToggle("Yerel MCP köprüsü", "integrations.mcp.enabled", {
+      level: "advanced",
       help: "Yalnızca 127.0.0.1 üzerinde dinler; varsayılan kapalı.",
     }),
-    fNumber("Port", "integrations.mcp.port", { min: 1024, max: 65535, step: 1 }),
-    fInfo("Bağlama adresi", "127.0.0.1 (sabit)"),
-  ]);
+    fNumber("Port", "integrations.mcp.port", { level: "expert", min: 1024, max: 65535, step: 1 }),
+    { ...fInfo("Bağlama adresi", "127.0.0.1 (sabit)"), level: "advanced" as const },
+  ], { level: "advanced" });
   addGroup(panel, "CLI VE WEBHOOK", [
     fToggle("CLI köprüsü", "integrations.cli.enabled", {
+      level: "advanced",
       help: "Yerel komut satırı köprüsü (/v1/status, /v1/run, /v1/cancel); varsayılan kapalı.",
     }),
-    fToggle("Giden webhook'lar", "integrations.webhooks.enabled", { help: "Varsayılan kapalı." }),
+    fToggle("Giden webhook'lar", "integrations.webhooks.enabled", {
+      level: "advanced",
+      help: "Varsayılan kapalı.",
+    }),
     fLines("Webhook uç noktaları", "integrations.webhooks.endpoints", {
+      level: "expert",
       placeholder: "https://…",
       help: "Yalnızca webhook'lar etkinse ve izin listesi uygunsa çağrılır.",
     }),
-  ]);
+  ], { level: "advanced" });
 
   const statusGroup = h("section", "settings-group");
   statusGroup.append(h("div", "settings-group-title", "YEREL KÖPRÜ DURUMU"));
@@ -2491,7 +2935,7 @@ function buildIntegrationsTab(panel: HTMLElement): void {
       "Köprüyü açtığınızda 32 rastgele baytlık bearer token üretilir; kasa kullanılabiliyorsa DPAPI ile şifrelenmiş vault.bin içinde saklanır. Token'ı yalnızca güvendiğiniz yerel istemcilere verin.",
     ),
   );
-  panel.append(statusGroup);
+  if (canShowLevel("advanced")) panel.append(statusGroup);
 
   const tokenGroup = h("section", "settings-group");
   tokenGroup.append(h("div", "settings-group-title", "BEARER TOKEN · İSTEMCİ BAĞLANTISI"));
@@ -2570,7 +3014,7 @@ function buildIntegrationsTab(panel: HTMLElement): void {
       ),
     );
   }
-  panel.append(tokenGroup);
+  if (canShowLevel("advanced")) panel.append(tokenGroup);
 }
 
 async function revealIntegrationToken(): Promise<void> {
@@ -3302,42 +3746,49 @@ function buildPerformanceTab(panel: HTMLElement): void {
     fSelect("Yakalama önceliği", "performance.capturePriority", [
       { value: "normal", label: "Normal" },
       { value: "high", label: "Yüksek" },
-    ]),
+    ], { level: "advanced" }),
     fToggle("GPU kullan", "performance.useGpu", {
+      level: "advanced",
       help: "DXGI Desktop Duplication donanım yolunu tercih eder.",
     }),
     fNumber("Bütçe uyarı eşiği", "performance.budgetWarningMs", {
+      level: "expert",
       min: 1,
       max: 1000,
       step: 1,
       unit: "ms",
       help: "Aşıldığında geliştirici katmanında uyarı üretilir.",
     }),
-  ]);
+  ], { level: "advanced" });
 }
 
 function buildDeveloperTab(panel: HTMLElement): void {
   addIntro(panel, "Geliştirici ve tanılama seçenekleri. Replay bellek içi halka tamponu kullanır; kareler diske yazılmaz.");
   addGroup(panel, "TANILAMA", [
     fToggle("Geliştirici modu", "developer.devMode", {
+      level: "expert",
       help: "Ayrıntılı günlük ve DevTools erişimi (paketlenmiş sürümde sınırlı).",
     }),
     fToggle("Durum katmanı gösterimi", "developer.showOverlay", {
+      level: "expert",
       help: "Hedef kutuları ve kare süresi katmanı (P1 algı hattıyla).",
     }),
     fToggle("Halka tampon tekrar oynatma", "developer.replay.enabled", {
+      level: "expert",
       help: "Yalnızca RAM'de son kareleri tutar (P1).",
     }),
     fNumber("Azami tekrar süresi", "developer.replay.maxSeconds", {
+      level: "expert",
       min: 1,
       max: 300,
       step: 1,
       unit: "sn",
     }),
     fToggle("Açılışta yakalama ölçümü", "developer.benchOnStart", {
+      level: "expert",
       help: "Yardımcı açılır açılmaz kısa FPS ölçümü çalıştırır.",
     }),
-  ]);
+  ], { level: "expert" });
 }
 
 /* ---------- Wiring ---------- */
@@ -3898,6 +4349,33 @@ function wireEvents(): void {
   settingsClose.addEventListener("click", closeSettings);
   settingsBackdrop.addEventListener("click", closeSettings);
 
+  settingsLevelSwitch.addEventListener("click", (event) => {
+    const target = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>(
+      "[data-config-level]",
+    );
+    if (!target || !settingsLevelSwitch.contains(target)) return;
+    const level = target.dataset.configLevel;
+    if (!isConfigLevel(level) || level === currentConfigLevel()) return;
+    void savePatch({ general: { configLevel: level } });
+  });
+  settingsSearchInput.addEventListener("input", () => {
+    settingsSearch = settingsSearchInput.value;
+    settingsSearchClear.hidden = settingsSearch.length === 0;
+    renderSettingsTab(true, true);
+  });
+  settingsSearchInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || (!settingsSearch && !settingsSearchInput.value)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    clearSettingsSearch();
+    renderSettingsTab(true, true);
+  });
+  settingsSearchClear.addEventListener("click", () => {
+    clearSettingsSearch();
+    renderSettingsTab(true, true);
+    settingsSearchInput.focus();
+  });
+
   statusButton.addEventListener("click", () => {
     if (statusSheet.hidden) openStatusSheet();
     else closeStatusSheet();
@@ -4001,6 +4479,16 @@ function wireEvents(): void {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      event.key.toLowerCase() === "f" &&
+      !settingsDrawer.hidden
+    ) {
+      event.preventDefault();
+      settingsSearchInput.focus();
+      settingsSearchInput.select();
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       if (onboardingVisible()) return;
       event.preventDefault();

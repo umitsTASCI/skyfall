@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createDefaultConfig, mergeConfig } from "../src/config/schema.ts";
 import { FileSecretVault, type VaultCipher } from "../src/config/vault.ts";
-import { AgentHost, type ProviderFactoryInput } from "../src/desktop/host.ts";
+import { AgentHost, MAX_CONFIG_IMPORT_BYTES, type ProviderFactoryInput } from "../src/desktop/host.ts";
 import {
   canSendFramesToProvider,
   getProviderBlockers,
@@ -372,6 +372,118 @@ test("host: config updates validate, persist and reject unsafe values", () => {
 
   const unknown = host.updateConfig({ agent: { mode: "warp" } });
   assert.equal(unknown.ok, false);
+  host.dispose();
+});
+
+test("host: config export redacts credentials and import validates atomically", async () => {
+  const configPath = testConfigPath();
+  const host = new AgentHost({ configPath, helper: null });
+  assert.equal(JSON.parse(host.exportConfigText()).general.configLevel, "basic");
+
+  const secret = "sk-host-import-secret-xyz";
+  await host.setApiKey("opencode-zen", secret);
+  const changed = host.updateConfig({
+    general: { configLevel: "advanced", language: "en" },
+    network: { proxyMode: "manual", proxyUrl: "http://proxyuser:proxypass@proxy.local:8080" },
+  });
+  assert.equal(changed.ok, true);
+
+  const exported = host.exportConfigText();
+  assert.equal(exported.includes(secret), false);
+  assert.equal(exported.includes("proxyuser"), false);
+  assert.equal(exported.includes("proxypass"), false);
+  assert.equal(/"apiKey"\s*:/i.test(exported), false);
+  const exportedDoc = JSON.parse(exported);
+  assert.equal(exportedDoc.general.configLevel, "advanced");
+  assert.ok(exportedDoc.network.proxyUrl.includes("proxy.local"));
+  assert.ok(exportedDoc.network.proxyUrl.includes("redacted"));
+  // Exporting never mutates the live config credentials.
+  assert.equal(host.getState().config.network.proxyUrl.includes("proxypass"), true);
+
+  const imported = host.importConfigText(
+    JSON.stringify({
+      version: 1,
+      general: { configLevel: "expert", language: "tr" },
+      capture: { targetFps: 30 },
+    }),
+  );
+  assert.equal(imported.ok, true);
+  if (imported.ok) {
+    assert.equal(imported.state.config.general.configLevel, "expert");
+    assert.equal(imported.state.config.capture.targetFps, 30);
+    assert.equal(
+      imported.state.config.capture.jpegQuality,
+      createDefaultConfig().capture.jpegQuality,
+    );
+    assert.equal(imported.state.config.network.proxyUrl, createDefaultConfig().network.proxyUrl);
+    // API keys stay in the vault and are never imported or erased by config files.
+    assert.equal(
+      imported.state.providers.find((provider) => provider.id === "opencode-zen")
+        ?.apiKeyConfigured,
+      true,
+    );
+  }
+  const stored = readFileSync(configPath, "utf8");
+  assert.equal(stored.includes(secret), false);
+  assert.equal(JSON.parse(stored).capture.targetFps, 30);
+
+  const bomImported = host.importConfigText(
+    `\uFEFF${JSON.stringify({ general: { language: "tr", configLevel: "advanced" } })}`,
+  );
+  assert.equal(bomImported.ok, true);
+  if (bomImported.ok) assert.equal(bomImported.state.config.general.configLevel, "advanced");
+
+  const before = host.exportConfigText();
+  const storedBeforeInvalid = readFileSync(configPath, "utf8");
+  const invalidCases: unknown[] = [
+    JSON.stringify({ privacy: { telemetry: true } }),
+    JSON.stringify({ safety: { blockSecureFields: false } }),
+    JSON.stringify({ general: { configLevel: "turbo" } }),
+    JSON.stringify({ unknown: true }),
+    "{not json",
+    42,
+    "x".repeat(MAX_CONFIG_IMPORT_BYTES + 1),
+  ];
+  for (const candidate of invalidCases) {
+    const result = host.importConfigText(candidate);
+    assert.equal(result.ok, false);
+  }
+  assert.equal(host.exportConfigText(), before);
+  assert.equal(readFileSync(configPath, "utf8"), storedBeforeInvalid);
+  host.dispose();
+});
+
+test("host: config import is rejected while a task is running", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory(
+      '{"action":"launch_app","name":"notepad"}\n{"action":"done","message":"opened"}\n',
+    ),
+  });
+  host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("open notepad"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "approval_request"));
+
+  const rejected = host.importConfigText(JSON.stringify({ general: { language: "en" } }));
+  assert.equal(rejected.ok, false);
+  assert.ok(rejected.ok === false && rejected.errors[0]?.includes("running"));
+
+  const request = events.find((event) => event.type === "approval_request");
+  assert.ok(request && request.type === "approval_request");
+  host.approve(request.requestId, false);
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  await waitFor(() => host.getState().agent.running === false);
+
+  // Once the task ends, the same import succeeds.
+  const after = host.importConfigText(JSON.stringify({ general: { language: "en" } }));
+  assert.equal(after.ok, true);
   host.dispose();
 });
 

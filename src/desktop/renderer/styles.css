@@ -1125,6 +1125,118 @@ button:focus-visible,
   user-select: text;
 }
 
+/* Settings search and config levels */
+
+.drawer-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px 10px 22px;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-search {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.settings-search-icon {
+  position: absolute;
+  left: 10px;
+  width: 14px;
+  height: 14px;
+  color: var(--dim);
+  pointer-events: none;
+}
+
+.settings-search-input {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 30px 0 31px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--field);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.settings-search-input::placeholder {
+  color: var(--dim);
+}
+
+.settings-search-input::-webkit-search-decoration,
+.settings-search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  display: none;
+}
+
+.settings-search-input:focus {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.settings-search-clear {
+  position: absolute;
+  right: 5px;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.settings-search-clear:hover {
+  background: var(--surface-hi);
+  color: var(--text);
+}
+
+.level-switch {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.level-switch button {
+  border: 0;
+  border-radius: 7px;
+  padding: 5px 9px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+
+.level-switch button:hover {
+  color: var(--text);
+}
+
+.level-switch button[aria-pressed="true"] {
+  background: var(--surface-hi);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
 .drawer-body {
   flex: 1;
   min-height: 0;
@@ -1158,6 +1270,45 @@ button:focus-visible,
 
 .settings-tab .idx {
   display: none;
+}
+
+.settings-tab-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-tab.tab-locked {
+  color: var(--dim);
+}
+
+.tab-level-tag {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--dim);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.tab-hit-count {
+  flex: none;
+  min-width: 16px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 9px;
+  font-weight: 650;
+  text-align: center;
+}
+
+.settings-tab.has-search-hits:not([aria-selected="true"]) {
+  color: var(--text);
 }
 
 .settings-tab:hover {
@@ -1210,6 +1361,144 @@ button:focus-visible,
   overflow: hidden;
 }
 
+.settings-group > .config-transfer-note {
+  margin: 0 14px 12px;
+  white-space: pre-line;
+}
+
+/* Config levels and search results */
+
+.level-gate {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 22px 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.level-gate-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.level-gate-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.settings-results {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.search-summary {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.search-result-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.search-result-tab-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.search-result-tab-head:hover {
+  background: var(--surface-hi);
+  border-color: var(--line-strong);
+}
+
+.search-result-tab-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-result-tab-count {
+  flex: none;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.search-result-tab-level {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+}
+
+.search-result-tab-go {
+  margin-left: auto;
+  flex: none;
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 550;
+}
+
+.search-results .settings-group {
+  border-radius: 11px;
+}
+
+.search-results .field.search-hit {
+  background: var(--accent-soft);
+}
+
+.search-results .settings-group.search-group-hit > .settings-group-title {
+  color: var(--accent);
+}
+
+.search-empty {
+  align-items: flex-start;
+  gap: 8px;
+  padding: 20px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.search-empty-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.search-empty-help {
+  margin: 0 0 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
 .settings-group-title {
   padding: 11px 14px 6px;
   font-size: 10.5px;
@@ -1239,6 +1528,24 @@ button:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.field-level-tag {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--dim);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
 }
 
 .field-label {
@@ -2354,5 +2661,9 @@ textarea.inp {
 
   .settings-panel {
     padding: 16px 18px 26px;
+  }
+
+  .drawer-tools {
+    padding: 9px 12px 9px 16px;
   }
 }

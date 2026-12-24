@@ -165,6 +165,29 @@
           </div>
           <button id="settings-close" class="icon-btn" type="button" aria-label="Ayarları kapat">✕</button>
         </header>
+        <div class="drawer-tools">
+          <div class="settings-search">
+            <svg class="settings-search-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <circle cx="7" cy="7" r="4.2"></circle>
+              <path d="M10.2 10.2 13.6 13.6"></path>
+            </svg>
+            <input
+              id="settings-search"
+              class="settings-search-input"
+              type="search"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Ayarlarda ara…"
+              aria-label="Ayarlarda ara"
+            />
+            <button id="settings-search-clear" class="settings-search-clear" type="button" aria-label="Aramayı temizle" hidden>✕</button>
+          </div>
+          <div id="settings-level-switch" class="level-switch" role="group" aria-label="Ayar düzeyi">
+            <button type="button" data-config-level="basic" aria-pressed="true">Temel</button>
+            <button type="button" data-config-level="advanced" aria-pressed="false">Gelişmiş</button>
+            <button type="button" data-config-level="expert" aria-pressed="false">Uzman</button>
+          </div>
+        </div>
         <div class="drawer-body">
           <nav id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Ayar bölümleri"></nav>
           <div id="settings-panel" class="settings-panel" role="tabpanel"></div>

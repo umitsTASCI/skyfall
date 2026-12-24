@@ -83,6 +83,13 @@ function normalizeRawConfig(raw: unknown): unknown {
   return next;
 }
 
+// Accepts config-shaped JSON from disk or an imported backup, fills fields
+// introduced after it was written from defaults, then applies strict schema
+// validation (including the privacy and secure-field hard locks).
+export function coerceConfig(raw: unknown): SkyfallConfig {
+  return mergeConfig(createDefaultConfig(), normalizeRawConfig(raw));
+}
+
 export function loadConfig(path = defaultConfigPath()): SkyfallConfig {
   if (!existsSync(path)) return createDefaultConfig();
   let raw: unknown;
@@ -93,7 +100,7 @@ export function loadConfig(path = defaultConfigPath()): SkyfallConfig {
       `config.json: could not parse JSON (${error instanceof Error ? error.message : "unknown error"})`,
     ]);
   }
-  return mergeConfig(createDefaultConfig(), normalizeRawConfig(raw));
+  return coerceConfig(raw);
 }
 
 export function saveConfig(config: SkyfallConfig, path = defaultConfigPath()): void {

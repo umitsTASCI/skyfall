@@ -23,10 +23,12 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > push-to-talk mic button and global shortcut, optional wake-word gating, and
 > automatic spoken replies) are implemented. The Electron shell (floating
 > console, a separate Skydive-style command palette with a blurred in-window
-> backdrop and a 12-tab settings drawer), `AgentHost` runtime, policy/safety
-> gate, OpenAI-compatible provider adapter, core protocol/state/session loop and
-> the native Windows helper (DXGI/GDI capture, SendInput, Esc×2 kill switch) are
-> covered by 214 passing tests; the Electron smoke test passes. The Windows
+> backdrop and a 12-tab settings drawer with Basic/Advanced/Expert levels,
+> global settings search and JSON config backup/restore), `AgentHost` runtime,
+> policy/safety gate, OpenAI-compatible provider adapter, core
+> protocol/state/session loop and the native Windows helper (DXGI/GDI capture,
+> SendInput, Esc×2 kill switch) are covered by 222 passing tests; the Electron
+> smoke test passes. The Windows
 > shell also has a working system tray (close-to-tray, Show/Hide/Quit menu) and
 > start-on-login / start-minimized wiring. The eval harness
 > covers 40 tile clicks, 22 reflex commands (each verified provider-free with
@@ -79,7 +81,7 @@ stays in memory for the session and the UI says so.
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (214 tests) |
+| `npm test` | Runs all Node tests (222 tests) |
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |
@@ -93,7 +95,10 @@ path, so it never injects input or touches the user's
 onboarding overlay, walks all five wizard steps, skips the wizard, requires
 `general.onboardingComplete === true`, and checks that the palette opens as its
 own surface with the current command prefilled (`Mail app — Open`) and closes
-cleanly.
+cleanly. The smoke run also verifies the config UX: three level buttons with
+Basic active, a `token` search that finds results across all levels and marks
+hit tabs, clearing the search, and the export/import buttons on the General
+tab.
 
 ## Desktop shell
 
@@ -142,6 +147,25 @@ cleanly.
   `gateway`, the detected provider preset, base URL, model, locality, vision,
   token and temperature fields. Profiles without a catalog entry remain
   selectable as custom profiles.
+- **Config UX levels, search and backup:** `general.configLevel` selects
+  `basic` (Temel, default), `advanced` (Gelişmiş) or `expert` (Uzman). All 12
+  tabs stay visible in the sidebar: tabs above the active level show a calm gate
+  with a one-click upgrade button, and individual advanced/expert fields are
+  hidden and tagged inside mixed groups. Basic keeps General, Providers, Voice,
+  Agent, Safety and Privacy accessible; Capture, Vision, Network, Integrations
+  and Performance unlock at Advanced, and Developer plus per-action safety rules
+  and developer diagnostics unlock at Expert. The settings toolbar has a global
+  search field (`Ctrl+F` while the drawer is open, `Esc` or × to clear) that
+  folds Turkish casing and diacritics, requires every whitespace token to match
+  labels, help text or group titles across every level, groups hits by tab with
+  counts and lets a Basic user edit any matched field directly (with a jump
+  button to its tab). General → **YEDEKLEME VE TAŞIMA** exports and imports
+  JSON through native dialogs over sender-checked IPC: exports omit API keys
+  (they stay in the vault/session) and mask proxy URL credentials; imports are
+  capped at 1 MB, validated atomically, fill missing fields from defaults, keep
+  zero-telemetry and secure-field hard locks, are rejected while a task runs,
+  and never touch the API-key vault. A successful import reapplies shell
+  preferences (tray, startup, minimized).
 - **Onboarding wizard:** fresh configs (`general.onboardingComplete === false`)
   show a five-step overlay: welcome/data-flow summary, privacy toggles
   (local-only mode), guided provider step (catalog providers with flags, cloud
@@ -291,8 +315,8 @@ src/
   core/executor.ts             Executor interface (dry-run native execution)
   capture/ring-buffer.ts       In-memory frame ring buffer
   perception/worker.ts         Live capture loop, change tracking and target scans
-  config/schema.ts             Typed settings schema, defaults, validation
-  config/store.ts              Atomic JSON config load/save (user profile dir)
+  config/schema.ts             Typed settings schema, defaults, validation, export sanitization
+  config/store.ts              Atomic JSON load/save with legacy/default coercion
   config/vault.ts              Encrypted per-provider API key vault (DPAPI)
   providers/                   OpenAI-compatible adapter, OpenCode discovery/CLI, gateway + auto transport, capability probe, fallback, prompt
   native/helper-client.ts      Stdio JSON-lines helper client
@@ -311,11 +335,12 @@ src/
   desktop/shell-prefs.ts       Pure tray/close/startup/login-item decisions
   desktop/assets/              Tray icon (SVG source + 16/32 px PNGs)
   desktop/renderer/            Single-page console + 12-tab settings UI
+  desktop/renderer/config-ux.ts  Pure config level and search rules
   evals/                       Scripted eval harness and CLI
 native/Skyfall.Helper/         C# native helper (DXGI/GDI capture, input, hook)
 scripts/copy-assets.mjs        Copies renderer assets into dist/
 scripts/smoke-electron.mjs     Hidden Electron smoke harness
-test/                          Node test runner tests (214)
+test/                          Node test runner tests (222)
 NOTICE.md                      Third-party attribution (Freefall, MIT)
 ```
 
@@ -619,8 +644,7 @@ test exercises the overlay before capturing the main window.
 ## Not yet implemented (next milestones)
 
 - Local Whisper model backend for STT (current local option is Windows
-  System.Speech), provider STT, per-app profiles and config UX levels
-  (Basic/Advanced/Expert, search, import/export).
+  System.Speech), provider STT and per-app profiles.
 - Installer/signing, CI egress tests and additional usability polish.
 
 ## Attribution

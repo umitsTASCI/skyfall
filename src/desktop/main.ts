@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   globalShortcut,
   ipcMain,
   Menu,
@@ -13,14 +14,20 @@ import {
 } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultConfigPath } from "../config/store.ts";
 import { FileSecretVault, type VaultCipher } from "../config/vault.ts";
-import type { AgentEventView, HostChannel, HostState } from "./bridge.ts";
-import { AgentHost } from "./host.ts";
+import type {
+  AgentEventView,
+  ConfigFileExportResult,
+  ConfigFileImportResult,
+  HostChannel,
+  HostState,
+} from "./bridge.ts";
+import { AgentHost, MAX_CONFIG_IMPORT_BYTES } from "./host.ts";
 import {
   loginItemLaunch,
   shouldHideWindowOnClose,
@@ -384,6 +391,54 @@ function registerIpc(): void {
     if (result.ok) applyShellPreferences(result.state);
     return result;
   });
+  ipcMain.handle("skyfall:export-config-file", async (event): Promise<ConfigFileExportResult> => {
+    assertSender(event);
+    if (!host || !mainWindow) return { ok: false, errors: ["Host not ready."] };
+    try {
+      const picked = await dialog.showSaveDialog(mainWindow, {
+        title: "Skyfall yapılandırmasını dışa aktar",
+        defaultPath: "skyfall-config.json",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+        properties: ["createDirectory", "showOverwriteConfirmation"],
+      });
+      if (picked.canceled || !picked.filePath) return { ok: false, canceled: true };
+      await writeFile(picked.filePath, host.exportConfigText(), "utf8");
+      return { ok: true, fileName: basename(picked.filePath) };
+    } catch (error) {
+      return {
+        ok: false,
+        errors: [error instanceof Error ? error.message : "Config could not be exported."],
+      };
+    }
+  });
+  ipcMain.handle("skyfall:import-config-file", async (event): Promise<ConfigFileImportResult> => {
+    assertSender(event);
+    if (!host || !mainWindow) return { ok: false, errors: ["Host not ready."] };
+    try {
+      const picked = await dialog.showOpenDialog(mainWindow, {
+        title: "Skyfall yapılandırmasını içe aktar",
+        properties: ["openFile"],
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      const filePath = picked.filePaths[0];
+      if (picked.canceled || !filePath) return { ok: false, canceled: true };
+      const info = await stat(filePath);
+      if (!info.isFile()) return { ok: false, errors: ["Selected path is not a file."] };
+      if (info.size > MAX_CONFIG_IMPORT_BYTES) {
+        return { ok: false, errors: ["Config file is too large (maximum 1 MB)."] };
+      }
+      const text = await readFile(filePath, "utf8");
+      const result = host.importConfigText(text);
+      if (!result.ok) return result;
+      applyShellPreferences(result.state);
+      return { ok: true, state: result.state, fileName: basename(filePath) };
+    } catch (error) {
+      return {
+        ok: false,
+        errors: [error instanceof Error ? error.message : "Config could not be imported."],
+      };
+    }
+  });
   ipcMain.handle("skyfall:set-api-key", async (event, providerId: unknown, key: unknown) => {
     assertSender(event);
     if (!host) return { ok: false, errors: ["Host not ready."] };
@@ -690,6 +745,7 @@ async function finishSmoke(): Promise<void> {
   }
   let bridgeOk = false;
   let paletteOk = false;
+  let configUxOk = false;
   let tabCount = 0;
   let title = "";
   try {
@@ -709,6 +765,36 @@ async function finishSmoke(): Promise<void> {
       tabCount = info.tabs;
       title = info.title;
       await captureSettingsShots();
+      const ux = (await win.webContents.executeJavaScript(
+        `(() => {
+          const search = document.getElementById('settings-search');
+          const clear = document.getElementById('settings-search-clear');
+          const levelButtons = [...document.querySelectorAll('#settings-level-switch [data-config-level]')];
+          const basicPressed = levelButtons.find((b) => b.dataset.configLevel === 'basic')?.getAttribute('aria-pressed') === 'true';
+          if (!search || !clear) return { ok: false };
+          search.value = 'token';
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+          const results = document.querySelector('#settings-panel .settings-results');
+          const resultGroups = results ? results.querySelectorAll('.settings-group').length : 0;
+          const resultText = results ? results.textContent || '' : '';
+          const hitTabs = document.querySelectorAll('[data-settings-tab].has-search-hits').length;
+          const emptyResult = !!document.querySelector('#settings-panel .search-empty');
+          clear.click();
+          const resultsCleared = !document.querySelector('#settings-panel .settings-results');
+          document.querySelector('[data-settings-tab="general"]')?.click();
+          const backupButtons = !!document.getElementById('config-export') && !!document.getElementById('config-import');
+          return {
+            ok: levelButtons.length === 3 && basicPressed && resultGroups > 0 && resultText.toLowerCase().includes('token') && hitTabs > 0 && !emptyResult && resultsCleared && backupButtons,
+            levelButtons: levelButtons.length,
+            resultGroups,
+            hitTabs,
+            resultsCleared,
+            backupButtons,
+            basicPressed,
+          };
+        })()`,
+      )) as { ok: boolean };
+      configUxOk = ux.ok === true;
       // Close settings and verify the separate Skydive-style command palette surface.
       await win.webContents.executeJavaScript(
         "(() => { document.getElementById('settings-button')?.click(); return true; })()",
@@ -750,6 +836,7 @@ async function finishSmoke(): Promise<void> {
     onboardingOk,
     bridgeOk,
     paletteOk,
+    configUxOk,
     tabCount,
     title,
     vaultOk,
@@ -761,6 +848,7 @@ async function finishSmoke(): Promise<void> {
     onboardingOk &&
     bridgeOk &&
     paletteOk &&
+    configUxOk &&
     tabCount >= 10 &&
     rendererErrors.length === 0 &&
     base.configLoadError === null &&

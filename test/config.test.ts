@@ -11,7 +11,7 @@ import {
   validateConfig,
   type SkyfallConfig,
 } from "../src/config/schema.ts";
-import { loadConfig, saveConfig, updateConfig } from "../src/config/store.ts";
+import { coerceConfig, loadConfig, saveConfig, updateConfig } from "../src/config/store.ts";
 
 test("default config is valid and privacy-safe", () => {
   const config = createDefaultConfig();
@@ -28,6 +28,7 @@ test("default config is valid and privacy-safe", () => {
   assert.equal(config.safety.blockSecureFields, true);
   assert.equal(config.agent.mode, "dry_run");
   assert.equal(config.agent.stepTimeoutMs, 90000);
+  assert.equal(config.general.configLevel, "basic");
   assert.equal(config.integrations.mcp.enabled, false);
   assert.equal(config.integrations.cli.enabled, false);
   assert.equal(config.integrations.webhooks.enabled, false);
@@ -129,6 +130,13 @@ test("export strips proxy URL credentials and never adds secrets", () => {
   assert.equal(config.network.proxyUrl.includes("proxypass"), true);
   const text = JSON.stringify(exported);
   assert.equal(/"api[_-]?key"|"secret"|"password"|"authToken"|"accessToken"/i.test(text), false);
+
+  // Malformed URLs still cannot leak embedded credentials on export.
+  config.network.proxyUrl = "http://proxyuser:proxypass@invalid host:8080/path";
+  const malformed = exportConfig(config);
+  assert.equal(malformed.network.proxyUrl.includes("proxyuser"), false);
+  assert.equal(malformed.network.proxyUrl.includes("proxypass"), false);
+  assert.ok(malformed.network.proxyUrl.includes("[redacted]@invalid host:8080/path"));
 });
 
 test("loadConfig rejects corrupt files instead of overwriting them", () => {
@@ -195,6 +203,7 @@ test("loadConfig migrates legacy provider profiles without transport/preset", ()
   assert.equal(loaded.providers.active, "opencode-zen");
   assert.deepEqual(loaded.providers.fallback, ["ollama"]);
   assert.equal(loaded.privacy.providerConsent["opencode-zen"], true);
+  assert.equal(loaded.general.configLevel, "basic");
 });
 
 test("loadConfig gives unknown legacy profiles neutral defaults and resets invalid transports", () => {
@@ -278,4 +287,47 @@ test("loadConfig still rejects an invalid transport on an unknown preset", () =>
   };
   writeFileSync(path, JSON.stringify(legacy), "utf8");
   assert.throws(() => loadConfig(path), ConfigError);
+});
+
+test("general.configLevel defaults to basic, accepts levels and rejects unknown values", () => {
+  const base = createDefaultConfig();
+  assert.equal(base.general.configLevel, "basic");
+  for (const level of ["basic", "advanced", "expert"] as const) {
+    const merged = mergeConfig(base, { general: { configLevel: level } });
+    assert.equal(merged.general.configLevel, level);
+    const direct = structuredClone(base);
+    direct.general.configLevel = level;
+    assert.equal(validateConfig(direct).ok, true);
+  }
+  const bad = structuredClone(base) as unknown as { general: Record<string, unknown> };
+  bad.general.configLevel = "turbo";
+  assert.equal(validateConfig(bad).ok, false);
+  assert.throws(() => mergeConfig(base, { general: { configLevel: "turbo" } }), ConfigError);
+});
+
+test("coerceConfig fills missing fields, preserves legacy values and enforces hard locks", () => {
+  const defaults = createDefaultConfig();
+  const migrated = coerceConfig({
+    version: 1,
+    general: { language: "en" },
+    capture: { targetFps: 30 },
+    network: { proxyUrl: "http://127.0.0.1:7890" },
+  });
+  assert.equal(migrated.general.language, "en");
+  assert.equal(migrated.general.configLevel, "basic");
+  assert.equal(migrated.capture.targetFps, 30);
+  assert.equal(migrated.capture.jpegQuality, defaults.capture.jpegQuality);
+  assert.equal(migrated.network.proxyUrl, "http://127.0.0.1:7890");
+  assert.equal(migrated.providers.active, defaults.providers.active);
+  assert.equal(migrated.privacy.telemetry, false);
+  assert.equal(migrated.privacy.crashReports, false);
+  assert.equal(migrated.safety.blockSecureFields, true);
+
+  assert.throws(() => coerceConfig({ privacy: { telemetry: true } }), ConfigError);
+  assert.throws(() => coerceConfig({ privacy: { crashReports: true } }), ConfigError);
+  assert.throws(() => coerceConfig({ safety: { blockSecureFields: false } }), ConfigError);
+  assert.throws(() => coerceConfig({ general: { configLevel: "turbo" } }), ConfigError);
+  assert.throws(() => coerceConfig({ unknown: true }), ConfigError);
+  assert.throws(() => coerceConfig(null), ConfigError);
+  assert.throws(() => coerceConfig([]), ConfigError);
 });

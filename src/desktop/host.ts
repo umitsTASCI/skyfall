@@ -2,12 +2,18 @@ import {
   AGENT_MODES,
   ConfigError,
   createDefaultConfig,
+  exportConfig,
   mergeConfig,
   type ProviderProfile,
   type ProviderTransport,
   type SkyfallConfig,
 } from "../config/schema.ts";
-import { defaultConfigPath, loadConfig, saveConfig } from "../config/store.ts";
+import {
+  coerceConfig,
+  defaultConfigPath,
+  loadConfig,
+  saveConfig,
+} from "../config/store.ts";
 import type { SecretVault } from "../config/vault.ts";
 import { randomBytes } from "node:crypto";
 import { SafetyGate } from "../core/safety.ts";
@@ -96,6 +102,9 @@ import {
   providerRequiresKey,
   type RunBlocker,
 } from "./policy.ts";
+
+// Import cap shared by the host validator and the native file picker in main.
+export const MAX_CONFIG_IMPORT_BYTES = 1024 * 1024;
 
 export interface ProviderFactoryInput {
   id: string;
@@ -394,23 +403,67 @@ export class AgentHost {
     try {
       const previous = this.config;
       const next = mergeConfig(previous, patch);
-      saveConfig(next, this.configPath);
-      this.config = next;
-      this.invalidateChangedCapabilities(previous, next);
-      this.syncVoiceOnConfigChange(previous, next);
-      this.configLoadError = undefined;
-      // Integration servers start/stop asynchronously; state events report the
-      // bound port or a bind error once the transition settles.
-      void this.queueIntegrationSync();
-      const state = this.buildState();
-      this.emit("skyfall:state", state);
+      const state = this.persistConfig(previous, next);
       return { ok: true, state };
     } catch (error) {
-      if (error instanceof ConfigError) return { ok: false, errors: error.errors };
-      return {
-        ok: false,
-        errors: [error instanceof Error ? error.message : "Could not save config."],
-      };
+      return this.configErrorResult(error, "Could not save config.");
+    }
+  }
+
+  private configErrorResult(error: unknown, fallback: string): { ok: false; errors: string[] } {
+    if (error instanceof ConfigError) return { ok: false, errors: error.errors };
+    return {
+      ok: false,
+      errors: [error instanceof Error ? error.message : fallback],
+    };
+  }
+
+  private persistConfig(previous: SkyfallConfig, next: SkyfallConfig): HostState {
+    saveConfig(next, this.configPath);
+    this.config = next;
+    this.invalidateChangedCapabilities(previous, next);
+    this.syncVoiceOnConfigChange(previous, next);
+    this.configLoadError = undefined;
+    // Integration servers start/stop asynchronously; state events report the
+    // bound port or a bind error once the transition settles.
+    void this.queueIntegrationSync();
+    const state = this.buildState();
+    this.emit("skyfall:state", state);
+    return state;
+  }
+
+  // Exported JSON is the validated config with proxy URL credentials masked.
+  // API keys never live in config (they stay in the DPAPI vault or session).
+  exportConfigText(): string {
+    return `${JSON.stringify(exportConfig(this.config), null, 2)}\n`;
+  }
+
+  // Imports a complete config document atomically. Missing fields introduced
+  // in newer versions are filled from defaults, and strict validation still
+  // enforces zero telemetry and the secure-field write lock.
+  importConfigText(text: unknown): ConfigUpdateResult {
+    if (this.running) {
+      return { ok: false, errors: ["Cannot import config while a task is running."] };
+    }
+    if (typeof text !== "string") {
+      return { ok: false, errors: ["Config file must be text."] };
+    }
+    if (text.length > MAX_CONFIG_IMPORT_BYTES) {
+      return { ok: false, errors: ["Config file is too large (maximum 1 MB)."] };
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+    } catch {
+      return { ok: false, errors: ["Config file is not valid JSON."] };
+    }
+    try {
+      const previous = this.config;
+      const next = coerceConfig(raw);
+      const state = this.persistConfig(previous, next);
+      return { ok: true, state };
+    } catch (error) {
+      return this.configErrorResult(error, "Could not import config.");
     }
   }
 
@@ -571,22 +624,11 @@ export class AgentHost {
 
   private commitConfig(next: SkyfallConfig): ConfigUpdateResult {
     try {
-      saveConfig(next, this.configPath);
+      const state = this.persistConfig(this.config, next);
+      return { ok: true, state };
     } catch (error) {
-      return {
-        ok: false,
-        errors: [error instanceof Error ? error.message : "Could not save config."],
-      };
+      return this.configErrorResult(error, "Could not save config.");
     }
-    const previous = this.config;
-    this.config = next;
-    this.invalidateChangedCapabilities(previous, next);
-    this.syncVoiceOnConfigChange(previous, next);
-    this.configLoadError = undefined;
-    void this.queueIntegrationSync();
-    const state = this.buildState();
-    this.emit("skyfall:state", state);
-    return { ok: true, state };
   }
 
   // Explicit refresh of the OpenCode provider/model catalog. Providers absent

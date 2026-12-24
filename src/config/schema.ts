@@ -3,6 +3,8 @@ import type { SafetyDecision } from "../core/safety.ts";
 
 export const AGENT_MODES = ["dry_run", "guide", "background", "drive", "live"] as const;
 export type AgentMode = (typeof AGENT_MODES)[number];
+export const CONFIG_LEVELS = ["basic", "advanced", "expert"] as const;
+export type ConfigLevel = (typeof CONFIG_LEVELS)[number];
 export type ProviderPreset = string;
 export type ProviderTransport = "direct" | "auto" | "gateway";
 export type CaptureBackend = "auto" | "gdi" | "dxgi" | "desktop_capturer";
@@ -24,6 +26,7 @@ export interface SkyfallConfig {
   general: {
     language: "tr" | "en";
     theme: "dark" | "light" | "system";
+    configLevel: ConfigLevel;
     startOnLogin: boolean;
     startMinimized: boolean;
     showTray: boolean;
@@ -159,6 +162,7 @@ export function createDefaultConfig(): SkyfallConfig {
     general: {
       language: "tr",
       theme: "dark",
+      configLevel: "basic",
       startOnLogin: false,
       startMinimized: false,
       showTray: true,
@@ -300,6 +304,7 @@ const CONFIG_SPEC = obj({
   general: obj({
     language: str(["tr", "en"]),
     theme: str(["dark", "light", "system"]),
+    configLevel: str(CONFIG_LEVELS),
     startOnLogin: bool(),
     startMinimized: bool(),
     showTray: bool(),
@@ -576,7 +581,11 @@ export function stripUrlCredentials(raw: string): string {
     url.password = url.password ? "[redacted]" : "";
     return url.toString();
   } catch {
-    return raw;
+    // Malformed URLs (for example spaces in the host) still must never leak
+    // credentials in exported config; redact userinfo without parsing.
+    const match = /^([a-z][a-z0-9+.-]*:\/\/)?[^/?#]*@/i.exec(raw);
+    if (!match) return raw;
+    return `${match[1] ?? ""}[redacted]@${raw.slice(match[0].length)}`;
   }
 }
 
