@@ -6,7 +6,7 @@ import {
   gatewayProviderId,
   shouldFallbackToGateway,
 } from "../src/providers/gateway.ts";
-import type { OpenCodeRunner } from "../src/providers/opencode-cli.ts";
+import type { OpenCodeHttpRunner, OpenCodeRunner } from "../src/providers/opencode-cli.ts";
 import {
   ProviderError,
   type PlannerProvider,
@@ -575,4 +575,114 @@ test("transport: AutoTransportPlannerProvider uses the fallback lazily on eligib
     );
     assert.equal(created, 0);
   }
+});
+
+test("gateway: large vision payloads use loopback HTTP instead of argv", async () => {
+  const { runner, calls } = fakeGateway(
+    sessionHandler({
+      messages: [
+        {
+          data: [
+            {
+              type: "assistant",
+              finish: "stop",
+              content: [{ type: "text", text: "Frame received." }],
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const httpCalls: Array<{
+    method: string;
+    path: string;
+    body: unknown;
+    hasSignal: boolean;
+  }> = [];
+  const httpRunner: OpenCodeHttpRunner = async (request, options) => {
+    httpCalls.push({
+      method: request.method,
+      path: request.path,
+      body: request.body,
+      hasSignal: options.signal !== undefined,
+    });
+    return ok("{}");
+  };
+  const largeBase64 = "A".repeat(10000);
+  const provider = new GatewayPlannerProvider({
+    id: "google",
+    model: "gemini-vision",
+    supportsVision: true,
+    binary: "fake-opencode",
+    runner,
+    httpRunner,
+    sleep: async () => {},
+  });
+  const answer = await collect(
+    provider.stream({
+      ...PROMPT,
+      images: [{ mimeType: "image/png", dataBase64: largeBase64 }],
+    }),
+  );
+  assert.equal(answer, "Frame received.");
+  assert.equal(httpCalls.length, 1);
+  assert.equal(httpCalls[0]!.method, "POST");
+  assert.equal(httpCalls[0]!.path, `${SESSION}/prompt`);
+  assert.equal(httpCalls[0]!.hasSignal, false);
+  assert.deepEqual(httpCalls[0]!.body, {
+    text: "SYS\n\nUSER",
+    files: [
+      {
+        uri: `data:image/png;base64,${largeBase64}`,
+        name: "skyfall-frame-1.png",
+      },
+    ],
+  });
+  // No process command line ever carried the frame payload.
+  assert.equal(calls.some((call) => call.path === `${SESSION}/prompt`), false);
+  assert.equal(
+    calls.some((call) => call.args.some((arg) => arg.includes(largeBase64))),
+    false,
+  );
+  assert.equal(calls.at(-1)?.method, "DELETE");
+  assert.equal(calls.at(-1)?.path, SESSION);
+});
+
+test("gateway: loopback HTTP failures surface status and still delete the session", async () => {
+  const { runner, calls } = fakeGateway((method, path) => {
+    if (method === "POST" && path === "/api/session") {
+      return ok(JSON.stringify({ data: { id: "ses_test_1" } }));
+    }
+    if (method === "DELETE" && path === SESSION) return ok("{}");
+    return fail(1, `unexpected ${method} ${path}`);
+  });
+  const httpRunner: OpenCodeHttpRunner = async () =>
+    fail(1, "HTTP 413 Payload Too Large", JSON.stringify({ message: "Image payload too large" }));
+  const provider = new GatewayPlannerProvider({
+    id: "google",
+    model: "gemini-vision",
+    supportsVision: true,
+    binary: "fake-opencode",
+    runner,
+    httpRunner,
+    sleep: async () => {},
+  });
+  await assert.rejects(
+    async () =>
+      await collect(
+        provider.stream({
+          ...PROMPT,
+          images: [{ mimeType: "image/png", dataBase64: "A".repeat(10000) }],
+        }),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError);
+      assert.equal(error.status, 413);
+      assert.match(error.message, /Image payload too large/);
+      return true;
+    },
+  );
+  assert.equal(calls.some((call) => call.path === `${SESSION}/prompt`), false);
+  assert.equal(calls.at(-1)?.method, "DELETE");
+  assert.equal(calls.at(-1)?.path, SESSION);
 });

@@ -400,11 +400,15 @@ are passed at runtime and never written into config exports or logs.
   deny-all-permissions session before using `POST /session/:id/prompt`;
   vision turns always use that private session with validated base64 JPEG/PNG/
   WebP attachments (≤20 MB each) and poll messages until the assistant turn
-  finishes. Sessions are deleted in `finally` even on error or abort; 401/403
-  are surfaced without fallback. `auto` tries `direct` first and falls back to
-  the gateway only when no chunk was streamed and the error is not an abort,
-  401 or 403. The effective gateway provider id maps `opencode-zen` to
-  `opencode`.
+  finishes. Request bodies above 8,000 characters (such as frame attachments)
+  are sent over loopback HTTP to the registered OpenCode service using the
+  local service password from `service.json`; they never appear on the CLI
+  command line. Sessions are deleted in `finally` even on error or abort;
+  401/403 are surfaced without fallback. The host passes `agent.stepTimeoutMs`
+  (default 90 s) as the gateway turn budget. `auto` tries `direct` first and
+  falls back to the gateway only when no chunk was streamed and the error is
+  not an abort, 401 or 403. The effective gateway provider id maps
+  `opencode-zen` to `opencode`.
 
 ### Capability probe
 

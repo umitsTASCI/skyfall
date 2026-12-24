@@ -205,7 +205,7 @@ export function createDefaultConfig(): SkyfallConfig {
       plannerHz: 1,
       maxTurns: 12,
       maxStepsPerTask: 80,
-      stepTimeoutMs: 30000,
+      stepTimeoutMs: 90000,
       verifyAfterAction: true,
       confirmIrreversible: true,
       reflexEnabled: true,

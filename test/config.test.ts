@@ -27,6 +27,7 @@ test("default config is valid and privacy-safe", () => {
   assert.equal(config.capture.saveFrames, false);
   assert.equal(config.safety.blockSecureFields, true);
   assert.equal(config.agent.mode, "dry_run");
+  assert.equal(config.agent.stepTimeoutMs, 90000);
   assert.equal(config.integrations.mcp.enabled, false);
   assert.equal(config.integrations.cli.enabled, false);
   assert.equal(config.integrations.webhooks.enabled, false);

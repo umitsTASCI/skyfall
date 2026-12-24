@@ -1,4 +1,10 @@
-import { findOpenCodeBinary, runOpenCodeCli, type OpenCodeRunner } from "./opencode-cli.ts";
+import {
+  findOpenCodeBinary,
+  requestOpenCodeServiceHttp,
+  runOpenCodeCli,
+  type OpenCodeHttpRunner,
+  type OpenCodeRunner,
+} from "./opencode-cli.ts";
 import type { ProviderProfile } from "../config/schema.ts";
 import { ProviderError, type PlannerProvider, type ProviderImage, type ProviderPrompt } from "./types.ts";
 
@@ -24,6 +30,8 @@ export interface GatewayProviderOptions {
   /** Overrides binary lookup in tests. */
   binary?: string | null;
   runner?: OpenCodeRunner;
+  /** Sends large request bodies (vision frames) over loopback HTTP, never argv. */
+  httpRunner?: OpenCodeHttpRunner;
   /** Budget for one complete gateway turn (prompt → final answer). */
   timeoutMs?: number;
   /** Budget for a single CLI invocation. */
@@ -35,10 +43,15 @@ export interface GatewayProviderOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
-const DEFAULT_TURN_TIMEOUT_MS = 30000;
+// Cloud vision turns routinely take 20–40 s; keep a generous default budget so
+// the planner does not abort mid-generation while the model is still working.
+const DEFAULT_TURN_TIMEOUT_MS = 90000;
 const DEFAULT_CALL_TIMEOUT_MS = 20000;
 const DEFAULT_POLL_INTERVAL_MS = 400;
 const DELETE_TIMEOUT_MS = 4000;
+// Windows caps a process command line near 32K characters; keep CLI bodies
+// well below that and send larger payloads (base64 frames) over loopback HTTP.
+const MAX_CLI_BODY_CHARS = 8000;
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 interface RawAssistantMessage {
@@ -197,13 +210,24 @@ export class GatewayPlannerProvider implements PlannerProvider {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<T> {
-    const args = ["api", method, path];
-    if (body !== undefined) args.push("--data", JSON.stringify(body));
-    const runner = this.options.runner ?? runOpenCodeCli;
-    const result = await runner(binary, args, {
-      timeoutMs: Math.max(250, Math.round(timeoutMs)),
-      ...(signal ? { signal } : {}),
-    });
+    const timeout = Math.max(250, Math.round(timeoutMs));
+    const bodyText = body === undefined ? undefined : JSON.stringify(body);
+    let result;
+    if (bodyText !== undefined && bodyText.length > MAX_CLI_BODY_CHARS) {
+      const httpRunner = this.options.httpRunner ?? requestOpenCodeServiceHttp;
+      result = await httpRunner(
+        { method, path, body },
+        { timeoutMs: timeout, ...(signal ? { signal } : {}) },
+      );
+    } else {
+      const args = ["api", method, path];
+      if (bodyText !== undefined) args.push("--data", bodyText);
+      const runner = this.options.runner ?? runOpenCodeCli;
+      result = await runner(binary, args, {
+        timeoutMs: timeout,
+        ...(signal ? { signal } : {}),
+      });
+    }
     if (result.exitCode !== 0) {
       throw errorFromFailure(method, path, result);
     }

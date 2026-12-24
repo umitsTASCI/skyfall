@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -44,6 +46,175 @@ export function findOpenCodeBinary(env: NodeJS.ProcessEnv = process.env): string
   }
   return null;
 }
+
+export interface OpenCodeServiceRequest {
+  method: string;
+  path: string;
+  body?: unknown;
+}
+
+export type OpenCodeHttpRunner = (
+  request: OpenCodeServiceRequest,
+  options: { timeoutMs: number; signal?: AbortSignal },
+) => Promise<OpenCodeCommandResult>;
+
+export interface OpenCodeServiceInfo {
+  url: string;
+  password?: string;
+}
+
+// OpenCode's background service registers its loopback origin and local
+// password in this state file; `opencode api` uses the same registration. The
+// password is only ever written to the Authorization header of a loopback
+// request and is never logged or placed on a command line.
+export function openCodeServiceFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  const stateHome =
+    env.XDG_STATE_HOME?.trim() || join(env.USERPROFILE || env.HOME || homedir(), ".local", "state");
+  return join(stateHome, "opencode", "service.json");
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function parseOpenCodeServiceInfo(raw: unknown): OpenCodeServiceInfo | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as { url?: unknown; password?: unknown };
+  if (typeof record.url !== "string" || record.url.trim().length === 0) return null;
+  if (record.password !== undefined && typeof record.password !== "string") return null;
+  let resolved: URL;
+  try {
+    resolved = new URL(record.url.trim());
+  } catch {
+    return null;
+  }
+  if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
+  if (!LOOPBACK_HOSTS.has(resolved.hostname.toLowerCase())) return null;
+  const info: OpenCodeServiceInfo = { url: resolved.origin };
+  if (typeof record.password === "string" && record.password.length > 0) {
+    info.password = record.password;
+  }
+  return info;
+}
+
+export function createOpenCodeServiceHttpRunner(
+  options: { serviceFile?: () => string; env?: NodeJS.ProcessEnv } = {},
+): OpenCodeHttpRunner {
+  const serviceFile = options.serviceFile ?? (() => openCodeServiceFilePath(options.env));
+  return (request, requestOptions) =>
+    new Promise((resolve) => {
+      if (requestOptions.signal?.aborted) {
+        resolve({ stdout: "", stderr: "Aborted", exitCode: null });
+        return;
+      }
+      let raw: unknown = null;
+      try {
+        raw = JSON.parse(readFileSync(serviceFile(), "utf8"));
+      } catch {
+        raw = null;
+      }
+      const service = parseOpenCodeServiceInfo(raw);
+      if (!service) {
+        resolve({
+          stdout: "",
+          stderr: "OpenCode arka plan servisi bulunamadı veya geçersiz (service.json).",
+          exitCode: null,
+        });
+        return;
+      }
+      let target: URL;
+      try {
+        const base = new URL(service.url);
+        if (!request.path.startsWith("/")) throw new Error("invalid path");
+        target = new URL(request.path, base);
+        if (target.origin !== base.origin) throw new Error("cross-origin path");
+      } catch {
+        resolve({ stdout: "", stderr: "OpenCode hizmet adresi geçersiz.", exitCode: null });
+        return;
+      }
+      let payload: string | undefined;
+      try {
+        payload = request.body === undefined ? undefined : JSON.stringify(request.body);
+      } catch {
+        resolve({ stdout: "", stderr: "OpenCode istek gövdesi serileştirilemedi.", exitCode: null });
+        return;
+      }
+      const headers: Record<string, string> = { accept: "application/json" };
+      if (payload !== undefined) {
+        headers["content-type"] = "application/json";
+        headers["content-length"] = String(Buffer.byteLength(payload, "utf8"));
+      }
+      if (service.password !== undefined) {
+        headers.authorization = `Basic ${Buffer.from(`opencode:${service.password}`, "utf8").toString("base64")}`;
+      }
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      let req: ReturnType<typeof httpRequest> | undefined;
+      const finish = (result: OpenCodeCommandResult): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        requestOptions.signal?.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const abort = (reason: string): void => {
+        finish({ stdout: "", stderr: reason, exitCode: null });
+        try {
+          req?.destroy();
+        } catch {
+          // Best effort: the request is already failing or finishing.
+        }
+      };
+      const onAbort = (): void => abort("Aborted");
+      const transport = target.protocol === "https:" ? httpsRequest : httpRequest;
+      try {
+        req = transport(
+          target,
+          { method: request.method.toUpperCase(), headers },
+          (res) => {
+            const chunks: Buffer[] = [];
+            let size = 0;
+            res.on("data", (chunk: Buffer | string) => {
+              if (size >= MAX_STDOUT_BYTES) return;
+              const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+              const remaining = MAX_STDOUT_BYTES - size;
+              const slice = buffer.length > remaining ? buffer.subarray(0, remaining) : buffer;
+              chunks.push(slice);
+              size += slice.length;
+            });
+            res.on("end", () => {
+              const stdout = Buffer.concat(chunks).toString("utf8");
+              const status = res.statusCode ?? 0;
+              if (status >= 200 && status < 300) {
+                finish({ stdout, stderr: "", exitCode: 0 });
+                return;
+              }
+              const reason = res.statusMessage ? ` ${res.statusMessage}` : "";
+              finish({ stdout, stderr: `HTTP ${status}${reason}`, exitCode: 1 });
+            });
+            res.on("error", (error: Error) => {
+              finish({ stdout: "", stderr: error.message, exitCode: null });
+            });
+          },
+        );
+      } catch (error) {
+        finish({
+          stdout: "",
+          stderr: error instanceof Error ? error.message : "request failed",
+          exitCode: null,
+        });
+        return;
+      }
+      req.on("error", (error: Error) => finish({ stdout: "", stderr: error.message, exitCode: null }));
+      requestOptions.signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(
+        () => abort("OpenCode servis isteği zaman aşımına uğradı."),
+        Math.max(250, requestOptions.timeoutMs),
+      );
+      timer.unref?.();
+      req.end(payload);
+    });
+}
+
+export const requestOpenCodeServiceHttp: OpenCodeHttpRunner = createOpenCodeServiceHttpRunner();
 
 export const runOpenCodeCli: OpenCodeRunner = (binary, args, options) =>
   new Promise((resolve) => {
