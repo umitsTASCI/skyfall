@@ -163,24 +163,22 @@ function render(): void {
 
   // Pill
   let pillTone: "idle" | "active" | "warn" | "danger" | "ok" = "idle";
-  let pillLabel = "HAZIR";
+  let pillLabel = "Hazır";
   if (killShowing) {
     pillTone = "danger";
-    pillLabel = "DURDURULDU";
+    pillLabel = "Durduruldu";
   } else if (pendingApproval) {
     pillTone = "warn";
-    pillLabel = "ONAY";
+    pillLabel = "Onay";
   } else if (voice.listening) {
     pillTone = "active";
-    pillLabel = voice.live.active
-      ? livePhaseShortLabel(voice.live.phase).toLocaleUpperCase("tr-TR")
-      : "DİNLİYOR";
+    pillLabel = voice.live.active ? livePhaseShortLabel(voice.live.phase) : "Dinliyor";
   } else if (busy) {
     pillTone = "active";
-    pillLabel = "ÇALIŞIYOR";
+    pillLabel = "Çalışıyor";
   } else if (lastOutcome?.tone === "ok") {
     pillTone = "ok";
-    pillLabel = "TAMAM";
+    pillLabel = "Tamam";
   }
   statusText.textContent = pillLabel;
   statusPill.dataset.tone = pillTone;
