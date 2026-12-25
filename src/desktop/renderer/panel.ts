@@ -217,10 +217,14 @@ function render(): void {
   statusLine.title = line;
 
   // Error + blocker banners
-  errorBox.hidden = lastError.length === 0;
-  errorBox.textContent = lastError;
-
   const showBlocker = !killShowing && !pendingApproval && !busy && blockers.length > 0;
+  const duplicateBlockerError =
+    showBlocker &&
+    lastError.length > 0 &&
+    (lastError === blockers[0]?.message || blockers.some((blocker) => blocker.message === lastError));
+  errorBox.hidden = lastError.length === 0 || duplicateBlockerError;
+  errorBox.textContent = duplicateBlockerError ? "" : lastError;
+
   blockerBox.hidden = !showBlocker;
   if (showBlocker) {
     const first = blockers[0]?.message ?? "Sağlayıcı hazır değil.";

@@ -15,7 +15,7 @@ import {
   loadConfig,
   saveConfig,
 } from "../config/store.ts";
-import type { SecretVault } from "../config/vault.ts";
+import { VaultDecryptError, type SecretVault } from "../config/vault.ts";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { SafetyGate } from "../core/safety.ts";
@@ -1707,6 +1707,24 @@ export class AgentHost {
           this.vaultError = undefined;
           this.vaultLoaded = true;
         } catch (error) {
+          if (
+            error instanceof VaultDecryptError &&
+            typeof this.vault!.recoverUnreadable === "function"
+          ) {
+            try {
+              await this.vault!.recoverUnreadable();
+              this.vaultError =
+                "Saved keys were unreadable after a key change; the old vault was backed up. Re-enter your API keys.";
+              this.vaultLoaded = true;
+              return;
+            } catch (recoveryError) {
+              this.vaultError =
+                recoveryError instanceof Error
+                  ? recoveryError.message
+                  : "Encrypted vault could not be recovered.";
+              return;
+            }
+          }
           this.vaultError =
             error instanceof Error ? error.message : "Encrypted vault could not be loaded.";
         } finally {

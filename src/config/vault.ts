@@ -1,10 +1,20 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export class VaultError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "VaultError";
+  }
+}
+
+// Raised when the envelope is well-formed but the current OS cipher cannot
+// decrypt it (for example after Electron's per-userData safeStorage key
+// changed). Callers may back up the unreadable file and start a fresh vault.
+export class VaultDecryptError extends VaultError {
+  constructor() {
+    super("Encrypted vault could not be decrypted.");
+    this.name = "VaultDecryptError";
   }
 }
 
@@ -20,6 +30,9 @@ export interface SecretVault {
   load(): MaybePromise<Record<string, string>>;
   set(providerId: string, key: string): MaybePromise<void>;
   clear(providerId: string): MaybePromise<void>;
+  // Preserve an unreadable vault file as a backup and continue with a fresh
+  // empty vault so later saves can succeed.
+  recoverUnreadable?(): MaybePromise<string | null>;
 }
 
 const VAULT_FORMAT = "skyfall-vault";
@@ -102,13 +115,49 @@ export class FileSecretVault implements SecretVault {
 
   // Serializes read-modify-write cycles so concurrent key edits cannot drop
   // each other's entries or collide on the temp file.
-  private enqueue(task: () => Promise<void>): Promise<void> {
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const run = this.mutations.then(task, task);
     this.mutations = run.then(
       () => undefined,
       () => undefined,
     );
     return run;
+  }
+
+  // Keep the undecryptable envelope on disk under a backup name instead of
+  // deleting it, then continue with an empty vault encrypted by the current
+  // cipher. The next save rewrites vault.bin with the fresh key.
+  async recoverUnreadable(): Promise<string | null> {
+    return this.enqueue(async () => {
+      let backup: string | null = null;
+      try {
+        const candidate = await this.freeBackupPath();
+        await rename(this.path, candidate);
+        backup = candidate;
+      } catch (error) {
+        if (!isNotFound(error)) {
+          throw new VaultError("Encrypted vault could not be backed up.");
+        }
+      }
+      this.keys = {};
+      this.loaded = true;
+      this.loading = null;
+      return backup;
+    });
+  }
+
+  private async freeBackupPath(): Promise<string> {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const base = `${this.path}.unreadable-${stamp}`;
+    let candidate = base;
+    for (let suffix = 1; ; suffix += 1) {
+      try {
+        await access(candidate);
+      } catch {
+        return candidate;
+      }
+      candidate = `${base}-${suffix}`;
+    }
   }
 
   private ensureLoaded(): Promise<void> {
@@ -159,10 +208,10 @@ export class FileSecretVault implements SecretVault {
     try {
       plaintext = await this.cipher.decrypt(data);
     } catch {
-      throw new VaultError("Encrypted vault could not be decrypted.");
+      throw new VaultDecryptError();
     }
     if (typeof plaintext !== "string") {
-      throw new VaultError("Encrypted vault could not be decrypted.");
+      throw new VaultDecryptError();
     }
     let decoded: unknown;
     try {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -912,6 +912,69 @@ test("host: vault failures surface an error and never fall back to plaintext", a
   assert.equal(existsSync(failVault), false);
   assert.equal(JSON.stringify(blocked.getState()).includes("sk-fail-closed"), false);
   blocked.dispose();
+});
+
+test("host: undecryptable vault is backed up and saving a key recovers", async () => {
+  const configPath = testConfigPath();
+  const vaultPath = join(dirname(configPath), "vault.bin");
+  const oldVault = new FileSecretVault(vaultPath, createTestCipher());
+  await oldVault.set("opencode-zen", "sk-old-secret");
+  const oldRaw = readFileSync(vaultPath, "utf8");
+
+  const otherCipher: VaultCipher = {
+    encrypt: (plaintext) => `other:${Buffer.from(plaintext, "utf8").toString("base64")}`,
+    decrypt: (encoded) => {
+      if (!encoded.startsWith("other:")) throw new Error("wrong key");
+      return Buffer.from(encoded.slice(6), "base64").toString("utf8");
+    },
+  };
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    vault: new FileSecretVault(vaultPath, otherCipher),
+  });
+  await host.start();
+  const before = host.getState();
+  assert.equal(before.vault.persistent, true);
+  assert.match(before.vault.error ?? "", /backed up/i);
+  assert.equal(
+    before.providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
+    false,
+  );
+
+  const secret = "sk-recovered-secret-789";
+  const saved = await host.setApiKey("opencode-zen", secret);
+  assert.equal(saved.ok, true);
+  assert.equal(host.getState().vault.error, undefined);
+  assert.equal(
+    host.getState().providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
+    true,
+  );
+  assert.equal(JSON.stringify(host.getState()).includes(secret), false);
+  const afterRaw = readFileSync(vaultPath, "utf8");
+  assert.equal(afterRaw.includes(secret), false);
+  assert.equal(afterRaw.includes("opencode-zen"), false);
+  host.dispose();
+
+  // The undecryptable envelope is preserved next to the new vault.
+  const backups = readdirSync(dirname(vaultPath)).filter((name) =>
+    name.startsWith("vault.bin.unreadable-"),
+  );
+  assert.equal(backups.length, 1);
+  assert.equal(readFileSync(join(dirname(vaultPath), backups[0]!), "utf8"), oldRaw);
+
+  const reopened = new AgentHost({
+    configPath,
+    helper: null,
+    vault: new FileSecretVault(vaultPath, otherCipher),
+  });
+  await reopened.start();
+  assert.equal(
+    reopened.getState().providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
+    true,
+  );
+  assert.equal(reopened.getState().vault.error, undefined);
+  reopened.dispose();
 });
 
 test("host: local-only mode blocks cloud runs but allows the loopback profile", async () => {

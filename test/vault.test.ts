@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FileSecretVault, VaultError, type VaultCipher } from "../src/config/vault.ts";
+import { FileSecretVault, VaultDecryptError, VaultError, type VaultCipher } from "../src/config/vault.ts";
 import { createTestCipher } from "./support.ts";
 
 function testVaultPath(): string {
@@ -176,4 +176,53 @@ test("vault rejects corrupt, tampered and wrongly encrypted files", async () => 
     /could not be written/i,
   );
   assert.equal(existsSync(noWritePath), false);
+});
+
+test("vault: recoverUnreadable backs up an undecryptable file and allows fresh saves", async () => {
+  const path = testVaultPath();
+  const oldSecret = "sk-old-secret-123";
+  const oldVault = new FileSecretVault(path, createTestCipher());
+  await oldVault.set("opencode-zen", oldSecret);
+  const before = readFileSync(path, "utf8");
+  assert.equal(before.includes(oldSecret), false);
+
+  const otherCipher: VaultCipher = {
+    encrypt: (plaintext) => `other:${Buffer.from(plaintext, "utf8").toString("base64")}`,
+    decrypt: (encoded) => {
+      if (!encoded.startsWith("other:")) throw new Error("wrong key");
+      return Buffer.from(encoded.slice(6), "base64").toString("utf8");
+    },
+  };
+  const broken = new FileSecretVault(path, otherCipher);
+  await assert.rejects(
+    () => broken.load(),
+    (error: unknown) => {
+      assert.ok(error instanceof VaultDecryptError);
+      assert.match(error.message, /could not be decrypted/i);
+      return true;
+    },
+  );
+
+  const backup = await broken.recoverUnreadable();
+  assert.ok(backup);
+  assert.equal(existsSync(backup), true);
+  assert.equal(readFileSync(backup, "utf8"), before);
+  assert.equal(existsSync(path), false);
+  assert.deepEqual(await broken.load(), {});
+
+  const newSecret = "sk-new-secret-456";
+  await broken.set("opencode-zen", newSecret);
+  assert.deepEqual(await new FileSecretVault(path, otherCipher).load(), {
+    "opencode-zen": newSecret,
+  });
+  assert.equal(readFileSync(path, "utf8").includes(newSecret), false);
+
+  // A missing vault needs no backup and is immediately writable.
+  const missingPath = testVaultPath();
+  const missing = new FileSecretVault(missingPath, otherCipher);
+  assert.equal(await missing.recoverUnreadable(), null);
+  await missing.set("opencode-zen", newSecret);
+  assert.deepEqual(await new FileSecretVault(missingPath, otherCipher).load(), {
+    "opencode-zen": newSecret,
+  });
 });

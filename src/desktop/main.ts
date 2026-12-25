@@ -16,7 +16,7 @@ import {
   type WebContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
@@ -57,11 +57,25 @@ const APP_URL = `${APP_ORIGIN}/index.html`;
 const PANEL_URL = `${APP_ORIGIN}/panel.html`;
 const SMOKE = process.env.SKYFALL_SMOKE_TEST === "1";
 
-const PANEL_WIDTH = 384;
-const PANEL_MIN_HEIGHT = 120;
-const PANEL_MAX_HEIGHT = 520;
-const PANEL_DEFAULT_HEIGHT = 156;
+const PANEL_WIDTH = 300;
+const PANEL_MIN_HEIGHT = 92;
+const PANEL_MAX_HEIGHT = 420;
+const PANEL_DEFAULT_HEIGHT = 120;
 const PANEL_MARGIN = 18;
+
+// Electron's safeStorage key lives in Local State under the userData directory.
+// Keep dev and packaged launches on the same directory so the encrypted vault
+// stays readable across launch paths. Explicit --user-data-dir isolation and
+// smoke runs keep their own profiles.
+if (!SMOKE && !app.commandLine.hasSwitch("user-data-dir")) {
+  try {
+    const sharedUserData = join(app.getPath("appData"), "skyfall");
+    mkdirSync(sharedUserData, { recursive: true });
+    app.setPath("userData", sharedUserData);
+  } catch {
+    // Fall back to Electron's default userData path when the override fails.
+  }
+}
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
