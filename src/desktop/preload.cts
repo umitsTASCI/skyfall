@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
+  AddProviderInput,
   AgentEventView,
   CatalogRefreshResult,
   ConfigFileExportResult,
@@ -31,6 +32,10 @@ const api: SkyfallBridge = {
     invoke("skyfall:set-api-key", providerId, key) as Promise<ConfigUpdateResult>,
   clearApiKey: (providerId: string) =>
     invoke("skyfall:clear-api-key", providerId) as Promise<ConfigUpdateResult>,
+  addProvider: (input: AddProviderInput) =>
+    invoke("skyfall:add-provider", input) as Promise<ConfigUpdateResult>,
+  removeProvider: (providerId: string) =>
+    invoke("skyfall:remove-provider", providerId) as Promise<ConfigUpdateResult>,
   testProvider: (providerId: string) =>
     invoke("skyfall:test-provider", providerId) as Promise<TestProviderResult>,
   selectProvider: (providerId: string) =>

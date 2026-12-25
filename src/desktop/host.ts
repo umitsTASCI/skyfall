@@ -5,6 +5,7 @@ import {
   exportConfig,
   geminiOpenAIBaseUrl,
   mergeConfig,
+  parseConfig,
   type ProviderProfile,
   type ProviderTransport,
   type SkyfallConfig,
@@ -301,6 +302,16 @@ function matchingMemoryIndexes(items: readonly string[], needleLower: string): n
     if (value.includes(needleLower) || needleLower.includes(value)) matches.push(index);
   });
   return matches;
+}
+
+function normalizeProviderId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "")
+    .slice(0, 40);
 }
 
 // Loopback providers are plain local OpenAI-compatible servers; known
@@ -620,10 +631,23 @@ export class AgentHost {
       // Re-run the config normalizer so editable fields keep their canonical
       // form (for example Google profiles always target /v1beta/openai).
       const next = coerceConfig(mergeConfig(previous, patch));
+      this.ensureCustomProfileHosts(next);
       const state = this.persistConfig(previous, next);
       return { ok: true, state };
     } catch (error) {
       return this.configErrorResult(error, "Could not save config.");
+    }
+  }
+
+  // Custom base-URL profiles managed from the UI stay reachable under the
+  // network allowlist; editing their URL adds the new host automatically.
+  private ensureCustomProfileHosts(config: SkyfallConfig): void {
+    for (const profile of Object.values(config.providers.profiles)) {
+      if (profile.preset !== "custom") continue;
+      const endpoint = parseEndpoint(profile.baseUrl);
+      if (endpoint && !hostAllowed(endpoint.hostname, config.network.allowedHosts)) {
+        config.network.allowedHosts.push(endpoint.hostname);
+      }
     }
   }
 
@@ -746,6 +770,178 @@ export class AgentHost {
     const state = this.buildState();
     this.emit("skyfall:state", state);
     return { ok: true, state };
+  }
+
+  // Adds a user-defined OpenAI-compatible provider profile from the UI
+  // (explicit base URL, model and optional API key). The endpoint host is
+  // added to the allowlist so the profile is reachable immediately, while
+  // cloud consent is only recorded when the caller explicitly passes true.
+  async addProvider(input: unknown): Promise<ConfigUpdateResult> {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) {
+      return { ok: false, errors: ["Sağlayıcı bilgileri geçersiz."] };
+    }
+    const raw = input as Record<string, unknown>;
+    if (typeof raw.id !== "string") {
+      return { ok: false, errors: ["Sağlayıcı adı gerekli."] };
+    }
+    const id = normalizeProviderId(raw.id);
+    if (!id) {
+      return { ok: false, errors: ["Sağlayıcı adı gerekli (harf veya rakam)."] };
+    }
+    if (Object.hasOwn(this.config.providers.profiles, id)) {
+      return { ok: false, errors: [`Bu kimlikle bir sağlayıcı zaten var: ${id}`] };
+    }
+    if (typeof raw.baseUrl !== "string" || raw.baseUrl.trim().length === 0) {
+      return { ok: false, errors: ["Base URL gerekli."] };
+    }
+    const baseUrl = raw.baseUrl.trim().replace(/\/+$/, "");
+    const endpoint = parseEndpoint(baseUrl);
+    if (!endpoint) {
+      return { ok: false, errors: ["Base URL geçerli bir http(s) adresi olmalı."] };
+    }
+    if (typeof raw.model !== "string" || raw.model.trim().length === 0) {
+      return { ok: false, errors: ["Model adı gerekli."] };
+    }
+    const model = raw.model.trim();
+    if (model.length > 200) return { ok: false, errors: ["Model adı çok uzun."] };
+    let apiKey: string | undefined;
+    if (raw.apiKey !== undefined && raw.apiKey !== null && raw.apiKey !== "") {
+      if (typeof raw.apiKey !== "string") {
+        return { ok: false, errors: ["API key must be text."] };
+      }
+      const trimmed = raw.apiKey.trim();
+      if (trimmed.length > 4096) return { ok: false, errors: ["API key is too long."] };
+      if (trimmed) apiKey = trimmed;
+    }
+    const transport: ProviderTransport =
+      raw.transport === "auto" || raw.transport === "gateway" || raw.transport === "direct"
+        ? raw.transport
+        : "direct";
+    const local = isLoopbackHost(endpoint.hostname);
+    const vision = raw.vision !== false;
+    const consent = raw.consent === true;
+    const profile: ProviderProfile = {
+      preset: "custom",
+      transport,
+      baseUrl,
+      model,
+      local,
+      vision,
+      consentToSendFrames: false,
+      maxTokens: 1024,
+      temperature: 0.2,
+    };
+
+    await this.ensureVaultLoaded();
+    if (apiKey !== undefined && this.vault) {
+      try {
+        await this.vault.set(id, apiKey);
+        this.vaultError = undefined;
+      } catch (error) {
+        return {
+          ok: false,
+          errors: [
+            error instanceof Error ? error.message : "API key could not be saved to the vault.",
+          ],
+        };
+      }
+    }
+
+    const previous = this.config;
+    let next: SkyfallConfig;
+    try {
+      const rawNext = structuredClone(previous);
+      rawNext.providers.profiles[id] = profile;
+      rawNext.providers.active = id;
+      if (!local) rawNext.privacy.providerConsent[id] = consent;
+      if (!hostAllowed(endpoint.hostname, rawNext.network.allowedHosts)) {
+        rawNext.network.allowedHosts.push(endpoint.hostname);
+      }
+      next = parseConfig(rawNext);
+    } catch (error) {
+      if (apiKey !== undefined && this.vault) {
+        try {
+          await this.vault.clear(id);
+        } catch {
+          // Best-effort rollback of the vault entry for a rejected profile.
+        }
+      }
+      return this.configErrorResult(error, "Could not add provider.");
+    }
+    if (apiKey !== undefined) this.apiKeys.set(id, apiKey);
+    try {
+      const state = this.persistConfig(previous, next);
+      return { ok: true, state };
+    } catch (error) {
+      if (apiKey !== undefined) {
+        this.apiKeys.delete(id);
+        if (this.vault) {
+          try {
+            await this.vault.clear(id);
+          } catch {
+            // Ignore cleanup failure; the profile itself was not saved.
+          }
+        }
+      }
+      return this.configErrorResult(error, "Could not save config.");
+    }
+  }
+
+  // Removes a user-added custom provider profile. Built-in/catalog profiles
+  // are kept so discovery and preset defaults stay intact.
+  async removeProvider(providerId: unknown): Promise<ConfigUpdateResult> {
+    if (
+      typeof providerId !== "string" ||
+      !Object.hasOwn(this.config.providers.profiles, providerId)
+    ) {
+      return { ok: false, errors: ["Unknown provider profile."] };
+    }
+    const profile = this.config.providers.profiles[providerId];
+    if (!profile || profile.preset !== "custom") {
+      return { ok: false, errors: ["Yalnızca özel sağlayıcı profilleri silinebilir."] };
+    }
+    const remaining = Object.keys(this.config.providers.profiles).filter((id) => id !== providerId);
+    if (remaining.length === 0) {
+      return { ok: false, errors: ["Son sağlayıcı profili silinemez."] };
+    }
+    await this.ensureVaultLoaded();
+    if (this.vault) {
+      try {
+        await this.vault.clear(providerId);
+        this.vaultError = undefined;
+      } catch (error) {
+        return {
+          ok: false,
+          errors: [
+            error instanceof Error ? error.message : "API key could not be removed from the vault.",
+          ],
+        };
+      }
+    }
+    const previous = this.config;
+    let next: SkyfallConfig;
+    try {
+      const rawNext = structuredClone(previous);
+      delete rawNext.providers.profiles[providerId];
+      rawNext.providers.fallback = rawNext.providers.fallback.filter((id) => id !== providerId);
+      delete rawNext.privacy.providerConsent[providerId];
+      if (rawNext.providers.active === providerId) {
+        rawNext.providers.active = Object.hasOwn(rawNext.providers.profiles, "opencode-zen")
+          ? "opencode-zen"
+          : (remaining[0] ?? rawNext.providers.active);
+      }
+      next = parseConfig(rawNext);
+    } catch (error) {
+      return this.configErrorResult(error, "Could not remove provider.");
+    }
+    this.apiKeys.delete(providerId);
+    this.capabilityResults.delete(providerId);
+    try {
+      const state = this.persistConfig(previous, next);
+      return { ok: true, state };
+    } catch (error) {
+      return this.configErrorResult(error, "Could not save config.");
+    }
   }
 
   // Dedicated Gemini Live voice key. Same vault rules as provider keys: never
@@ -1230,6 +1426,10 @@ export class AgentHost {
     profile: Pick<ProviderProfile, "preset">,
     catalog: ProviderCatalog = this.catalog,
   ): DiscoveredProvider | undefined {
+    // User-added base-URL profiles are self-contained: the model name is
+    // chosen by the user and must never be gated by a catalog entry that
+    // happens to share the same id.
+    if (profile.preset === "custom") return undefined;
     const direct = catalog.providers.find((provider) => provider.id === profileId);
     if (direct) return direct;
     // Discovery maps OpenCode's own provider (`opencode`) onto the built-in
@@ -1434,6 +1634,15 @@ export class AgentHost {
       return { ok: false, errors: ["Model seçilmedi."] };
     }
     const id = modelId.trim();
+    if (profile.preset === "custom") {
+      if (id.length > 200) return { ok: false, errors: ["Model adı çok uzun."] };
+      if (profile.model === id) return { ok: true, state: this.buildState() };
+      const next = structuredClone(this.config);
+      const nextProfile = next.providers.profiles[providerId];
+      if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
+      nextProfile.model = id;
+      return this.commitConfig(next);
+    }
     const discovered = this.findCatalogProvider(providerId, profile);
     if (!discovered) {
       return { ok: false, errors: ["Bu sağlayıcı için model kataloğu yüklenmedi."] };

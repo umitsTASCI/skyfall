@@ -2,7 +2,7 @@ import type { ProviderProfile, SkyfallConfig } from "../config/schema.ts";
 import { getProviderBlockers, type RunBlocker } from "../desktop/policy.ts";
 import { GatewayPlannerProvider, gatewayProviderId } from "./gateway.ts";
 import { findOpenCodeBinary, type OpenCodeRunner } from "./opencode-cli.ts";
-import { OpenAICompatibleProvider } from "./openai-compatible.ts";
+import { OpenAICompatibleProvider, chatCompletionsUrl, modelsUrl } from "./openai-compatible.ts";
 import { ProviderError } from "./types.ts";
 
 // Explicit, user-triggered capability probe for one provider profile. It sends
@@ -150,7 +150,6 @@ export async function probeProviderCapabilities(
   const budget = Math.max(MIN_STEP_TIMEOUT_MS, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const remaining = () => Math.max(MIN_STEP_TIMEOUT_MS, budget - (now() - checkedAt));
   const outOfTime = () => now() - checkedAt >= budget;
-  const baseUrl = profile.baseUrl.replace(/\/+$/, "");
   const result = baseResult(options.providerId, profile.model, checkedAt, now, {});
   const fail = (message: string) => result.errors.push(redact(message, apiKey));
 
@@ -163,7 +162,7 @@ export async function probeProviderCapabilities(
     try {
       const headers: Record<string, string> = { accept: "application/json" };
       if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-      const response = await fetchImpl(`${baseUrl}/models`, {
+      const response = await fetchImpl(modelsUrl(profile.baseUrl), {
         method: "GET",
         headers,
         signal: controller.signal,
@@ -258,7 +257,7 @@ export async function probeProviderCapabilities(
         accept: "application/json",
       };
       if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-      const response = await fetchImpl(`${baseUrl}/chat/completions`, {
+      const response = await fetchImpl(chatCompletionsUrl(profile.baseUrl), {
         method: "POST",
         headers,
         body: JSON.stringify({

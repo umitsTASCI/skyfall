@@ -241,6 +241,123 @@ test("vision requests send image content parts and text-only requests stay pure 
   assert.equal(seenBodies[1]?.messages[1]?.content, "u");
 });
 
+test("accepts a non-SSE JSON reply when the server ignores stream:true", async () => {
+  const reply = '{"action":"done","message":"json ok"}\n';
+  for (const contentType of ["application/json; charset=utf-8", "text/plain"]) {
+    const fetchImpl = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: reply } }],
+        }),
+        { status: 200, headers: { "content-type": contentType } },
+      )) as typeof fetch;
+    const provider = new OpenAICompatibleProvider({
+      baseUrl: "https://example.test/v1",
+      model: "m",
+      fetchImpl,
+    });
+    let text = "";
+    for await (const chunk of provider.stream({ system: "s", user: "u" })) text += chunk;
+    assert.equal(text, reply);
+  }
+});
+
+test("non-SSE JSON errors, empty bodies and unreadable bodies fail with ProviderError", async () => {
+  const apiKey = "sk-json-secret";
+  const cases: Array<{ body: string; match: RegExp }> = [
+    {
+      body: JSON.stringify({ error: { message: `bad key ${apiKey}` } }),
+      match: /Provider error: bad key \[redacted\]/,
+    },
+    { body: "", match: /empty response/i },
+    { body: "not json at all " + apiKey, match: /unreadable response/ },
+    { body: JSON.stringify({ choices: [{ message: { content: "" } }] }), match: /empty response/i },
+  ];
+  for (const item of cases) {
+    const fetchImpl = (async () =>
+      new Response(item.body, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    const provider = new OpenAICompatibleProvider({
+      baseUrl: "https://example.test/v1",
+      model: "m",
+      apiKey,
+      fetchImpl,
+    });
+    await assert.rejects(
+      async () => {
+        for await (const _chunk of provider.stream({ system: "s", user: "u" })) {
+          // consume
+        }
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof ProviderError);
+        assert.match(error.message, item.match);
+        assert.equal(error.message.includes(apiKey), false);
+        return true;
+      },
+    );
+  }
+});
+
+test("SSE error payloads are surfaced and keys stay redacted", async () => {
+  const apiKey = "sk-sse-secret";
+  const fetchImpl = (async () =>
+    new Response(
+      sseStream([
+        `data: ${JSON.stringify({ error: { message: `quota exceeded for ${apiKey}` } })}\n\n`,
+      ]),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    )) as typeof fetch;
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    apiKey,
+    fetchImpl,
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of provider.stream({ system: "s", user: "u" })) {
+        // consume
+      }
+    },
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError);
+      assert.match(error.message, /quota exceeded/);
+      assert.equal(error.message.includes(apiKey), false);
+      return true;
+    },
+  );
+});
+
+test("a pasted full chat/completions URL is not doubled", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    seen.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+    return new Response(
+      sseStream([
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  }) as typeof fetch;
+  for (const baseUrl of [
+    "https://example.test/v1/chat/completions",
+    "https://example.test/v1/chat/completions/",
+  ]) {
+    const provider = new OpenAICompatibleProvider({ baseUrl, model: "m", fetchImpl });
+    for await (const _chunk of provider.stream({ system: "s", user: "u" })) {
+      // consume
+    }
+  }
+  assert.deepEqual(seen, [
+    "https://example.test/v1/chat/completions",
+    "https://example.test/v1/chat/completions",
+  ]);
+});
+
 test("aborted signals stop the stream quietly", async () => {
   const controller = new AbortController();
   controller.abort();

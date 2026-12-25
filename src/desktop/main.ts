@@ -784,6 +784,16 @@ function registerIpc(): void {
     if (!host) return { ok: false, errors: ["Host not ready."] };
     return await host.clearVoiceKey();
   });
+  ipcMain.handle("skyfall:add-provider", async (event, input: unknown) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.addProvider(input);
+  });
+  ipcMain.handle("skyfall:remove-provider", async (event, providerId: unknown) => {
+    assertSender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return await host.removeProvider(providerId);
+  });
   ipcMain.handle("skyfall:test-provider", async (event, providerId: unknown) => {
     assertSender(event);
     if (!host) return { ok: false, errors: ["Host not ready."] };

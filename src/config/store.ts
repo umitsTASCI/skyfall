@@ -50,6 +50,7 @@ function normalizeRawConfig(raw: unknown): unknown {
   // fill because profiles are keyed by user-defined ids.
   if (!isRecord(providers) || !isRecord(providers.profiles)) return next;
   let ensureGeminiHost = false;
+  const customHosts: string[] = [];
   for (const [id, value] of Object.entries(providers.profiles)) {
     if (!isRecord(value)) continue;
     const isGoogleProfile = id === "google" || value.preset === "google";
@@ -118,6 +119,18 @@ function normalizeRawConfig(raw: unknown): unknown {
         }
       }
     }
+    // User-added custom base-URL profiles stay reachable under the network
+    // allowlist even when their host was not written into allowedHosts.
+    if (preset === "custom" && typeof value.baseUrl === "string") {
+      try {
+        const customUrl = new URL(value.baseUrl.trim());
+        if (customUrl.protocol === "http:" || customUrl.protocol === "https:") {
+          customHosts.push(customUrl.hostname.toLowerCase().replace(/^\[|\]$/g, ""));
+        }
+      } catch {
+        // Invalid URLs are reported by config validation / policy blockers.
+      }
+    }
   }
   if (ensureGeminiHost && isRecord(next.network)) {
     const hosts = next.network.allowedHosts;
@@ -131,6 +144,21 @@ function normalizeRawConfig(raw: unknown): unknown {
         );
       });
       if (!allowed) hosts.push(GEMINI_ALLOWED_HOST);
+    }
+  }
+  if (customHosts.length > 0) {
+    const network = next.network;
+    if (isRecord(network) && Array.isArray(network.allowedHosts)) {
+      const hosts = network.allowedHosts;
+      for (const hostname of customHosts) {
+        if (!hostname) continue;
+        const allowed = hosts.some((entry) => {
+          if (typeof entry !== "string") return false;
+          const clean = entry.trim().toLowerCase().replace(/^\[|\]$/g, "");
+          return clean.length > 0 && (hostname === clean || hostname.endsWith(`.${clean}`));
+        });
+        if (!allowed) hosts.push(hostname);
+      }
     }
   }
   return next;

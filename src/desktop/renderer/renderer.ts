@@ -21,6 +21,7 @@ type TtsVoiceInfo = import("../../voice/tts.ts").TtsVoiceInfo;
 type HelperSummary = import("../bridge.ts").HelperSummary;
 type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
 type ProviderSummary = import("../bridge.ts").ProviderSummary;
+type AddProviderInput = import("../bridge.ts").AddProviderInput;
 type ProviderCapabilityResult = import("../../providers/capabilities.ts").ProviderCapabilityResult;
 type DiscoveredModel = import("../../providers/discovery.ts").DiscoveredModel;
 type DiscoveredProvider = import("../../providers/discovery.ts").DiscoveredProvider;
@@ -2466,8 +2467,31 @@ function transportLabel(transport: ProviderTransport): string {
   }
 }
 
+const PROVIDER_BLOCKER_HINTS: Record<string, string> = {
+  consent_required:
+    "Bulut sağlayıcı izni kapalı; aşağıdaki “İZİNLER” bölümünden “Bulut sağlayıcı izni”ni açın.",
+  missing_api_key: "API anahtarı tanımlı değil; API anahtarı alanına girip kaydedin.",
+  host_not_allowed: "Alan adı ağ listesinde değil; Ağ ve Proxy sekmesinden ekleyin.",
+  invalid_url: "Base URL geçerli bir http(s) adresi değil.",
+  local_only: "Yalnızca yerel mod açık; Gizlilik sekmesinden kapatın.",
+  no_image_model: "Bu sağlayıcıda görüntü destekli model yok.",
+  model_not_image_capable:
+    "Seçili model görüntü girdisini desteklemiyor; listeden görüntülü bir model seçin.",
+};
+
+function providerBlockerHint(blockers: readonly { code: string }[]): string {
+  const parts: string[] = [];
+  for (const blocker of blockers) {
+    const hint = PROVIDER_BLOCKER_HINTS[blocker.code];
+    if (hint && !parts.includes(hint)) parts.push(hint);
+  }
+  return parts.length > 0 ? ` Kalan engel: ${parts.join(" ")}` : "";
+}
+
 function catalogProviderFor(provider: ProviderSummary): DiscoveredProvider | undefined {
   if (!state) return undefined;
+  // Custom base-URL profiles never inherit catalog model gating.
+  if (provider.preset === "custom") return undefined;
   const direct = state.catalog.providers.find((item) => item.id === provider.id);
   if (direct) return direct;
   if (provider.preset === "opencode-zen") {
@@ -2498,12 +2522,14 @@ function buildProviderEntries(): ProviderListEntry[] {
       discovered.id === "opencode" && summaries.some((item) => item.id === "opencode-zen")
         ? "opencode-zen"
         : discovered.id;
+    const matched = summaries.find((item) => item.id === profileId);
+    // A user-added base-URL profile keeps its own model; the catalog entry
+    // with the same id must not turn it into a catalog-gated provider.
+    if (matched?.preset === "custom") continue;
     seen.add(profileId);
     entries.push({
       profileId,
-      ...(summaries.find((item) => item.id === profileId) === undefined
-        ? {}
-        : { summary: summaries.find((item) => item.id === profileId) }),
+      ...(matched === undefined ? {} : { summary: matched }),
       discovered,
     });
   }
@@ -2747,6 +2773,178 @@ function buildProviderTab(panel: HTMLElement): void {
   catalogGroup.append(providerList);
   panel.append(catalogGroup);
 
+  const addGroupEl = h("section", "settings-group");
+  addGroupEl.dataset.groupTitle = "SAĞLAYICI EKLE · BASE URL";
+  addGroupEl.append(h("div", "settings-group-title", "SAĞLAYICI EKLE · BASE URL"));
+  addGroupEl.append(
+    h(
+      "p",
+      "tab-note",
+      "Listede olmayan OpenAI uyumlu bir sağlayıcıyı base URL'siyle ekleyin (yerel sunucu, proxy veya farklı bir API). Eklendiğinde etkin sağlayıcı olur ve alan adı ağ listesine eklenir. Bulut izni yalnızca siz işaretlerseniz verilir.",
+    ),
+  );
+  const addFormRow = (label: string, help: string, control: HTMLElement): HTMLElement => {
+    const row = h("div", "field field-wide");
+    const info = h("div", "field-info");
+    info.append(h("span", "field-label", label), h("span", "field-help", help));
+    row.append(info, control);
+    return row;
+  };
+  const addIdInput = h("input", "inp inp-text");
+  addIdInput.id = "provider-add-id";
+  addIdInput.type = "text";
+  addIdInput.autocomplete = "off";
+  addIdInput.spellcheck = false;
+  addIdInput.placeholder = "örn. my-server veya nvidia-proxy";
+  addIdInput.setAttribute("aria-label", "Sağlayıcı adı");
+  const addBaseUrlInput = h("input", "inp inp-text");
+  addBaseUrlInput.id = "provider-add-base-url";
+  addBaseUrlInput.type = "text";
+  addBaseUrlInput.autocomplete = "off";
+  addBaseUrlInput.spellcheck = false;
+  addBaseUrlInput.placeholder = "https://api.example.com/v1";
+  addBaseUrlInput.setAttribute("aria-label", "Sağlayıcı base URL");
+  const addModelInput = h("input", "inp inp-text");
+  addModelInput.id = "provider-add-model";
+  addModelInput.type = "text";
+  addModelInput.autocomplete = "off";
+  addModelInput.spellcheck = false;
+  addModelInput.placeholder = "örn. gpt-4o-mini veya qwen2.5vl:7b";
+  addModelInput.setAttribute("aria-label", "Sağlayıcı modeli");
+  const addApiKeyInput = h("input", "inp inp-text");
+  addApiKeyInput.id = "provider-add-api-key";
+  addApiKeyInput.type = "password";
+  addApiKeyInput.autocomplete = "off";
+  addApiKeyInput.spellcheck = false;
+  addApiKeyInput.placeholder = state.vault.persistent
+    ? "Opsiyonel — DPAPI kasasına şifreli kaydedilir"
+    : "Opsiyonel — oturum belleğinde tutulur";
+  addApiKeyInput.setAttribute("aria-label", "Sağlayıcı API anahtarı (opsiyonel)");
+  addGroupEl.append(
+    addFormRow(
+      "Sağlayıcı adı (kimlik)",
+      "Küçük harf, rakam, tire ve alt çizgi; örn. nvidia-proxy. Var olan bir kimlik kullanılamaz.",
+      addIdInput,
+    ),
+    addFormRow(
+      "Base URL",
+      "OpenAI uyumlu API kökü ya da tam uç nokta: örn. https://api.example.com/v1 veya http://127.0.0.1:11434/v1. Loopback adresler yerel sayılır.",
+      addBaseUrlInput,
+    ),
+    addFormRow(
+      "Model",
+      "Sağlayıcının beklediği model kimliği; örn. gpt-4o-mini, z-ai/glm-5.3-flash veya qwen2.5vl:7b.",
+      addModelInput,
+    ),
+    addFormRow(
+      "API anahtarı (opsiyonel)",
+      "Boş bırakılabilir; yerel sunucular çoğunlukla anahtar istemez. Girilirse düz metin diske yazılmaz, DPAPI kasasına kaydedilir.",
+      addApiKeyInput,
+    ),
+  );
+  const addConsentInput = h("input");
+  addConsentInput.type = "checkbox";
+  addConsentInput.id = "provider-add-consent";
+  const addConsentSwitch = h("label", "switch");
+  addConsentSwitch.append(addConsentInput, h("span", "track"));
+  const addConsentRow = h("div", "field");
+  const addConsentInfo = h("div", "field-info");
+  addConsentInfo.append(
+    h("span", "field-label", "Bulut sağlayıcı izni"),
+    h(
+      "span",
+      "field-help",
+      "Adres bulut (loopback dışı) ise istek gönderilmesine açıkça izin verir. İşaretlemezseniz sağlayıcı eklenir ama siz izin verene kadar çalıştırma engellenir.",
+    ),
+  );
+  const addConsentControl = h("div", "field-control");
+  addConsentControl.append(addConsentSwitch);
+  addConsentRow.append(addConsentInfo, addConsentControl);
+  addGroupEl.append(addConsentRow);
+  const addError = h("p", "tab-note integration-error");
+  addError.hidden = true;
+  addGroupEl.append(addError);
+  const addActions = h("div", "key-row");
+  const addSubmitButton = h("button", "btn btn-primary btn-sm", "Sağlayıcıyı ekle ve seç");
+  addSubmitButton.type = "button";
+  addSubmitButton.id = "provider-add-submit";
+  addActions.append(addSubmitButton);
+  addGroupEl.append(addActions);
+  const showAddError = (message: string): void => {
+    addError.textContent = message;
+    addError.hidden = false;
+    setSaveStatus(message, "error");
+  };
+  const submitAddProvider = async (): Promise<void> => {
+    addError.hidden = true;
+    addError.textContent = "";
+    const id = addIdInput.value.trim();
+    const baseUrl = addBaseUrlInput.value.trim();
+    const model = addModelInput.value.trim();
+    if (!id) {
+      showAddError("Sağlayıcı adı gerekli.");
+      addIdInput.focus();
+      return;
+    }
+    if (!baseUrl) {
+      showAddError("Base URL gerekli.");
+      addBaseUrlInput.focus();
+      return;
+    }
+    if (!model) {
+      showAddError("Model adı gerekli.");
+      addModelInput.focus();
+      return;
+    }
+    const key = addApiKeyInput.value.trim();
+    const input: AddProviderInput = {
+      id,
+      baseUrl,
+      model,
+      consent: addConsentInput.checked,
+      ...(key ? { apiKey: key } : {}),
+    };
+    addSubmitButton.disabled = true;
+    addSubmitButton.textContent = "Ekleniyor…";
+    try {
+      const result = await skyfall.addProvider(input);
+      if (!result.ok) {
+        addSubmitButton.disabled = false;
+        addSubmitButton.textContent = "Sağlayıcıyı ekle ve seç";
+        showAddError(result.errors[0] ?? "Sağlayıcı eklenemedi.");
+        return;
+      }
+      addApiKeyInput.value = "";
+      const added = result.state.providers.find((provider) => provider.active);
+      applyState(result.state);
+      modelSearchQuery = "";
+      modelQueryProvider = null;
+      renderSettingsTab(true);
+      const hint = providerBlockerHint(added?.blockers ?? []);
+      setSaveStatus(
+        hint
+          ? `Sağlayıcı eklendi ve etkinleştirildi.${hint}`
+          : "Sağlayıcı eklendi ve etkinleştirildi. Bağlantıyı test edip çalıştırabilirsiniz.",
+        hint ? null : "ok",
+      );
+    } catch (error) {
+      addSubmitButton.disabled = false;
+      addSubmitButton.textContent = "Sağlayıcıyı ekle ve seç";
+      showAddError(error instanceof Error ? error.message : "Sağlayıcı eklenemedi.");
+    }
+  };
+  addSubmitButton.addEventListener("click", () => {
+    void submitAddProvider();
+  });
+  for (const input of [addIdInput, addBaseUrlInput, addModelInput, addApiKeyInput]) {
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      void submitAddProvider();
+    });
+  }
+  panel.append(addGroupEl);
+
   const active = state.providers.find((provider) => provider.active);
   if (!active) {
     addNote(panel, "Etkin sağlayıcı profili bulunamadı.");
@@ -2782,6 +2980,42 @@ function buildProviderTab(panel: HTMLElement): void {
     const list = h("ul", "blocker-list padded");
     for (const blocker of active.blockers) list.append(h("li", "", blocker.message));
     summaryCard.append(list);
+  }
+  if (active.preset === "custom") {
+    const deleteRow = h("div", "key-row");
+    const deleteButton = h("button", "btn btn-ghost btn-sm", "Sağlayıcıyı sil");
+    deleteButton.type = "button";
+    deleteButton.id = "provider-remove-button";
+    deleteButton.addEventListener("click", () => {
+      const providerId = active.id;
+      const providerName = active.name;
+      openConfirm(
+        `${providerName} sağlayıcısı silinsin mi?`,
+        "Özel sağlayıcı profili, kayıtlı API anahtarı ve test sonucu kaldırılır. Bu işlem geri alınamaz.",
+        "Sil",
+        () => {
+          void (async () => {
+            try {
+              const result = await skyfall.removeProvider(providerId);
+              if (!result.ok) {
+                setSaveStatus(result.errors[0] ?? "Sağlayıcı silinemedi.", "error");
+                return;
+              }
+              applyState(result.state);
+              renderSettingsTab(true);
+              setSaveStatus("Sağlayıcı silindi.", "ok");
+            } catch (error) {
+              setSaveStatus(
+                error instanceof Error ? error.message : "Sağlayıcı silinemedi.",
+                "error",
+              );
+            }
+          })();
+        },
+      );
+    });
+    deleteRow.append(deleteButton);
+    summaryCard.append(deleteRow);
   }
   summaryWrap.append(summaryCard);
   summaryGroup.append(summaryWrap);
@@ -2851,11 +3085,15 @@ function buildProviderTab(panel: HTMLElement): void {
         return;
       }
       applyState(result.state);
+      const savedProvider = result.state.providers.find((provider) => provider.id === providerId);
+      const keyHint = providerBlockerHint(savedProvider?.blockers ?? []);
       setSaveStatus(
-        result.state.vault.persistent
-          ? "Anahtar DPAPI kasasına kaydedildi."
-          : "Anahtar oturum belleğine alındı.",
-        "ok",
+        `${
+          result.state.vault.persistent
+            ? "Anahtar DPAPI kasasına kaydedildi."
+            : "Anahtar oturum belleğine alındı."
+        }${keyHint}`,
+        keyHint ? null : "ok",
       );
       if (isEditingSettings()) renderSettingsTab(true);
     } catch (error) {
@@ -2929,17 +3167,99 @@ function buildProviderTab(panel: HTMLElement): void {
     ),
   );
   if (!discovered) {
-    modelGroup.append(
-      h(
-        "p",
-        "tab-note model-empty",
-        state.catalog.error
-          ? `Katalog alınamadı: ${state.catalog.error} Özel profillerde model alanını aşağıdaki profil ayarlarından düzenleyebilirsiniz.`
-          : active.id === "google" || active.preset === "google"
-            ? `Google Gemini doğrudan API ile çalışır; varsayılan model ${active.model || "gemini-flash-latest"}. Görüntü destekli model listesini görmek için “Kataloğu yenile”ye basın; modeli gelişmiş profil ayarlarından da değiştirebilirsiniz.`
-            : "Bu profil OpenCode kataloğunda bulunamadı. Görüntü destekli modelleri otomatik listelemek için “Kataloğu yenile”ye basın; özel profillerde model alanı aşağıdaki profil ayarlarındadır.",
-      ),
-    );
+    if (active.preset === "custom") {
+      modelGroup.append(
+        h(
+          "p",
+          "tab-note model-empty",
+          "Özel sağlayıcı: model adını ve base URL'yi elle girip kaydedin. Görüntü desteği varsayılan olarak açıktır; kapatmak için gelişmiş profil ayarlarını kullanın.",
+        ),
+      );
+      const customModelRow = h("div", "model-search-row key-row");
+      const customModelInput = h("input", "inp");
+      customModelInput.id = "provider-custom-model-input";
+      customModelInput.type = "text";
+      customModelInput.autocomplete = "off";
+      customModelInput.spellcheck = false;
+      customModelInput.placeholder = "Model kimliği (örn. gpt-4o-mini)";
+      customModelInput.setAttribute("aria-label", "Özel sağlayıcı modeli");
+      customModelInput.value = active.model;
+      const customModelSave = h("button", "btn btn-sm", "Modeli kaydet");
+      customModelSave.type = "button";
+      customModelSave.id = "provider-custom-model-save";
+      const saveCustomModel = async (): Promise<void> => {
+        const value = customModelInput.value.trim();
+        if (!value) {
+          setSaveStatus("Model adı gerekli.", "error");
+          return;
+        }
+        customModelSave.disabled = true;
+        try {
+          const result = await skyfall.selectModel(active.id, value);
+          customModelSave.disabled = false;
+          if (!result.ok) {
+            setSaveStatus(result.errors[0] ?? "Model kaydedilemedi.", "error");
+            return;
+          }
+          applyState(result.state);
+          renderSettingsTab(true);
+          setSaveStatus("Model kaydedildi.", "ok");
+        } catch (error) {
+          customModelSave.disabled = false;
+          setSaveStatus(error instanceof Error ? error.message : "Model kaydedilemedi.", "error");
+        }
+      };
+      customModelSave.addEventListener("click", () => {
+        void saveCustomModel();
+      });
+      customModelInput.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        void saveCustomModel();
+      });
+      customModelRow.append(customModelInput, customModelSave);
+      modelGroup.append(customModelRow);
+      const customUrlRow = h("div", "model-search-row key-row");
+      const customUrlInput = h("input", "inp");
+      customUrlInput.id = "provider-custom-base-url-input";
+      customUrlInput.type = "text";
+      customUrlInput.autocomplete = "off";
+      customUrlInput.spellcheck = false;
+      customUrlInput.placeholder = "https://api.example.com/v1";
+      customUrlInput.setAttribute("aria-label", "Özel sağlayıcı base URL");
+      customUrlInput.value = active.baseUrl;
+      const customUrlSave = h("button", "btn btn-ghost btn-sm", "Base URL kaydet");
+      customUrlSave.type = "button";
+      customUrlSave.id = "provider-custom-base-url-save";
+      customUrlSave.addEventListener("click", () => {
+        const value = customUrlInput.value.trim();
+        if (!value) {
+          setSaveStatus("Base URL gerekli.", "error");
+          return;
+        }
+        const providerId = active.id;
+        customUrlSave.disabled = true;
+        void savePatch({ providers: { profiles: { [providerId]: { baseUrl: value } } } }).then(
+          () => {
+            renderSettingsTab(true);
+          },
+        );
+      });
+      customUrlRow.append(customUrlInput, customUrlSave);
+      modelGroup.append(customUrlRow);
+    } else {
+      modelGroup.append(
+        h(
+          "p",
+          "tab-note model-empty",
+          state.catalog.error
+            ? `Katalog alınamadı: ${state.catalog.error} Özel profillerde model alanını aşağıdaki profil ayarlarından düzenleyebilirsiniz.`
+            : active.id === "google" || active.preset === "google"
+              ? `Google Gemini doğrudan API ile çalışır; varsayılan model ${active.model || "gemini-flash-latest"}. Görüntü destekli model listesini görmek için “Kataloğu yenile”ye basın; modeli gelişmiş profil ayarlarından da değiştirebilirsiniz.`
+              : "Bu profil OpenCode kataloğunda bulunamadı. Görüntü destekli modelleri otomatik listelemek için “Kataloğu yenile”ye basın; özel profillerde model alanı aşağıdaki profil ayarlarındadır.",
+        ),
+      );
+    }
   } else if (discovered.models.length === 0) {
     modelGroup.append(
       h(
@@ -3071,6 +3391,7 @@ function buildProviderTab(panel: HTMLElement): void {
     cap ? "Yeniden test et" : "Bağlantıyı test et",
   );
   testBtn.type = "button";
+  testBtn.id = "provider-test-button";
   testBtn.addEventListener("click", () => {
     const providerId = active.id;
     testBtn.disabled = true;
@@ -3084,8 +3405,17 @@ function buildProviderTab(panel: HTMLElement): void {
           testBtn.disabled = false;
           testBtn.textContent = "Bağlantıyı test et";
         }
-        if (result.ok) setSaveStatus("Sağlayıcı testi geçti.", "ok");
-        else setSaveStatus(result.errors[0] ?? "Sağlayıcı testi başarısız.", "error");
+        if (result.ok) {
+          setSaveStatus("Sağlayıcı testi geçti.", "ok");
+        } else {
+          const capHint = result.capability?.blocked
+            ? providerBlockerHint(result.capability.blockers)
+            : "";
+          setSaveStatus(
+            `${result.errors[0] ?? "Sağlayıcı testi başarısız."}${capHint}`,
+            "error",
+          );
+        }
       })
       .catch((error: unknown) => {
         testBtn.disabled = false;
@@ -3094,7 +3424,7 @@ function buildProviderTab(panel: HTMLElement): void {
       });
   });
   capGroup.append(testBtn);
-  if (canShowLevel("advanced")) panel.append(capGroup);
+  panel.append(capGroup);
 
   addGroup(panel, "İZİNLER", [
     {
@@ -4877,9 +5207,18 @@ async function saveOnboardingKey(providerId: string, input: HTMLInputElement): P
   }
   input.value = "";
   applyState(result.state);
-  onboardingNotice = result.state.vault.persistent
-    ? { text: "API anahtarı DPAPI kasasına kaydedildi.", tone: "ok" }
-    : { text: "Kasa kullanılamıyor; anahtar yalnızca bu oturumda tutuluyor.", tone: "error" };
+  const savedProvider = result.state.providers.find((provider) => provider.id === providerId);
+  const hint = providerBlockerHint(savedProvider?.blockers ?? []);
+  if (!result.state.vault.persistent) {
+    onboardingNotice = { text: "Kasa kullanılamıyor; anahtar yalnızca bu oturumda tutuluyor.", tone: "error" };
+  } else if (hint) {
+    onboardingNotice = {
+      text: `API anahtarı DPAPI kasasına kaydedildi.${hint}`,
+      tone: "error",
+    };
+  } else {
+    onboardingNotice = { text: "API anahtarı DPAPI kasasına kaydedildi.", tone: "ok" };
+  }
   renderOnboarding(true);
   return true;
 }

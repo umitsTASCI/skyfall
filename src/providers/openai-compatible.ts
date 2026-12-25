@@ -14,16 +14,51 @@ export interface OpenAICompatibleOptions {
 }
 
 interface StreamDelta {
-  content?: string;
+  content?: unknown;
+  reasoning_content?: unknown;
 }
 
 interface StreamChoice {
   delta?: StreamDelta;
   message?: StreamDelta;
+  text?: unknown;
 }
 
 interface StreamPayload {
   choices?: StreamChoice[];
+  error?: unknown;
+}
+
+// Users paste either the API root (`https://host/v1`) or the full chat
+// completions endpoint (`https://host/v1/chat/completions`). Both must reach
+// the same endpoint instead of doubling the path.
+export function chatCompletionsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (/\/chat\/completions$/i.test(trimmed)) return trimmed;
+  return `${trimmed}/chat/completions`;
+}
+
+export function modelsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  const root = trimmed.replace(/\/chat\/completions$/i, "");
+  return `${root}/models`;
+}
+
+function contentText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (typeof part === "object" && part !== null) {
+          const text = (part as { text?: unknown }).text;
+          if (typeof text === "string") return text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  return "";
 }
 
 function extractText(payload: unknown): string {
@@ -32,8 +67,25 @@ function extractText(payload: unknown): string {
   if (!Array.isArray(choices) || choices.length === 0) return "";
   const first = choices[0];
   if (!first) return "";
-  const content = first.delta?.content ?? first.message?.content;
-  return typeof content === "string" ? content : "";
+  const content = first.delta?.content ?? first.message?.content ?? first.text;
+  return contentText(content);
+}
+
+function extractError(payload: unknown): string | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const error = (payload as StreamPayload).error;
+  if (!error) return null;
+  if (typeof error === "string") return error;
+  if (typeof error === "object") {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim().length > 0) return message;
+    try {
+      return JSON.stringify(error).slice(0, 300);
+    } catch {
+      return "provider error";
+    }
+  }
+  return "provider error";
 }
 
 function redactKey(text: string, apiKey: string | undefined): string {
@@ -87,7 +139,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
     const { baseUrl, model, apiKey, temperature, maxTokens, headers, timeoutMs } = this.options;
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const url = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
+    const url = chatCompletionsUrl(baseUrl);
     const body: Record<string, unknown> = {
       model,
       stream: true,
@@ -135,12 +187,22 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         });
       }
 
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
       if (!response.ok) {
         let detail = "";
         try {
           detail = (await response.text()).slice(0, 500);
         } catch {
           detail = "";
+        }
+        // Many providers wrap the real reason in a JSON error envelope even on
+        // HTTP errors; surface the inner message instead of raw JSON.
+        try {
+          const parsed: unknown = detail ? JSON.parse(detail) : null;
+          const inner = extractError(parsed);
+          if (inner) detail = inner;
+        } catch {
+          // Keep the raw detail when it is not JSON.
         }
         throw new ProviderError(
           redactKey(`Provider returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`, apiKey),
@@ -151,45 +213,111 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         throw new ProviderError("Provider returned an empty stream.");
       }
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      const parseLine = (rawLine: string): { text?: string; done?: boolean } => {
-        const line = rawLine.replace(/\r$/, "");
-        if (!line.startsWith("data:")) return {};
-        const data = line.slice(5).trim();
-        if (!data) return {};
-        if (data === "[DONE]") return { done: true };
+      const parseJsonBody = (raw: string): string => {
+        const trimmed = raw.trim();
+        if (!trimmed) throw new ProviderError("Provider returned an empty response.");
+        let payload: unknown;
         try {
-          return { text: extractText(JSON.parse(data)) };
+          payload = JSON.parse(trimmed);
         } catch {
-          return {};
+          const snippet = redactKey(trimmed.slice(0, 200), apiKey);
+          throw new ProviderError(`Provider returned an unreadable response: ${snippet}`);
         }
+        const errorText = extractError(payload);
+        if (errorText !== null) {
+          throw new ProviderError(redactKey(`Provider error: ${errorText}`, apiKey));
+        }
+        const text = extractText(payload);
+        if (!text) throw new ProviderError("Provider returned an empty response.");
+        return text;
       };
 
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+
       try {
+        // A provider that ignores `stream: true` answers with a single JSON
+        // document instead of SSE. Handle it instead of silently yielding
+        // nothing and ending the session with "stream ended without done".
+        if (contentType.includes("application/json") && !contentType.includes("text/event-stream")) {
+          let raw = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            raw += decoder.decode(value, { stream: true });
+          }
+          raw += decoder.decode();
+          yield parseJsonBody(raw);
+          return;
+        }
+
+        let buffer = "";
+        let rawBody = "";
+        let sawDataLine = false;
+        let doneSeen = false;
+
+        const parseLine = (rawLine: string): { text?: string; done?: boolean; error?: string } => {
+          const line = rawLine.replace(/\r$/, "");
+          if (!line.startsWith("data:")) return {};
+          const data = line.slice(5).trim();
+          if (!data) return {};
+          if (data === "[DONE]") return { done: true };
+          try {
+            const payload: unknown = JSON.parse(data);
+            const errorText = extractError(payload);
+            if (errorText !== null) return { error: errorText };
+            return { text: extractText(payload) };
+          } catch {
+            return {};
+          }
+        };
+
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+          const decoded = decoder.decode(value, { stream: true });
+          rawBody += decoded;
+          buffer += decoded;
           let newline = buffer.indexOf("\n");
           while (newline >= 0) {
             const line = buffer.slice(0, newline);
             buffer = buffer.slice(newline + 1);
+            if (line.startsWith("data:")) sawDataLine = true;
             const parsed = parseLine(line);
-            if (parsed.done) return;
+            if (parsed.error) {
+              throw new ProviderError(redactKey(`Provider error: ${parsed.error}`, apiKey));
+            }
+            if (parsed.done) {
+              doneSeen = true;
+              return;
+            }
             if (parsed.text) yield parsed.text;
             newline = buffer.indexOf("\n");
           }
         }
-        buffer += decoder.decode();
+        const tail = decoder.decode();
+        rawBody += tail;
+        buffer += tail;
         if (buffer.trim()) {
+          if (buffer.startsWith("data:")) sawDataLine = true;
           const parsed = parseLine(buffer);
-          if (!parsed.done && parsed.text) yield parsed.text;
+          if (parsed.error) {
+            throw new ProviderError(redactKey(`Provider error: ${parsed.error}`, apiKey));
+          }
+          if (parsed.done) doneSeen = true;
+          else if (parsed.text) yield parsed.text;
+        }
+        if (doneSeen) return;
+        if (!sawDataLine) {
+          if (rawBody.trim()) {
+            yield parseJsonBody(rawBody);
+            return;
+          }
+          throw new ProviderError("Provider returned an empty response.");
         }
       } catch (error) {
         if (prompt.signal?.aborted) return;
+        if (error instanceof ProviderError) throw error;
         const raw = error instanceof Error ? error.message : "stream error";
         const message = redactKey(raw, apiKey);
         throw new ProviderError(`Provider stream failed: ${message}`, {

@@ -249,6 +249,17 @@ export type HostChannel =
   | "skyfall:voice-level"
   | "skyfall:live-audio";
 
+export interface AddProviderInput {
+  id: string;
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  local?: boolean;
+  vision?: boolean;
+  consent?: boolean;
+  transport?: ProviderTransport;
+}
+
 export type ConfigUpdateResult =
   | { ok: true; state: HostState }
   | { ok: false; errors: string[] };
@@ -316,6 +327,8 @@ export interface SkyfallBridge {
   importConfigFile(): Promise<ConfigFileImportResult>;
   setApiKey(providerId: string, key: string): Promise<ConfigUpdateResult>;
   clearApiKey(providerId: string): Promise<ConfigUpdateResult>;
+  addProvider(input: AddProviderInput): Promise<ConfigUpdateResult>;
+  removeProvider(providerId: string): Promise<ConfigUpdateResult>;
   testProvider(providerId: string): Promise<TestProviderResult>;
   selectProvider(providerId: string): Promise<ConfigUpdateResult>;
   selectModel(providerId: string, modelId: string): Promise<ConfigUpdateResult>;
