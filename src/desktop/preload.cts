@@ -59,6 +59,10 @@ const api: SkyfallBridge = {
   cancel: () => invoke("skyfall:cancel") as Promise<void>,
   startListening: () => invoke("skyfall:voice-listen") as Promise<VoiceActionResult>,
   stopListening: () => invoke("skyfall:voice-stop") as Promise<void>,
+  setVoiceMuted: (muted: boolean) =>
+    invoke("skyfall:voice-mute", muted) as Promise<VoiceActionResult>,
+  setVoiceReplyMode: (speakReplies: boolean) =>
+    invoke("skyfall:voice-reply-mode", speakReplies) as Promise<ConfigUpdateResult>,
   speak: (text: string) => invoke("skyfall:voice-speak", text) as Promise<VoiceActionResult>,
   installWhisper: () => invoke("skyfall:voice-whisper-install") as Promise<VoiceActionResult>,
   listTtsVoices: () => invoke("skyfall:voice-voices") as Promise<TtsVoiceInfo[]>,

@@ -30,17 +30,18 @@ export interface VoiceAudioCallbacks {
 }
 
 export const DEFAULT_VOICE_AUDIO_SETTINGS: VoiceAudioSettings = {
-  silenceMs: 850,
+  silenceMs: 600,
   minSpeechMs: 250,
   maxUtteranceMs: 15000,
   partials: true,
-  partialIntervalMs: 800,
+  partialIntervalMs: 300,
   bargeIn: true,
   effects: true,
 };
 
 const TARGET_SAMPLE_RATE = 16000;
-const PROCESSOR_BUFFER = 2048;
+// 1024 samples at 48 kHz ≈ 21 ms, keeping mic-to-server latency low.
+const PROCESSOR_BUFFER = 1024;
 const PRE_ROLL_CHUNKS = 6;
 const MIN_NOISE_FLOOR = 0.0018;
 
@@ -186,6 +187,7 @@ export class VoiceAudioEngine {
   private active = false;
   private starting: Promise<void> | null = null;
   private startToken = 0;
+  private muted = false;
   private ttsSpeaking = false;
   private noiseFloor = 0.004;
   private speaking = false;
@@ -209,6 +211,24 @@ export class VoiceAudioEngine {
 
   get isSpeaking(): boolean {
     return this.speaking;
+  }
+
+  get isMuted(): boolean {
+    return this.muted;
+  }
+
+  // Mute blocks outgoing audio (streaming, VAD, partials, levels) while the
+  // microphone graph stays open for an instant unmute.
+  setMuted(muted: boolean): void {
+    const next = muted === true;
+    if (this.muted === next) return;
+    this.muted = next;
+    if (next) {
+      this.resetVad(false);
+      if (this.active) this.emitLevel(0, 0, false);
+    } else {
+      this.lastLevelAt = 0;
+    }
   }
 
   start(settings: VoiceAudioSettings): Promise<void> {
@@ -418,6 +438,7 @@ export class VoiceAudioEngine {
     this.processor = null;
     this.sink = null;
     this.active = false;
+    this.muted = false;
     this.ttsSpeaking = false;
     this.resetVad(true);
   }
@@ -448,6 +469,7 @@ export class VoiceAudioEngine {
 
   private onAudio(event: AudioProcessingEvent): void {
     if (!this.active || !this.ctx) return;
+    if (this.muted) return;
     const input = event.inputBuffer.getChannelData(0);
     const now = performance.now();
     const chunk = new Float32Array(input.length);
@@ -536,7 +558,7 @@ export class VoiceAudioEngine {
       } else if (
         this.settings.partials &&
         !this.settings.streamAudio &&
-        elapsedMs >= 420 &&
+        elapsedMs >= 220 &&
         now - this.lastPartialAt >= this.settings.partialIntervalMs
       ) {
         this.lastPartialAt = now;
@@ -549,7 +571,7 @@ export class VoiceAudioEngine {
       }
     }
 
-    if (now - this.lastLevelAt >= 45) {
+    if (now - this.lastLevelAt >= 33) {
       this.emitLevel(rms, peak, this.speaking);
     }
   }

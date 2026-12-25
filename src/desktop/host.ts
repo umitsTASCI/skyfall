@@ -168,6 +168,8 @@ export interface ProviderFactoryInput {
 export interface VoiceCaptureController {
   start(settings: VoiceCaptureSettings): void;
   update(settings: VoiceCaptureSettings): void;
+  // Keeps the microphone stream alive while blocking outgoing audio.
+  mute?(muted: boolean): void;
   stop(): void;
   ttsSpeaking(speaking: boolean): void;
 }
@@ -473,6 +475,8 @@ export class AgentHost {
   private liveSessionToken = 0;
   private livePhase: VoicePhase = "off";
   private livePartial: string | undefined;
+  // Mic mute for the live loop: capture stays open, outgoing audio is dropped.
+  private voiceMuted = false;
   private liveFollowUpUntil = 0;
   private liveQueue: Promise<void> = Promise.resolve();
   private livePendingFinals = 0;
@@ -2382,6 +2386,40 @@ export class AgentHost {
     this.emitState();
   }
 
+  // Google-Live-style mute: the live session and capture pipeline stay alive,
+  // but the microphone sends no audio and produces no captions/utterances.
+  setVoiceMuted(mutedInput: boolean): VoiceActionResult {
+    if (this.disposed) return { ok: false, code: "disposed", message: "Skyfall kapanıyor." };
+    if (!this.liveActive) {
+      return { ok: false, code: "not_live", message: "Canlı dinleme etkin değil." };
+    }
+    const muted = mutedInput === true;
+    if (this.voiceMuted === muted) return { ok: true };
+    this.voiceMuted = muted;
+    if (muted) {
+      this.livePartial = undefined;
+      const partialAbort = this.livePartialAbort;
+      this.livePartialAbort = null;
+      this.livePartialBusy = false;
+      if (partialAbort) partialAbort.abort();
+    }
+    const capture = this.captureController;
+    if (capture?.mute) {
+      try {
+        capture.mute(muted);
+      } catch {
+        // Capture mute is best effort; host-side gating still blocks audio.
+      }
+    }
+    this.emit("skyfall:voice-level", { rms: 0, peak: 0, speaking: false });
+    if (muted && this.livePhase === "hearing") {
+      this.setLivePhase("listening");
+    } else {
+      this.emitState();
+    }
+    return { ok: true };
+  }
+
   async speak(textInput: unknown): Promise<VoiceActionResult> {
     if (this.disposed) return { ok: false, code: "disposed", message: "Skyfall kapanıyor." };
     if (typeof textInput !== "string") {
@@ -2558,7 +2596,7 @@ export class AgentHost {
       minSpeechMs: voice.minSpeechMs,
       maxUtteranceMs: voice.maxUtteranceMs,
       partials: voice.livePartials,
-      partialIntervalMs: 850,
+      partialIntervalMs: 300,
       bargeIn: voice.bargeIn,
       effects: voice.effects,
     };
@@ -2573,6 +2611,7 @@ export class AgentHost {
     this.resetGeminiTurnState(true);
     this.geminiError = undefined;
     this.liveActive = true;
+    this.voiceMuted = false;
     this.livePartial = undefined;
     this.liveFollowUpUntil = 0;
     this.livePhase = "off";
@@ -2889,6 +2928,13 @@ export class AgentHost {
       event: { kind: "reply_partial", text },
       at: this.now(),
     });
+    if (
+      !this.config.voice.speakReplies &&
+      !this.geminiToolRun &&
+      (this.livePhase === "hearing" || this.livePhase === "listening")
+    ) {
+      this.setLivePhase("thinking");
+    }
   }
 
   private flushGeminiReply(): void {
@@ -3064,15 +3110,19 @@ export class AgentHost {
     }
 
     if (event.audio.length > 0) {
-      this.geminiTurnHadAudio = true;
-      for (const chunk of event.audio) {
-        this.emit("skyfall:live-audio", {
-          kind: "audio",
-          data: chunk,
-          mimeType: GEMINI_LIVE_OUTPUT_MIME,
-        } satisfies LiveAudioEvent);
+      // Reply mode "text": keep the transcript, drop the spoken audio so no
+      // playback starts and the turn returns to listening immediately.
+      if (this.config.voice.speakReplies) {
+        this.geminiTurnHadAudio = true;
+        for (const chunk of event.audio) {
+          this.emit("skyfall:live-audio", {
+            kind: "audio",
+            data: chunk,
+            mimeType: GEMINI_LIVE_OUTPUT_MIME,
+          } satisfies LiveAudioEvent);
+        }
+        this.markGeminiPlaybackPending(token);
       }
-      this.markGeminiPlaybackPending(token);
     }
 
     if (event.speechStarted) this.handleGeminiSpeechStarted(token);
@@ -3573,6 +3623,7 @@ export class AgentHost {
     this.resetGeminiTurnState(true);
     this.liveBackend = null;
     this.liveActive = false;
+    this.voiceMuted = false;
     this.livePartial = undefined;
     this.liveFollowUpUntil = 0;
     this.livePartialBusy = false;
@@ -3692,6 +3743,7 @@ export class AgentHost {
       return;
     }
     if (type === "audio") {
+      if (this.voiceMuted) return;
       if (!this.liveActive || this.liveBackend !== "gemini" || this.livePhase === "starting") return;
       const client = this.geminiClient;
       const data = event.pcmBase64;
@@ -3705,7 +3757,7 @@ export class AgentHost {
       return;
     }
     if (type === "level") {
-      if (!this.liveActive) return;
+      if (!this.liveActive || this.voiceMuted) return;
       const rms =
         typeof event.rms === "number" && Number.isFinite(event.rms)
           ? Math.min(1, Math.max(0, event.rms))
@@ -3718,6 +3770,7 @@ export class AgentHost {
       return;
     }
     if (type === "speech_start") {
+      if (this.voiceMuted) return;
       if (!this.liveActive || this.livePhase === "starting" || this.livePhase === "off") return;
       if (this.liveBackend === "gemini") {
         this.handleGeminiSpeechStarted(this.liveSessionToken);
@@ -3737,6 +3790,7 @@ export class AgentHost {
       return;
     }
     if (type === "partial") {
+      if (this.voiceMuted) return;
       if (!this.liveActive || this.liveBackend === "gemini" || !this.config.voice.livePartials) return;
       if (this.livePhase !== "hearing" && this.livePhase !== "listening") return;
       if (this.livePendingFinals > 0 || this.livePartialBusy) return;
@@ -3746,6 +3800,7 @@ export class AgentHost {
       return;
     }
     if (type === "utterance") {
+      if (this.voiceMuted) return;
       if (!this.liveActive || this.liveBackend === "gemini") return;
       if (this.livePhase === "starting" || this.livePhase === "off") return;
       if (!this.config.voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) return;
@@ -3782,6 +3837,7 @@ export class AgentHost {
         signal: abort.signal,
       });
       if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+      if (this.voiceMuted) return;
       if (this.livePhase !== "hearing" && this.livePhase !== "listening") return;
       const text = normalizeSpeechText(result.text, 400);
       if (!text) return;
@@ -3804,6 +3860,7 @@ export class AgentHost {
     token: number,
   ): Promise<void> {
     if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+    if (this.voiceMuted) return;
     const voice = this.config.voice;
     if (!voice.enabled || voice.stt === "off" || voice.stt === "provider") return;
     if (this.running && voice.bargeIn) {
@@ -4157,6 +4214,17 @@ export class AgentHost {
         }
       }
     }
+    if (this.liveActive && prevVoice.speakReplies !== nextVoice.speakReplies) {
+      if (!nextVoice.speakReplies && this.liveBackend === "gemini") {
+        // Switching to written replies silences an in-progress spoken answer;
+        // the transcript keeps streaming and the turn still completes.
+        this.geminiTurnHadAudio = false;
+        this.stopGeminiPlayback(true);
+        if (!this.geminiToolRun && this.livePhase === "speaking") {
+          this.setLivePhase("thinking");
+        }
+      }
+    }
     if (prevVoice.whisperThreads !== nextVoice.whisperThreads && this.whisperService) {
       try {
         void this.whisperService
@@ -4245,12 +4313,14 @@ export class AgentHost {
       bargeIn: voice.bargeIn,
       effects: voice.effects,
       ttsVoice: voice.ttsVoice,
+      replyMode: voice.speakReplies ? "voice" : "text",
       live: {
         available: liveAvailable,
         active: this.liveActive,
         phase: this.liveActive ? this.livePhase : "off",
         ...(this.livePartial === undefined ? {} : { partial: this.livePartial }),
         ...(this.liveActive && this.liveBackend ? { backend: this.liveBackend } : {}),
+        muted: this.liveActive && this.voiceMuted,
       },
       gemini: {
         keyConfigured: this.resolveGeminiKey() !== undefined,

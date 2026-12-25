@@ -130,10 +130,12 @@ function fakeCapture(): {
   updates: VoiceCaptureSettings[];
   stops: () => number;
   tts: boolean[];
+  mutes: boolean[];
 } {
   const starts: VoiceCaptureSettings[] = [];
   const updates: VoiceCaptureSettings[] = [];
   const tts: boolean[] = [];
+  const mutes: boolean[] = [];
   let stops = 0;
   const controller: VoiceCaptureController = {
     start(settings) {
@@ -148,8 +150,11 @@ function fakeCapture(): {
     ttsSpeaking(speaking) {
       tts.push(speaking);
     },
+    mute(muted) {
+      mutes.push(muted);
+    },
   };
-  return { controller, starts, updates, tts, stops: () => stops };
+  return { controller, starts, updates, tts, mutes, stops: () => stops };
 }
 
 function fakeTts(): { engine: TtsEngine; spoken: string[] } {
@@ -328,6 +333,7 @@ function configureGeminiHost(
       liveBackend: "gemini",
       geminiModel: "gemini-4-live",
       geminiVoice: "Kore",
+      speakReplies: true,
       ...options.voice,
     },
     privacy: {
@@ -1277,11 +1283,11 @@ test("host: gemini live session streams audio, transcribes, plays replies, runs 
     socket.setupComplete();
     await waitFor(() => capture.starts.length === 1);
     assert.deepEqual(capture.starts[0], {
-      silenceMs: 850,
+      silenceMs: 600,
       minSpeechMs: 250,
       maxUtteranceMs: 15000,
       partials: true,
-      partialIntervalMs: 850,
+      partialIntervalMs: 300,
       bargeIn: true,
       effects: true,
       streamAudio: true,
@@ -2120,11 +2126,11 @@ test("host: gemini setup failure falls back to local whisper or stops rejected",
       socket.receive({ error: { code: 401, message: "API key not valid: AIza-fallback-key" } });
       await waitFor(() => capture.starts.length === 1);
       assert.deepEqual(capture.starts[0], {
-        silenceMs: 850,
+        silenceMs: 600,
         minSpeechMs: 250,
         maxUtteranceMs: 15000,
         partials: true,
-        partialIntervalMs: 850,
+        partialIntervalMs: 300,
         bargeIn: true,
         effects: true,
       });
@@ -2372,5 +2378,213 @@ test("host: gemini runtime close or setting change stops the live session cleanl
     } finally {
       host.dispose();
     }
+  }
+});
+
+test("host: gemini live mute keeps the session alive, drops mic audio and resumes on unmute", async () => {
+  const sink = hostSink();
+  const capture = fakeCapture();
+  const tts = fakeTts();
+  const sockets: FakeSocket[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    emit: sink.emit,
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      geminiSocketFactory: (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    configureGeminiHost(host);
+    assert.equal((await host.setVoiceKey("AIza-mute-key")).ok, true);
+    assert.deepEqual(host.setVoiceMuted(true), {
+      ok: false,
+      code: "not_live",
+      message: "Canlı dinleme etkin değil.",
+    });
+    const { socket } = await startGeminiSession(host, sockets, capture);
+
+    host.handleVoiceCaptureEvent({ type: "audio", pcmBase64: "QUJDRA==" });
+    await waitFor(() => socket.frames("realtimeInput").length === 1);
+
+    assert.deepEqual(host.setVoiceMuted(true), { ok: true });
+    assert.deepEqual(capture.mutes, [true]);
+    const muted = host.getState().voice;
+    assert.equal(muted.listening, true);
+    assert.equal(muted.live.active, true);
+    assert.equal(muted.live.phase, "listening");
+    assert.equal(muted.live.muted, true);
+    assert.equal(muted.gemini.active, true);
+    assert.equal(socket.closed, false);
+
+    const eventsAtMute = sink.events.length;
+    // Muted: outgoing audio, VAD signals, partials and utterances are all dropped.
+    host.handleVoiceCaptureEvent({ type: "audio", pcmBase64: "QUJDRA==" });
+    host.handleVoiceCaptureEvent({ type: "speech_start" });
+    host.handleVoiceCaptureEvent({ type: "partial", wavBase64: "AAAA", durationMs: 100 });
+    host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: "AAAA", durationMs: 100, reason: "silence" });
+    await sleep(25);
+    assert.equal(socket.frames("realtimeInput").length, 1);
+    assert.equal(sink.events.length, eventsAtMute);
+    assert.equal(host.getState().voice.live.phase, "listening");
+    assert.equal(host.getState().voice.live.muted, true);
+
+    // Repeated mute is idempotent and does not re-notify capture.
+    assert.deepEqual(host.setVoiceMuted(true), { ok: true });
+    assert.deepEqual(capture.mutes, [true]);
+
+    // Unmute resumes streaming on the same live socket.
+    assert.deepEqual(host.setVoiceMuted(false), { ok: true });
+    assert.deepEqual(capture.mutes, [true, false]);
+    assert.equal(host.getState().voice.live.muted, false);
+    assert.equal(host.getState().voice.live.active, true);
+    host.handleVoiceCaptureEvent({ type: "audio", pcmBase64: "QUJDRA==" });
+    await waitFor(() => socket.frames("realtimeInput").length === 2);
+    assert.equal(socket.frames("realtimeInput").length, 2);
+
+    // Server transcripts work again after unmute.
+    socket.receive({ voiceActivity: { type: "ACTIVITY_START" } });
+    socket.receive({ serverContent: { inputTranscription: { text: "devam et" } } });
+    socket.receive({ voiceActivity: { type: "ACTIVITY_END" } });
+    await waitFor(() =>
+      sink.events.some(
+        (event) =>
+          event.type === "voice" && event.event.kind === "transcript" && event.event.text === "devam et",
+      ),
+    );
+
+    // Ending the live session clears mute and further mute calls fail closed.
+    assert.deepEqual(host.setVoiceMuted(true), { ok: true });
+    host.stopListening();
+    assert.equal(host.getState().voice.live.active, false);
+    assert.equal(host.getState().voice.live.muted, false);
+    assert.deepEqual(host.setVoiceMuted(false), {
+      ok: false,
+      code: "not_live",
+      message: "Canlı dinleme etkin değil.",
+    });
+    assert.equal(socket.closed, true);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: gemini written reply mode drops spoken audio, emits reply text and stops playback when toggled", async () => {
+  const sink = hostSink();
+  const capture = fakeCapture();
+  const tts = fakeTts();
+  const sockets: FakeSocket[] = [];
+  const store = new FileMemoryStore(null, null);
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    memoryStore: store,
+    emit: sink.emit,
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      geminiSocketFactory: (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    configureGeminiHost(host, { voice: { speakReplies: false } });
+    assert.equal((await host.setVoiceKey("AIza-text-key")).ok, true);
+    assert.equal(host.getState().voice.replyMode, "text");
+    const { socket } = await startGeminiSession(host, sockets, capture);
+
+    socket.receive({ serverContent: { outputTranscription: { text: "Klasör " } } });
+    await waitFor(() =>
+      sink.events.some(
+        (event) =>
+          event.type === "voice" &&
+          event.event.kind === "reply_partial" &&
+          event.event.text === "Klasör",
+      ),
+    );
+    // Written mode: text streams as the reply and the phase turns to thinking, not speaking.
+    assert.equal(host.getState().voice.live.phase, "thinking");
+    assert.equal(host.getState().voice.speaking, false);
+
+    socket.receive({ serverContent: { outputTranscription: { text: "açıldı" } } });
+    socket.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "QUJDREVGRw==" } }],
+        },
+      },
+    });
+    socket.receive({ serverContent: { turnComplete: true } });
+    await waitFor(() =>
+      sink.events.some((event) => event.type === "voice" && event.event.kind === "reply"),
+    );
+    const reply = sink.events.find(
+      (event) => event.type === "voice" && event.event.kind === "reply",
+    );
+    assert.ok(reply && reply.type === "voice" && reply.event.kind === "reply");
+    assert.equal(reply.event.text, "Klasör açıldı");
+    // No audio or flush was sent to the playback pipeline.
+    assert.deepEqual(sink.liveAudio, []);
+    assert.equal(tts.spoken.length, 0);
+    assert.equal(capture.tts.includes(true), false);
+    assert.equal(host.getState().voice.live.phase, "listening");
+    assert.equal(host.getState().voice.speaking, false);
+    await waitFor(() =>
+      store.snapshot().session.entries.some(
+        (entry) => entry.role === "assistant" && entry.text === "Klasör açıldı",
+      ),
+    );
+
+    // Switching to voice mid-session streams audio again.
+    assert.equal(host.updateConfig({ voice: { speakReplies: true } }).ok, true);
+    assert.equal(host.getState().voice.replyMode, "voice");
+    socket.receive({ serverContent: { outputTranscription: { text: "Sesli yanıt" } } });
+    socket.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "U0dWNA==" } }],
+        },
+      },
+    });
+    await waitFor(() => sink.liveAudio.length === 1);
+    assert.deepEqual(sink.liveAudio[0], {
+      kind: "audio",
+      data: "U0dWNA==",
+      mimeType: GEMINI_LIVE_OUTPUT_MIME,
+    });
+    host.handleVoiceCaptureEvent({ type: "playback", playing: true });
+    assert.equal(host.getState().voice.live.phase, "speaking");
+
+    // Switching back to written mid-turn stops playback at once; the turn ends as text.
+    assert.equal(host.updateConfig({ voice: { speakReplies: false } }).ok, true);
+    assert.deepEqual(sink.liveAudio[1], { kind: "stop" });
+    assert.equal(host.getState().voice.speaking, false);
+    assert.equal(host.getState().voice.live.phase, "thinking");
+    assert.equal(capture.tts.at(-1), false);
+
+    socket.receive({ serverContent: { turnComplete: true } });
+    await waitFor(() =>
+      sink.events.some(
+        (event) =>
+          event.type === "voice" &&
+          event.event.kind === "reply" &&
+          event.event.text === "Sesli yanıt",
+      ),
+    );
+    assert.equal(sink.liveAudio.length, 2);
+    assert.equal(host.getState().voice.live.phase, "listening");
+    assert.equal(host.getState().voice.speaking, false);
+    host.stopListening();
+  } finally {
+    host.dispose();
   }
 });

@@ -577,6 +577,53 @@ test("transport: AutoTransportPlannerProvider uses the fallback lazily on eligib
   }
 });
 
+test("transport: AutoTransportPlannerProvider surfaces the direct failure when the gateway also fails", async () => {
+  const primary = fakePlanner(
+    "primary",
+    new ProviderError("Provider request failed: fetch timed out", { status: 503 }),
+  );
+  const fallback = fakePlanner(
+    "fallback",
+    new ProviderError("OpenCode ağ geçidi hatası: Authorization failed", { status: 500 }),
+  );
+  const auto = new AutoTransportPlannerProvider(primary.provider, () => fallback.provider);
+  await assert.rejects(
+    async () => await collect(auto.stream({ ...PROMPT })),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError);
+      assert.equal(
+        error.message,
+        "OpenCode ağ geçidi hatası: Authorization failed · doğrudan istek: Provider request failed: fetch timed out",
+      );
+      assert.equal(error.status, 500);
+      assert.ok(error.cause instanceof ProviderError);
+      assert.equal((error.cause as ProviderError).status, 503);
+      return true;
+    },
+  );
+
+  // A non-ProviderError fallback (or a blank message) still keeps the cause visible.
+  for (const fallbackError of [new Error("socket hang up"), "boom"]) {
+    const other = fakePlanner("primary", new ProviderError("direct down", { status: 502 }));
+    const autoOther = new AutoTransportPlannerProvider(other.provider, () => ({
+      ...fakePlanner("fallback", "text").provider,
+      async *stream() {
+        throw fallbackError;
+      },
+    }));
+    await assert.rejects(
+      async () => await collect(autoOther.stream({ ...PROMPT })),
+      (error: unknown) => {
+        assert.ok(error instanceof ProviderError);
+        assert.match(error.message, /doğrudan istek: direct down/);
+        assert.equal(error.status, undefined);
+        assert.ok(error.cause instanceof ProviderError);
+        return true;
+      },
+    );
+  }
+});
+
 test("gateway: large vision payloads use loopback HTTP instead of argv", async () => {
   const { runner, calls } = fakeGateway(
     sessionHandler({

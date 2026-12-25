@@ -16,11 +16,28 @@ import {
   type WebContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
+import { setDefaultResultOrder } from "node:dns";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { setDefaultAutoSelectFamily } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+// Windows dual-stack networks can advertise an IPv6 route that blackholes
+// outbound connections while IPv4 works. Happy Eyeballs then stalls every
+// provider request for 10+ seconds; prefer IPv4 and keep the family fixed so
+// direct provider calls connect immediately.
+try {
+  setDefaultAutoSelectFamily(false);
+} catch {
+  // Older runtimes may not expose the toggle; IPv4-first still applies.
+}
+try {
+  setDefaultResultOrder("ipv4first");
+} catch {
+  // Best effort network tuning.
+}
 import { defaultConfigPath } from "../config/store.ts";
 import { FileSecretVault, type VaultCipher } from "../config/vault.ts";
 import { FileMemoryStore } from "../memory/store.ts";
@@ -57,10 +74,10 @@ const APP_URL = `${APP_ORIGIN}/index.html`;
 const PANEL_URL = `${APP_ORIGIN}/panel.html`;
 const SMOKE = process.env.SKYFALL_SMOKE_TEST === "1";
 
-const PANEL_WIDTH = 300;
-const PANEL_MIN_HEIGHT = 92;
-const PANEL_MAX_HEIGHT = 420;
-const PANEL_DEFAULT_HEIGHT = 120;
+const PANEL_WIDTH = 440;
+const PANEL_MIN_HEIGHT = 68;
+const PANEL_MAX_HEIGHT = 640;
+const PANEL_DEFAULT_HEIGHT = 68;
 const PANEL_MARGIN = 18;
 
 // Electron's safeStorage key lives in Local State under the userData directory.
@@ -679,6 +696,9 @@ function createRendererCapture(): VoiceCaptureController {
     update: (settings) => {
       sendToRendererWindow(mainWindow, "skyfall:voice-capture", { op: "update", settings });
     },
+    mute: (muted) => {
+      sendToRendererWindow(mainWindow, "skyfall:voice-capture", { op: "mute", muted });
+    },
     stop: () => {
       sendToRendererWindow(mainWindow, "skyfall:voice-capture", { op: "stop" });
     },
@@ -855,6 +875,16 @@ function registerIpc(): void {
   ipcMain.handle("skyfall:voice-stop", (event) => {
     assertAnySender(event);
     host?.stopListening();
+  });
+  ipcMain.handle("skyfall:voice-mute", (event, muted: unknown) => {
+    assertAnySender(event);
+    if (!host) return { ok: false, code: "host_not_ready", message: "Host not ready." };
+    return host.setVoiceMuted(muted === true);
+  });
+  ipcMain.handle("skyfall:voice-reply-mode", (event, speakReplies: unknown) => {
+    assertAnySender(event);
+    if (!host) return { ok: false, errors: ["Host not ready."] };
+    return host.updateConfig({ voice: { speakReplies: speakReplies === true } });
   });
   ipcMain.handle("skyfall:voice-speak", async (event, text: unknown) => {
     assertAnySender(event);

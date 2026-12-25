@@ -118,18 +118,18 @@ export function perceptionOptionsFromConfig(
     somEnabled: config.vision.somEnabled,
     somMaxTargets: config.vision.somMaxTargets,
     scanMaxNodes: 350,
-    scanTimeoutMs: 4000,
+    scanTimeoutMs: 1800,
     ocrEnabled: config.vision.ocrEnabled && config.vision.ocrBackend !== "off",
-    ocrIntervalMs: Math.max(250, Math.round(1000 / analyzeHz)),
-    ocrTimeoutMs: 8000,
-    ocrWaitMs: 2500,
-    staleOcrMs: Math.max(1500, Math.round(2000 / Math.max(0.1, analyzeHz))),
+    ocrIntervalMs: Math.max(150, Math.round(1000 / analyzeHz)),
+    ocrTimeoutMs: 3500,
+    ocrWaitMs: 900,
+    staleOcrMs: Math.max(1000, Math.round(1500 / Math.max(0.1, analyzeHz))),
     previewLongSide: DEFAULT_PREVIEW_LONG_SIDE,
-    firstFrameWaitMs: 1500,
-    scanWaitMs: 1500,
+    firstFrameWaitMs: 800,
+    scanWaitMs: 800,
     staleScanMs: Math.max(1000, Math.round(1000 / analyzeHz)),
-    updateIntervalMs: 500,
-    retryDelayMs: 250,
+    updateIntervalMs: 250,
+    retryDelayMs: 120,
     now: () => Date.now(),
   };
   return { ...base, ...overrides };
@@ -390,8 +390,11 @@ export class PerceptionWorker {
       await this.waitForFirstFrame(runId);
     }
     if (!this.running || runId !== this.runId || !this.latest) return null;
-    if (options.fresh) await this.ensureFreshScan(runId);
-    if (options.fresh) await this.ensureFreshOcr(runId);
+    // UIA target scan and local OCR are independent; refreshing both together
+    // cuts the worst-case wait before a planner turn in half.
+    if (options.fresh) {
+      await Promise.all([this.ensureFreshScan(runId), this.ensureFreshOcr(runId)]);
+    }
     if (!this.running || runId !== this.runId) return null;
     return this.world;
   }

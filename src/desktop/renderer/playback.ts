@@ -4,8 +4,8 @@
 // replies are never spoken twice.
 
 const OUTPUT_SAMPLE_RATE = 24000;
-const START_LEAD_SECONDS = 0.04;
-const END_HANGOVER_MS = 220;
+const START_LEAD_SECONDS = 0.015;
+const END_HANGOVER_MS = 80;
 
 function decodePcm16Base64(data: string): Float32Array | null {
   if (typeof data !== "string" || data.length < 4) return null;

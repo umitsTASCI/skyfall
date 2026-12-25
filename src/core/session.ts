@@ -213,24 +213,37 @@ export class AgentSession {
       turns = turn;
       this.emit({ type: "turn_started", turn });
 
+      // A fresh world snapshot and the latest frame are independent; fetch
+      // them together so the planner turn starts as soon as both are ready.
       let currentWorld: WorldState | null = null;
-      if (this.options.getWorld) {
-        try {
-          currentWorld = await this.options.getWorld({ fresh: true });
-        } catch {
-          currentWorld = null;
-        }
-      }
-
-      const prompt = buildPlannerPrompt(task, currentWorld, history, promptContext);
       let frame: ProviderImage | null = null;
-      if (this.options.captureFrame) {
-        try {
-          frame = await this.options.captureFrame();
-        } catch {
-          frame = null;
-        }
+      {
+        const getWorld = this.options.getWorld;
+        const captureFrame = this.options.captureFrame;
+        const [world, captured] = await Promise.all([
+          getWorld
+            ? (async () => {
+                try {
+                  return await getWorld({ fresh: true });
+                } catch {
+                  return null;
+                }
+              })()
+            : Promise.resolve(null),
+          captureFrame
+            ? (async () => {
+                try {
+                  return await captureFrame();
+                } catch {
+                  return null;
+                }
+              })()
+            : Promise.resolve(null),
+        ]);
+        currentWorld = world;
+        frame = captured;
       }
+      const prompt = buildPlannerPrompt(task, currentWorld, history, promptContext);
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
 
       const parser = new ActionStreamParser();

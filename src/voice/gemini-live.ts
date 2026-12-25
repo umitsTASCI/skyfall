@@ -349,7 +349,7 @@ export function buildGeminiSetupMessage(
       outputAudioTranscription: {},
       realtimeInputConfig: {
         automaticActivityDetection: {
-          silenceDurationMs: Math.min(2000, Math.max(100, Math.round(options.silenceDurationMs ?? 260))),
+          silenceDurationMs: Math.min(2000, Math.max(100, Math.round(options.silenceDurationMs ?? 180))),
         },
       },
       contextWindowCompression: { slidingWindow: {} },
@@ -679,7 +679,7 @@ export class GeminiLiveClient {
     this.connectResolve = resolveConnect;
     this.connectReject = rejectConnect;
     this.connectPromise = promise;
-    const timeoutMs = Math.max(1000, Math.round(this.options.connectTimeoutMs ?? 15000));
+    const timeoutMs = Math.max(1000, Math.round(this.options.connectTimeoutMs ?? 7000));
     this.timer = setTimeout(
       () => this.fail("Gemini Live bağlantısı zaman aşımına uğradı.", "connection_timeout"),
       timeoutMs,

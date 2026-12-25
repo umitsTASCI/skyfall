@@ -29,8 +29,18 @@ const form = byId<HTMLFormElement>("panel-form");
 const taskInput = byId<HTMLInputElement>("panel-task-input");
 const micButton = byId<HTMLButtonElement>("panel-mic-button");
 const runButton = byId<HTMLButtonElement>("panel-run-button");
+const moreButton = byId<HTMLButtonElement>("panel-more");
+const sheet = byId<HTMLDivElement>("panel-sheet");
+const menuProvider = byId<HTMLButtonElement>("panel-menu-provider");
+const menuVoice = byId<HTMLButtonElement>("panel-menu-voice");
+const menuVoiceValue = byId<HTMLSpanElement>("panel-menu-voice-value");
+const replyModeValue = byId<HTMLSpanElement>("panel-reply-mode-value");
+const menuHotkey = byId<HTMLSpanElement>("panel-menu-hotkey");
 const memoryLabel = byId<HTMLSpanElement>("panel-memory");
+const replyModeButton = byId<HTMLButtonElement>("panel-reply-mode");
 const newSessionButton = byId<HTMLButtonElement>("panel-new-session");
+const replyBox = byId<HTMLDivElement>("panel-reply");
+const replyText = byId<HTMLSpanElement>("panel-voice-reply");
 const errorBox = byId<HTMLDivElement>("panel-error");
 const blockerBox = byId<HTMLDivElement>("panel-blocker");
 const blockerText = byId<HTMLSpanElement>("panel-blocker-text");
@@ -47,6 +57,7 @@ const panelVoicePhase = byId<HTMLSpanElement>("panel-voice-phase");
 const panelVoicePartial = byId<HTMLSpanElement>("panel-voice-partial");
 const panelVoiceWhisper = byId<HTMLSpanElement>("panel-voice-whisper");
 const panelVoiceBar = byId<HTMLProgressElement>("panel-voice-bar");
+const panelVoiceStop = byId<HTMLButtonElement>("panel-voice-stop");
 
 const MODE_LABELS: Record<string, string> = {
   dry_run: "DRY RUN",
@@ -64,7 +75,20 @@ let lastKillTs = 0;
 let lastSubmittedTask = "";
 let lastError = "";
 let liveCaption = "";
+// Last written reply (final or streaming) from the live voice assistant.
+let liveReplyText = "";
 let smoothedVoiceLevel = 0;
+let sheetOpen = false;
+
+function setSheetOpen(open: boolean): void {
+  sheetOpen = open;
+  sheet.hidden = !open;
+  shell.dataset.expanded = String(open);
+  moreButton.setAttribute("aria-expanded", String(open));
+  moreButton.classList.toggle("is-open", open);
+  moreButton.title = open ? "Kontrolleri kapat" : "Kontrolleri aç";
+  moreButton.setAttribute("aria-label", moreButton.title);
+}
 
 function livePhaseShortLabel(phase: VoicePhase): string {
   switch (phase) {
@@ -171,8 +195,12 @@ function render(): void {
     pillTone = "warn";
     pillLabel = "Onay";
   } else if (voice.listening) {
-    pillTone = "active";
-    pillLabel = voice.live.active ? livePhaseShortLabel(voice.live.phase) : "Dinliyor";
+    pillTone = voice.live.active && voice.live.muted ? "warn" : "active";
+    pillLabel = voice.live.active
+      ? voice.live.muted
+        ? "Sessiz"
+        : livePhaseShortLabel(voice.live.phase)
+      : "Dinliyor";
   } else if (busy) {
     pillTone = "active";
     pillLabel = "Çalışıyor";
@@ -201,8 +229,13 @@ function render(): void {
     line = `${lastOutcome.label}${lastOutcome.detail ? ` · ${truncate(lastOutcome.detail, 110)}` : ""}`;
     lineTone = lastOutcome.tone;
   } else if (voice.listening) {
-    line = "Dinleniyor — konuşun.";
-    lineTone = "active";
+    if (voice.live.active && voice.live.muted) {
+      line = "Mikrofon sessiz — konuşma gönderilmiyor.";
+      lineTone = "warn";
+    } else {
+      line = "Dinleniyor — konuşun.";
+      lineTone = "active";
+    }
   } else if (!active) {
     line = "Etkin sağlayıcı yok — Ayarlar'dan bir profil seçin.";
     lineTone = "warn";
@@ -238,28 +271,34 @@ function render(): void {
   taskInput.disabled = busy;
 
   const micDisabled = !voice.enabled || voice.stt.mode === "off";
+  const micMuted = voice.live.active && voice.live.muted;
   micButton.disabled = micDisabled;
-  micButton.setAttribute("aria-pressed", String(voice.listening));
+  micButton.classList.toggle("is-muted", micMuted);
+  micButton.setAttribute("aria-pressed", String(micMuted ? false : voice.listening));
   micButton.title = micDisabled
     ? "Sesli komut kapalı (Ayarlar → Ses)"
     : voice.listening
       ? voice.live.active
-        ? "Canlı dinlemeyi durdur"
+        ? micMuted
+          ? "Mikrofonu aç"
+          : "Mikrofonu kapat (sessiz)"
         : "Dinlemeyi durdur"
       : `Sesli komut başlat${voice.hotkey ? ` · ${voice.hotkey}` : ""}`;
   micButton.setAttribute("aria-label", micButton.title);
 
   // Live voice bar: phase, partial caption, local Whisper setup progress.
   const live = voice.live;
-  const phase: VoicePhase = live.active ? live.phase : voice.listening ? "listening" : "off";
+  const phase: VoicePhase =
+    live.active && !live.muted ? live.phase : voice.listening && !live.active ? "listening" : "off";
   document.documentElement.dataset.voicePhase = phase;
   if (phase === "off") {
     smoothedVoiceLevel = 0;
     document.documentElement.style.setProperty("--voice-level", "0");
   }
   panelVoice.hidden = !live.active;
+  panelVoiceStop.disabled = !live.active;
   if (live.active) {
-    panelVoicePhase.textContent = livePhaseShortLabel(live.phase);
+    panelVoicePhase.textContent = live.muted ? "Sessiz" : livePhaseShortLabel(live.phase);
     const caption = liveCaption.trim();
     panelVoicePartial.hidden = caption.length === 0;
     panelVoicePartial.textContent = caption;
@@ -271,6 +310,38 @@ function render(): void {
       panelVoiceBar.value = Math.max(0, Math.min(100, voice.whisper.percent));
     }
   }
+
+  // Written assistant reply (always shown alongside optional spoken voice).
+  const reply = liveReplyText.trim();
+  replyBox.hidden = reply.length === 0;
+  replyText.textContent = reply;
+
+  // Reply mode: written by default; switch to voice when the user wants it.
+  const speak = state.config.voice.speakReplies === true;
+  const ttsOff = state.config.voice.tts === "off";
+  const replySpoken = speak && !ttsOff;
+  replyModeValue.textContent = replySpoken ? "Sesli" : "Yazılı";
+  replyModeButton.setAttribute("aria-pressed", String(replySpoken));
+  replyModeButton.disabled = ttsOff;
+  replyModeButton.title = ttsOff
+    ? "Seslendirme kapalı (Ayarlar → Ses)"
+    : speak
+      ? "Yanıtlar sesli okunuyor; yazılıya geçmek için tıklayın"
+      : "Yanıtlar yazılı; sesli okunması için tıklayın";
+
+  // Control sheet summary rows.
+  const backendLabel =
+    state.config.voice.liveBackend === "gemini"
+      ? "Gemini Live"
+      : state.config.voice.liveBackend === "local_whisper"
+        ? "Yerel Whisper"
+        : "Otomatik";
+  menuVoiceValue.textContent = !voice.enabled
+    ? "Kapalı"
+    : live.active
+      ? `${backendLabel} · ${live.muted ? "Sessiz" : livePhaseShortLabel(live.phase)}`
+      : backendLabel;
+  menuHotkey.textContent = voice.hotkey || "—";
 
   // Memory + session footer
   const memory = state.memory;
@@ -422,14 +493,24 @@ function handleAgentEvent(event: AgentEventView): void {
         lastError = voiceEvent.message;
       } else if (voiceEvent.kind === "partial") {
         liveCaption = voiceEvent.text;
+      } else if (voiceEvent.kind === "reply_partial") {
+        liveReplyText = voiceEvent.text;
+      } else if (voiceEvent.kind === "reply") {
+        liveReplyText = voiceEvent.text;
+        liveCaption = "";
+      } else if (voiceEvent.kind === "listening") {
+        liveCaption = "";
+        liveReplyText = "";
       } else if (
-        voiceEvent.kind === "listening" ||
         voiceEvent.kind === "stopped" ||
         voiceEvent.kind === "transcript" ||
         voiceEvent.kind === "phase" ||
         voiceEvent.kind === "barge_in"
       ) {
         liveCaption = "";
+        if (voiceEvent.kind === "transcript" || voiceEvent.kind === "barge_in") {
+          liveReplyText = "";
+        }
       }
       render();
       return;
@@ -504,6 +585,20 @@ function wireEvents(): void {
   });
   micButton.addEventListener("click", () => {
     if (!state) return;
+    if (state.voice.listening && state.voice.live.active) {
+      // Live mode: the mic button mutes the outgoing audio only and keeps the
+      // conversation alive; the separate stop button ends the live session.
+      const nextMuted = !state.voice.live.muted;
+      void skyfall
+        .setVoiceMuted(nextMuted)
+        .then((result) => {
+          if (!result.ok) setError(result.message);
+        })
+        .catch((error: unknown) => {
+          setError(error instanceof Error ? error.message : "Mikrofon değiştirilemedi.");
+        });
+      return;
+    }
     if (state.voice.listening) {
       void skyfall.stopListening();
       return;
@@ -517,9 +612,33 @@ function wireEvents(): void {
         setError(error instanceof Error ? error.message : "Sesli komut başlatılamadı.");
       });
   });
+  panelVoiceStop.addEventListener("click", () => {
+    if (!state?.voice.listening) return;
+    void skyfall.stopListening();
+  });
+  replyModeButton.addEventListener("click", () => {
+    if (!state || state.config.voice.tts === "off") return;
+    const next = state.config.voice.speakReplies !== true;
+    void skyfall
+      .setVoiceReplyMode(next)
+      .then((result) => {
+        if (result.ok) {
+          lastError = "";
+          applyState(result.state);
+        } else {
+          setError(result.errors[0] ?? "Yanıt modu değiştirilemedi.");
+        }
+      })
+      .catch((error: unknown) => {
+        setError(error instanceof Error ? error.message : "Yanıt modu değiştirilemedi.");
+      });
+  });
   approveButton.addEventListener("click", () => resolveApproval(true));
   denyButton.addEventListener("click", () => resolveApproval(false));
   openMainButton.addEventListener("click", () => openMain());
+  moreButton.addEventListener("click", () => setSheetOpen(!sheetOpen));
+  menuProvider.addEventListener("click", () => openMain("provider"));
+  menuVoice.addEventListener("click", () => openMain("voice"));
   settingsButton.addEventListener("click", () => openMain("general"));
   blockerAction.addEventListener("click", () => openMain("provider"));
   hideButton.addEventListener("click", () => {
@@ -557,6 +676,7 @@ function wireEvents(): void {
       .updateMemory({ op: "new_session" })
       .then((result) => {
         if (result.ok) {
+          liveReplyText = "";
           lastOutcome = {
             label: "Yeni oturum",
             detail: "Önceki sohbet bağlamdan çıkarıldı.",
@@ -575,10 +695,17 @@ function wireEvents(): void {
   // Clicking empty panel chrome focuses the task field for quick typing.
   shell.addEventListener("mousedown", (event) => {
     const target = event.target as HTMLElement | null;
-    if (target?.closest("button, input, a, .panel-approval-action")) return;
+    if (target?.closest("button, input, a, .panel-approval-action, .panel-sheet, .panel-reply, .panel-voice")) return;
     if (window.getSelection()?.toString()) return;
     event.preventDefault();
     taskInput.focus();
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && sheetOpen) {
+      event.preventDefault();
+      setSheetOpen(false);
+      taskInput.focus();
+    }
   });
 }
 

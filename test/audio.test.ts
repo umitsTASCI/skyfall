@@ -427,3 +427,64 @@ test("audio: TTS playback suppresses mic triggers unless barge-in needs louder s
     restore();
   }
 });
+
+test("audio: setMuted keeps the mic graph alive and drops all outgoing audio until unmuted", async () => {
+  const { stream, track } = fakeStream();
+  const restore = installBrowserFakes(async () => stream);
+  try {
+    FakeAudioContext.instances = [];
+    const recorder = makeRecorder();
+    const audioChunks: string[] = [];
+    recorder.callbacks.onAudioChunk = (chunk) => audioChunks.push(chunk);
+    const engine = new VoiceAudioEngine(recorder.callbacks);
+    await engine.start({
+      ...TEST_SETTINGS,
+      streamAudio: true,
+      partials: true,
+      partialIntervalMs: 10,
+    });
+    const ctx = FakeAudioContext.instances.at(-1);
+    assert.ok(ctx);
+    feedChunk(ctx, 0.3);
+    assert.equal(audioChunks.length, 1);
+    assert.equal(engine.isSpeaking, true);
+    assert.deepEqual(recorder.events, ["speech_start"]);
+
+    engine.setMuted(true);
+    assert.equal(engine.isMuted, true);
+    assert.equal(engine.isActive, true);
+    assert.equal(track.stopped, false);
+    assert.equal(engine.isSpeaking, false);
+    const chunksAtMute = audioChunks.length;
+    const levelsAtMute = recorder.levels.length;
+    const eventsAtMute = recorder.events.length;
+    for (let i = 0; i < 6; i++) feedChunk(ctx, 0.3);
+    await wait(35);
+    feedChunk(ctx, 0.3);
+    assert.equal(audioChunks.length, chunksAtMute);
+    assert.equal(recorder.levels.length, levelsAtMute);
+    assert.equal(engine.isSpeaking, false);
+    assert.equal(recorder.events.length, eventsAtMute);
+    assert.equal(recorder.partials.length, 0);
+    assert.equal(recorder.utterances.length, 0);
+
+    engine.setMuted(false);
+    assert.equal(engine.isMuted, false);
+    feedChunk(ctx, 0.3);
+    assert.equal(audioChunks.length, chunksAtMute + 1);
+    assert.equal(recorder.levels.length, levelsAtMute + 1);
+    assert.equal(engine.isSpeaking, true);
+    assert.equal(recorder.events.length, eventsAtMute + 1);
+    assert.equal(recorder.events.at(-1), "speech_start");
+    const before = recorder.levels.length;
+    await wait(45);
+    feedChunk(ctx, 0.3);
+    assert.ok(recorder.levels.length > before);
+    assert.equal(audioChunks.length, chunksAtMute + 2);
+
+    engine.stop();
+    assert.equal(engine.isMuted, false);
+  } finally {
+    restore();
+  }
+});

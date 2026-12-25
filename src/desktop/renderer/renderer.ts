@@ -75,6 +75,7 @@ const sessionStatus = byId<HTMLSpanElement>("session-status");
 const voiceLive = byId<HTMLDivElement>("voice-live");
 const voicePhase = byId<HTMLSpanElement>("voice-phase");
 const voiceModeTag = byId<HTMLSpanElement>("voice-mode-tag");
+const voiceStopButton = byId<HTMLButtonElement>("voice-stop-button");
 const voicePartial = byId<HTMLSpanElement>("voice-partial");
 const voiceWhisper = byId<HTMLSpanElement>("voice-whisper");
 const voiceWhisperBar = byId<HTMLProgressElement>("voice-whisper-bar");
@@ -933,27 +934,34 @@ function renderComposer(): void {
   }
 
   micButton.disabled = !voice.enabled || voice.stt.mode === "off";
+  const micMuted = live.active && live.muted;
   micButton.className = voice.listening
     ? live.active
-      ? "btn btn-ghost btn-listening btn-live"
+      ? micMuted
+        ? "btn btn-ghost btn-listening btn-live btn-muted"
+        : "btn btn-ghost btn-listening btn-live"
       : "btn btn-ghost btn-listening"
     : "btn btn-ghost";
-  micButton.setAttribute("aria-pressed", String(voice.listening));
+  micButton.setAttribute("aria-pressed", String(micMuted ? false : voice.listening));
   let micLabel = "Sesli komut";
   if (voice.listening) {
     if (live.active) {
-      switch (live.phase) {
-        case "starting":
-          micLabel = "Hazırlanıyor…";
-          break;
-        case "thinking":
-          micLabel = "Düşünüyor…";
-          break;
-        case "speaking":
-          micLabel = "Konuşuyor…";
-          break;
-        default:
-          micLabel = "Dinliyorum…";
+      if (live.muted) {
+        micLabel = "Sessiz";
+      } else {
+        switch (live.phase) {
+          case "starting":
+            micLabel = "Hazırlanıyor…";
+            break;
+          case "thinking":
+            micLabel = "Düşünüyor…";
+            break;
+          case "speaking":
+            micLabel = "Konuşuyor…";
+            break;
+          default:
+            micLabel = "Dinliyorum…";
+        }
       }
     } else {
       micLabel = "Dinliyorum…";
@@ -968,17 +976,22 @@ function renderComposer(): void {
         ? "Sağlayıcı konuşma tanıma bağlı değil; yerel Whisper'ı seçin"
         : voice.listening
           ? live.active
-            ? "Canlı dinlemeyi durdur"
+            ? live.muted
+              ? "Mikrofonu aç"
+              : "Mikrofonu kapat (sessiz)"
             : "Dinlemeyi durdur"
           : `Sesli komut başlat · ${voice.hotkey}`;
 
   // Live voice bar: phase, waveform (level driven from host IPC), partial
   // caption and local Whisper setup progress.
   voiceLive.hidden = !live.active;
+  voiceStopButton.disabled = !live.active;
   if (live.active) {
-    voicePhase.textContent = livePhaseLabel(live.phase);
-    voiceModeTag.textContent = "CANLI";
-    const caption = (liveCaption.trim() || (live.phase === "speaking" || live.phase === "thinking" ? liveReply.trim() : ""));
+    voicePhase.textContent = live.muted ? "Sessiz" : livePhaseLabel(live.phase);
+    voiceModeTag.textContent = live.muted ? "SESSİZ" : "CANLI";
+    const caption = live.muted
+      ? ""
+      : liveCaption.trim() || (live.phase === "speaking" || live.phase === "thinking" ? liveReply.trim() : "");
     voicePartial.hidden = caption.length === 0;
     voicePartial.textContent = caption;
     const whisper = whisperSetupText(voice.whisper);
@@ -994,7 +1007,9 @@ function renderComposer(): void {
   sessionStatus.textContent = busy
     ? "ÇALIŞIYOR"
     : live.active
-      ? livePhaseShort(live.phase)
+      ? live.muted
+        ? "SESSİZ"
+        : livePhaseShort(live.phase)
       : voice.listening
         ? "DİNLİYOR"
         : "HAZIR";
@@ -1088,6 +1103,9 @@ function handleVoiceCaptureCommand(command: VoiceCaptureCommand): void {
     }
     case "update":
       engine.updateSettings(command.settings);
+      return;
+    case "mute":
+      engine.setMuted(command.muted);
       return;
     case "stop":
       engine.stop();
@@ -6047,6 +6065,26 @@ function wireEvents(): void {
   });
   micButton.addEventListener("click", () => {
     if (!state) return;
+    if (state.voice.listening && state.voice.live.active) {
+      // Live mode: mute/unmute outgoing audio while the conversation stays open.
+      const nextMuted = !state.voice.live.muted;
+      void skyfall
+        .setVoiceMuted(nextMuted)
+        .then((result) => {
+          if (!result.ok) {
+            showComposerError(result.message);
+            appendActivity("warn", "Mikrofon değiştirilemedi.", `${result.code}: ${result.message}`);
+          }
+        })
+        .catch((error: unknown) => {
+          appendActivity(
+            "warn",
+            "Mikrofon değiştirilemedi.",
+            error instanceof Error ? error.message : String(error),
+          );
+        });
+      return;
+    }
     if (state.voice.listening) {
       void skyfall.stopListening();
       return;
@@ -6067,6 +6105,10 @@ function wireEvents(): void {
           error instanceof Error ? error.message : String(error),
         );
       });
+  });
+  voiceStopButton.addEventListener("click", () => {
+    if (!state?.voice.listening) return;
+    void skyfall.stopListening();
   });
   taskInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {

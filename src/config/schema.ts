@@ -283,7 +283,7 @@ export function createDefaultConfig(): SkyfallConfig {
       tts: "system",
       localWhisperModel: "base",
       language: "auto",
-      silenceMs: 850,
+      silenceMs: 600,
       minSpeechMs: 250,
       maxUtteranceMs: 15000,
       followUpMs: 12000,
@@ -295,7 +295,7 @@ export function createDefaultConfig(): SkyfallConfig {
       liveBackend: "auto",
       geminiModel: "gemini-4-live",
       geminiVoice: "Zephyr",
-      speakReplies: true,
+      speakReplies: false,
     },
     mouse: {
       enabled: true,

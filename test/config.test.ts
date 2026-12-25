@@ -360,7 +360,7 @@ test("voice live defaults are valid and legacy configs coerce the new voice fiel
   assert.equal(base.voice.stt, "local_whisper");
   assert.equal(base.voice.localWhisperModel, "base");
   assert.equal(base.voice.language, "auto");
-  assert.equal(base.voice.silenceMs, 850);
+  assert.equal(base.voice.silenceMs, 600);
   assert.equal(base.voice.minSpeechMs, 250);
   assert.equal(base.voice.maxUtteranceMs, 15000);
   assert.equal(base.voice.followUpMs, 12000);
@@ -431,26 +431,26 @@ test("voice Gemini Live and spoken-reply fields have safe defaults and validate"
   assert.equal(base.voice.liveBackend, "auto");
   assert.equal(base.voice.geminiModel, "gemini-4-live");
   assert.equal(base.voice.geminiVoice, "Zephyr");
-  assert.equal(base.voice.speakReplies, true);
+  assert.equal(base.voice.speakReplies, false);
 
   const legacy = coerceConfig({ voice: { enabled: true } });
   assert.equal(legacy.voice.liveBackend, "auto");
   assert.equal(legacy.voice.geminiModel, "gemini-4-live");
   assert.equal(legacy.voice.geminiVoice, "Zephyr");
-  assert.equal(legacy.voice.speakReplies, true);
+  assert.equal(legacy.voice.speakReplies, false);
 
   const tuned = mergeConfig(base, {
     voice: {
       liveBackend: "gemini",
       geminiModel: "gemini-live-1",
       geminiVoice: "Puck",
-      speakReplies: false,
+      speakReplies: true,
     },
   });
   assert.equal(tuned.voice.liveBackend, "gemini");
   assert.equal(tuned.voice.geminiModel, "gemini-live-1");
   assert.equal(tuned.voice.geminiVoice, "Puck");
-  assert.equal(tuned.voice.speakReplies, false);
+  assert.equal(tuned.voice.speakReplies, true);
   assert.equal(validateConfig(tuned).ok, true);
 
   assert.throws(() => mergeConfig(base, { voice: { liveBackend: "cloud" } as never }), ConfigError);

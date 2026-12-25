@@ -1397,6 +1397,7 @@ test("host: voice transcript triggers a run and local TTS speaks say/done output
   try {
     host.updateConfig({
       agent: { reflexEnabled: false },
+      voice: { speakReplies: true },
       privacy: { providerConsent: { "opencode-zen": true } },
     });
     await host.setApiKey("opencode-zen", "sk-test-key");
@@ -1450,7 +1451,7 @@ test("host: wake-word gating drops ambient speech without logging it", async () 
   try {
     host.updateConfig({
       agent: { reflexEnabled: false },
-      voice: { pushToTalk: false, wakeWord: "skyfall" },
+      voice: { pushToTalk: false, wakeWord: "skyfall", speakReplies: true },
       privacy: { providerConsent: { "opencode-zen": true } },
     });
     await host.setApiKey("opencode-zen", "sk-test-key");
@@ -1641,10 +1642,12 @@ function fakeLiveCapture(): {
   updates: VoiceCaptureSettings[];
   stops: () => number;
   tts: boolean[];
+  mutes: boolean[];
 } {
   const starts: VoiceCaptureSettings[] = [];
   const updates: VoiceCaptureSettings[] = [];
   const tts: boolean[] = [];
+  const mutes: boolean[] = [];
   let stops = 0;
   const controller: VoiceCaptureController = {
     start(settings) {
@@ -1659,8 +1662,11 @@ function fakeLiveCapture(): {
     ttsSpeaking(speaking) {
       tts.push(speaking);
     },
+    mute(muted) {
+      mutes.push(muted);
+    },
   };
-  return { controller, starts, updates, tts, stops: () => stops };
+  return { controller, starts, updates, tts, mutes, stops: () => stops };
 }
 
 type FakeWhisperText = string | ((wav: Buffer, signal?: AbortSignal) => Promise<string> | string);
@@ -1889,6 +1895,7 @@ function configureLiveHost(host: AgentHost, voice: Record<string, unknown> = {})
       bargeIn: true,
       effects: true,
       livePartials: true,
+      speakReplies: true,
       ...voice,
     },
   });
@@ -1932,11 +1939,11 @@ test("host: live voice loop transcribes, runs and speaks back to listening", asy
     assert.equal(host.getState().voice.listening, true);
     await waitFor(() => capture.starts.length === 1);
     assert.deepEqual(capture.starts[0], {
-      silenceMs: 850,
+      silenceMs: 600,
       minSpeechMs: 250,
       maxUtteranceMs: 15000,
       partials: true,
-      partialIntervalMs: 850,
+      partialIntervalMs: 300,
       bargeIn: true,
       effects: true,
     });
@@ -2025,6 +2032,85 @@ test("host: live voice loop transcribes, runs and speaks back to listening", asy
     host.handleVoiceCaptureEvent({ type: "speech_start" });
     assert.equal(sink.levels.length, levelsBefore);
     assert.equal(host.getState().voice.live.phase, "off");
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: local live mute keeps capture alive, drops audio/partials/utterances and resumes after unmute", async () => {
+  const sink = liveEmitSink();
+  const capture = fakeLiveCapture();
+  const whisper = fakeLiveWhisper({ installed: true, texts: ["merhaba", "merhaba"] });
+  const tts = fakeLiveTts({ hold: false });
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    emit: sink.emit,
+    providerFactory: scriptedFactory('{"action":"done","message":"Tamam"}\n'),
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      createWhisper: (options) => {
+        whisper.attach(options);
+        return whisper.service;
+      },
+    },
+  });
+  try {
+    configureLiveHost(host);
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    await waitFor(() => capture.starts.length === 1);
+    host.handleVoiceCaptureEvent({ type: "started" });
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+
+    assert.deepEqual(host.setVoiceMuted(true), { ok: true });
+    assert.deepEqual(capture.mutes, [true]);
+    const muted = host.getState().voice;
+    assert.equal(muted.live.active, true);
+    assert.equal(muted.live.phase, "listening");
+    assert.equal(muted.live.muted, true);
+    assert.equal(muted.listening, true);
+    assert.ok(capture.stops() === 0);
+
+    const eventsAtMute = sink.events.length;
+    const levelsAtMute = sink.levels.length;
+    host.handleVoiceCaptureEvent({ type: "level", rms: 0.6, peak: 0.9, speaking: true });
+    host.handleVoiceCaptureEvent({ type: "speech_start" });
+    host.handleVoiceCaptureEvent({ type: "partial", wavBase64: LIVE_WAV, durationMs: 300 });
+    host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 900, reason: "silence" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(capture.stops(), 0);
+    assert.equal(whisper.transcribeCalls.length, 0);
+    assert.equal(sink.events.length, eventsAtMute);
+    assert.equal(sink.levels.length, levelsAtMute);
+    assert.equal(host.getState().voice.live.phase, "listening");
+    assert.equal(host.getState().voice.live.active, true);
+    assert.equal(host.getState().voice.live.muted, true);
+
+    // Unmute resumes the same capture session: VAD, partials and utterances flow again.
+    assert.deepEqual(host.setVoiceMuted(false), { ok: true });
+    assert.deepEqual(capture.mutes, [true, false]);
+    assert.equal(host.getState().voice.live.muted, false);
+    host.handleVoiceCaptureEvent({ type: "speech_start" });
+    await waitFor(() => host.getState().voice.live.phase === "hearing");
+    host.handleVoiceCaptureEvent({ type: "partial", wavBase64: LIVE_WAV, durationMs: 300 });
+    await waitFor(() => host.getState().voice.live.partial === "merhaba");
+    assert.equal(whisper.transcribeCalls.length, 1);
+    assert.ok(
+      sink.events.some(
+        (event) =>
+          event.type === "voice" && event.event.kind === "partial" && event.event.text === "merhaba",
+      ),
+    );
+    whisper.setText("skyfall merhaba");
+    host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 900, reason: "silence" });
+    await waitFor(() => whisper.transcribeCalls.length === 2);
+    assert.equal(capture.stops(), 0);
+
+    host.stopListening();
+    assert.equal(host.getState().voice.live.active, false);
+    assert.equal(host.getState().voice.live.muted, false);
+    assert.ok(capture.stops() >= 1);
   } finally {
     host.dispose();
   }
@@ -2579,7 +2665,7 @@ test("host: live voice summary, config updates, manual whisper install and dispo
     minSpeechMs: 250,
     maxUtteranceMs: 15000,
     partials: false,
-    partialIntervalMs: 850,
+    partialIntervalMs: 300,
     bargeIn: true,
     effects: false,
   });
@@ -2604,7 +2690,7 @@ test("host: live voice summary, config updates, manual whisper install and dispo
     minSpeechMs: 300,
     maxUtteranceMs: 20000,
     partials: true,
-    partialIntervalMs: 850,
+    partialIntervalMs: 300,
     bargeIn: false,
     effects: true,
   });

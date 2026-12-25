@@ -47,7 +47,7 @@ export interface GatewayProviderOptions {
 // the planner does not abort mid-generation while the model is still working.
 const DEFAULT_TURN_TIMEOUT_MS = 90000;
 const DEFAULT_CALL_TIMEOUT_MS = 20000;
-const DEFAULT_POLL_INTERVAL_MS = 400;
+const DEFAULT_POLL_INTERVAL_MS = 100;
 const DELETE_TIMEOUT_MS = 4000;
 // Windows caps a process command line near 32K characters; keep CLI bodies
 // well below that and send larger payloads (base64 frames) over loopback HTTP.
@@ -415,6 +415,7 @@ export class AutoTransportPlannerProvider implements PlannerProvider {
 
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
     let emitted = false;
+    let primaryError: unknown;
     try {
       for await (const chunk of this.primary.stream(prompt)) {
         emitted = true;
@@ -423,8 +424,27 @@ export class AutoTransportPlannerProvider implements PlannerProvider {
       return;
     } catch (error) {
       if (emitted || !shouldFallbackToGateway(error, prompt.signal)) throw error;
+      primaryError = error;
     }
     if (prompt.signal?.aborted) return;
-    yield* this.fallback().stream(prompt);
+    try {
+      yield* this.fallback().stream(prompt);
+    } catch (fallbackError) {
+      // Never hide why the direct attempt failed: the gateway's own error
+      // (often just missing CLI credentials) is combined with the root cause.
+      const primaryMessage =
+        primaryError instanceof Error ? primaryError.message : String(primaryError ?? "unknown error");
+      const fallbackMessage =
+        fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+      if (!fallbackMessage) {
+        throw fallbackError;
+      }
+      throw new ProviderError(`${fallbackMessage} · doğrudan istek: ${primaryMessage}`, {
+        ...(fallbackError instanceof ProviderError && fallbackError.status !== undefined
+          ? { status: fallbackError.status }
+          : {}),
+        cause: primaryError,
+      });
+    }
   }
 }

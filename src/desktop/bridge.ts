@@ -102,6 +102,7 @@ export interface VoiceLiveSummary {
   phase: VoicePhase;
   partial?: string;
   backend?: "local" | "gemini";
+  muted: boolean;
 }
 
 export interface GeminiVoiceSummary {
@@ -138,6 +139,7 @@ export interface VoiceSummary {
   bargeIn: boolean;
   effects: boolean;
   ttsVoice: string;
+  replyMode: "voice" | "text";
   live: VoiceLiveSummary;
   gemini: GeminiVoiceSummary;
   whisper: WhisperSummary;
@@ -220,6 +222,7 @@ export interface MemorySummary {
 export type VoiceCaptureCommand =
   | { op: "start"; settings: VoiceCaptureSettings }
   | { op: "update"; settings: VoiceCaptureSettings }
+  | { op: "mute"; muted: boolean }
   | { op: "stop" }
   | { op: "tts"; speaking: boolean };
 
@@ -343,6 +346,8 @@ export interface SkyfallBridge {
   cancel(): Promise<void>;
   startListening(): Promise<VoiceActionResult>;
   stopListening(): Promise<void>;
+  setVoiceMuted(muted: boolean): Promise<VoiceActionResult>;
+  setVoiceReplyMode(speakReplies: boolean): Promise<ConfigUpdateResult>;
   speak(text: string): Promise<VoiceActionResult>;
   installWhisper(): Promise<VoiceActionResult>;
   listTtsVoices(): Promise<TtsVoiceInfo[]>;
