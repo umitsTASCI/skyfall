@@ -1324,6 +1324,12 @@ input:focus-visible {
   opacity: 1;
 }
 
+/* While the desktop ring overlay is active it owns the pointer visuals, so
+   the in-app copy stays hidden instead of drawing a second ring. */
+:root[data-overlay-cursor="true"] .skyfall-cursor {
+  opacity: 0 !important;
+}
+
 .skyfall-cursor-ring {
   position: absolute;
   left: 0;

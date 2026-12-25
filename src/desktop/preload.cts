@@ -92,6 +92,9 @@ const api: SkyfallBridge = {
   onKillSwitch: (cb: (event: { ts: number }) => void) => {
     ipcRenderer.on("skyfall:kill-switch", (_event, payload: { ts: number }) => cb(payload));
   },
+  onOverlayCursor: (cb: (state: { active: boolean }) => void) => {
+    ipcRenderer.on("skyfall:overlay-cursor", (_event, state: { active: boolean }) => cb(state));
+  },
   onPanelBounds: (
     cb: (bounds: { x: number; y: number; width: number; height: number }) => void,
   ) => {

@@ -229,6 +229,16 @@ test("helper OpenSky-parity commands are dry-run safe and capture_image returns 
 
     await client.input({ action: "middle_click", x: 500, y: 500 });
 
+    // Desktop ring-cursor commands are hard no-ops in dry-run: they must
+    // never touch the user's real system cursors.
+    const hidden = await client.cursorHide();
+    assert.equal(hidden.dryRun, true);
+    assert.equal(hidden.hidden, false);
+    assert.equal(hidden.active, false);
+    const restored = await client.cursorRestore();
+    assert.equal(restored.dryRun, true);
+    assert.equal(restored.active, false);
+
     const image = await client.captureImage({ scale: 0.25, quality: 70 });
     assert.equal(image.mimeType, "image/jpeg");
     assert.ok(image.width > 0 && image.height > 0);

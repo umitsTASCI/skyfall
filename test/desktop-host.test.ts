@@ -9,6 +9,7 @@ import { FileSecretVault, type SecretVault, type VaultCipher } from "../src/conf
 import {
   AgentHost,
   MAX_CONFIG_IMPORT_BYTES,
+  type CursorOverlayState,
   type ProviderFactoryInput,
   type VoiceCaptureController,
   type WhisperFactoryOptions,
@@ -50,6 +51,12 @@ function cloudReady(config: SkyfallConfig): SkyfallConfig {
   });
 }
 
+interface FakeCursorOptions {
+  /** "ok" hides, "dry" pretends a dry-run helper, "fail" throws. */
+  hide?: "ok" | "dry" | "fail";
+  pressing?: () => boolean;
+}
+
 interface FakePerceptionOptions {
   targets?: TargetScanRawTarget[];
   activeWindow?: string;
@@ -57,7 +64,16 @@ interface FakePerceptionOptions {
   scanTruncated?: boolean;
 }
 
-function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOptions } = {}): {
+interface FakeHelperOptions {
+  secure?: boolean;
+  perception?: FakePerceptionOptions;
+  /** Omit to keep the helper without cursor-overlay methods (legacy fake). */
+  cursor?: FakeCursorOptions;
+  /** Report a dry-run helper in ping (never hides the OS cursor). */
+  dryRun?: boolean;
+}
+
+function fakeHelper(options: FakeHelperOptions = {}): {
   helper: NativeHelperClient;
   fire: (event: HelperEvent) => void;
   armCalls: () => number;
@@ -68,6 +84,10 @@ function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOpti
   maxActiveScans: () => number;
   captureCalls: () => number;
   captureImageCalls: () => number;
+  cursorHideCalls: () => number;
+  cursorRestoreCalls: () => number;
+  cursorHidden: () => boolean;
+  pressingCalls: () => number;
 } {
   const listeners = new Set<(event: HelperEvent) => void>();
   let armed = true;
@@ -80,12 +100,16 @@ function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOpti
   let maxActiveScans = 0;
   let captureCalls = 0;
   let captureImageCalls = 0;
+  let cursorHideCalls = 0;
+  let cursorRestoreCalls = 0;
+  let pressingCalls = 0;
+  let cursorHidden = false;
   let started = false;
   const ping = (): HelperPing => ({
     pong: true,
     pid: 4242,
     version: "test",
-    dryRun: false,
+    dryRun: options.dryRun === true,
     hookActive: true,
     armed,
   });
@@ -167,6 +191,30 @@ function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOpti
           },
         }
       : {}),
+    ...(options.cursor
+      ? {
+          cursorHide: async () => {
+            cursorHideCalls++;
+            if (options.cursor?.hide === "fail") throw new Error("cursor hide failed");
+            if (options.cursor?.hide === "dry") {
+              return { hidden: false, active: false, dryRun: true };
+            }
+            cursorHidden = true;
+            return { hidden: true, active: true, replaced: 16, dryRun: false };
+          },
+          cursorRestore: async () => {
+            cursorRestoreCalls++;
+            const wasHidden = cursorHidden;
+            cursorHidden = false;
+            return { restored: true, active: false, wasHidden, dryRun: false };
+          },
+          pointerPressing: async () => {
+            pressingCalls++;
+            const pressed = options.cursor?.pressing?.() === true;
+            return { left: pressed, right: false, middle: false, any: pressed };
+          },
+        }
+      : {}),
   } as unknown as NativeHelperClient;
   return {
     helper,
@@ -182,6 +230,10 @@ function fakeHelper(options: { secure?: boolean; perception?: FakePerceptionOpti
     maxActiveScans: () => maxActiveScans,
     captureCalls: () => captureCalls,
     captureImageCalls: () => captureImageCalls,
+    cursorHideCalls: () => cursorHideCalls,
+    cursorRestoreCalls: () => cursorRestoreCalls,
+    cursorHidden: () => cursorHidden,
+    pressingCalls: () => pressingCalls,
   };
 }
 
@@ -750,6 +802,182 @@ test("host: input modes require an armed helper and execute through it once arme
   assert.equal(finished.executed, 2);
   await waitFor(() => fake.inputCalls() === 1 && host.getState().agent.running === false);
   host.dispose();
+});
+
+test("host: desktop ring overlay hides the OS cursor in drive mode, flashes on press and restores at run end", async () => {
+  const configPath = testConfigPath();
+  let pressed = false;
+  const fake = fakeHelper({ cursor: { pressing: () => pressed } });
+  const events: AgentEventView[] = [];
+  const overlayStates: CursorOverlayState[] = [];
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+  const host = new AgentHost({
+    configPath,
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    cursorOverlay: (state) => overlayStates.push(state),
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream() {
+        yield '{"action":"click","x":100,"y":200}\n';
+        await turnGate;
+        yield '{"action":"done","message":"clicked"}\n';
+      },
+    }),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("click"), { accepted: true });
+  await waitFor(() => overlayStates.some((state) => state.active));
+  assert.equal(fake.cursorHidden(), true);
+  assert.equal(fake.cursorHideCalls(), 1);
+  assert.deepEqual(overlayStates[0], { active: true, pressed: false });
+
+  pressed = true;
+  await waitFor(() => overlayStates.some((state) => state.active && state.pressed));
+  assert.ok(fake.pressingCalls() > 0);
+  pressed = false;
+  await waitFor(() => overlayStates[overlayStates.length - 1]?.pressed === false);
+
+  releaseTurn();
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  await waitFor(() => overlayStates[overlayStates.length - 1]?.active === false);
+  assert.equal(fake.cursorHidden(), false);
+  await waitFor(() => fake.cursorRestoreCalls() >= 1);
+  host.dispose();
+});
+
+test("host: overlay activation failure restores the OS cursor instead of leaving it hidden", async () => {
+  const fake = fakeHelper({ cursor: { pressing: () => false } });
+  const events: AgentEventView[] = [];
+  const overlayStates: CursorOverlayState[] = [];
+  let failedOnce = false;
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    cursorOverlay: (state) => {
+      overlayStates.push(state);
+      if (state.active && !failedOnce) {
+        failedOnce = true;
+        throw new Error("overlay window creation failed");
+      }
+    },
+    providerFactory: scriptedFactory('{"action":"done","message":"ok"}\n'),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  assert.deepEqual(host.run("click"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  await waitFor(() => fake.cursorRestoreCalls() >= 1);
+  assert.equal(fake.cursorHidden(), false);
+  assert.deepEqual(overlayStates[0], { active: true, pressed: false });
+  assert.deepEqual(overlayStates[overlayStates.length - 1], {
+    active: false,
+    pressed: false,
+  });
+  host.dispose();
+});
+
+test("host: desktop ring overlay stays off for guide mode, dry-run helpers and failed hides", async () => {
+  const scenarios = ["guide", "dry_helper", "hide_fail", "hide_dry"] as const;
+  for (const scenario of scenarios) {
+    const fake = fakeHelper({
+      dryRun: scenario === "dry_helper",
+      cursor: {
+        hide: scenario === "hide_fail" ? "fail" : scenario === "hide_dry" ? "dry" : "ok",
+      },
+    });
+    const events: AgentEventView[] = [];
+    const overlayStates: CursorOverlayState[] = [];
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: fake.helper,
+      emit: (channel, payload) => {
+        if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+      },
+      cursorOverlay: (state) => overlayStates.push(state),
+      providerFactory: scriptedFactory('{"action":"done","message":"ok"}\n'),
+    });
+    await host.start();
+    host.updateConfig({
+      agent: { mode: scenario === "guide" ? "guide" : "drive" },
+      privacy: { providerConsent: { "opencode-zen": true } },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+    assert.deepEqual(host.run("click"), { accepted: true });
+    await waitFor(() => events.some((event) => event.type === "finished"));
+    await waitFor(() => host.getState().agent.running === false);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(overlayStates, [], scenario);
+    assert.equal(fake.cursorHidden(), false, scenario);
+    host.dispose();
+  }
+});
+
+test("host: desktop ring overlay tears down on helper exit and on dispose", async () => {
+  for (const scenario of ["helper_exit", "dispose"] as const) {
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const fake = fakeHelper({ cursor: { pressing: () => false } });
+    const overlayStates: CursorOverlayState[] = [];
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: fake.helper,
+      cursorOverlay: (state) => overlayStates.push(state),
+      providerFactory: (input) => ({
+        id: input.id,
+        model: input.profile.model,
+        supportsVision: input.profile.vision,
+        async *stream() {
+          yield '{"action":"click","x":100,"y":200}\n';
+          await turnGate;
+          yield '{"action":"done"}\n';
+        },
+      }),
+    });
+    await host.start();
+    host.updateConfig({
+      agent: { mode: "drive" },
+      privacy: { providerConsent: { "opencode-zen": true } },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+    assert.deepEqual(host.run("click"), { accepted: true });
+    await waitFor(() => overlayStates.some((state) => state.active));
+    if (scenario === "helper_exit") {
+      fake.fire({ type: "exit", code: 1 });
+    } else {
+      host.dispose();
+    }
+    assert.deepEqual(overlayStates[overlayStates.length - 1], {
+      active: false,
+      pressed: false,
+    });
+    await waitFor(() => fake.cursorRestoreCalls() >= 1);
+    assert.equal(fake.cursorHidden(), false, scenario);
+    releaseTurn();
+    await waitFor(() => host.getState().agent.running === false);
+    if (scenario !== "dispose") host.dispose();
+  }
 });
 
 test("host: secure-field probe blocks typing in drive mode and never leaks the text", async () => {

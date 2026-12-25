@@ -323,6 +323,10 @@ export type AgentEventView =
     }
   | { type: "voice"; event: VoiceEvent; at: number };
 
+export interface OverlayCursorState {
+  active: boolean;
+}
+
 export interface SkyfallBridge {
   getState(): Promise<HostState>;
   updateConfig(patch: unknown): Promise<ConfigUpdateResult>;
@@ -366,6 +370,7 @@ export interface SkyfallBridge {
   onState(cb: (state: HostState) => void): void;
   onAgentEvent(cb: (event: AgentEventView) => void): void;
   onKillSwitch(cb: (event: { ts: number }) => void): void;
+  onOverlayCursor(cb: (state: OverlayCursorState) => void): void;
   onPanelBounds(cb: (bounds: { x: number; y: number; width: number; height: number }) => void): void;
   onOpenSettings(cb: (tab?: string) => void): void;
   onVoiceCaptureCommand(cb: (command: VoiceCaptureCommand) => void): void;

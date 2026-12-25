@@ -6226,6 +6226,9 @@ function wireEvents(): void {
 
 async function init(): Promise<void> {
   installCursorLayer();
+  skyfall.onOverlayCursor((state) => {
+    document.documentElement.dataset.overlayCursor = state.active === true ? "true" : "false";
+  });
   wireEvents();
   skyfall.onState((next) => applyState(next));
   skyfall.onAgentEvent((event) => handleAgentEvent(event));

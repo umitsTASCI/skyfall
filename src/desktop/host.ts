@@ -6,6 +6,7 @@ import {
   geminiOpenAIBaseUrl,
   mergeConfig,
   parseConfig,
+  type AgentMode,
   type ProviderProfile,
   type ProviderTransport,
   type SkyfallConfig,
@@ -209,6 +210,13 @@ export interface AgentHostVoiceFactories {
   geminiSocketFactory?: GeminiLiveSocketFactory;
 }
 
+// Desktop cursor overlay state. `active` means the OS cursor is hidden and
+// the ring overlay should replace it; `pressed` drives the blue click flash.
+export interface CursorOverlayState {
+  active: boolean;
+  pressed: boolean;
+}
+
 export interface AgentHostOptions {
   configPath?: string;
   vault?: SecretVault | null;
@@ -218,6 +226,11 @@ export interface AgentHostOptions {
   helperOptions?: HelperOptions;
   providerFactory?: (input: ProviderFactoryInput) => PlannerProvider;
   emit?: (channel: HostChannel, payload: unknown) => void;
+  /**
+   * Electron main-process hook that shows/hides the desktop ring cursor while
+   * Skyfall is actually driving the real desktop. Omitted in headless tests.
+   */
+  cursorOverlay?: (state: CursorOverlayState) => void;
   appVersion?: string;
   now?: () => number;
   perceptionOptions?: PerceptionOverrides;
@@ -530,6 +543,12 @@ export class AgentHost {
   private currentTask: string | undefined;
   private currentAbort: AbortController | null = null;
   private activePointer: SkyfallPointer | null = null;
+  private readonly cursorOverlaySink: ((state: CursorOverlayState) => void) | undefined;
+  private cursorOverlayToken = 0;
+  private cursorOverlayActive = false;
+  private cursorOverlayPressed = false;
+  private cursorOverlayTimer: NodeJS.Timeout | null = null;
+  private cursorOverlayPolling = false;
   private pendingApprovals = new Map<string, PendingApproval>();
   private nextApprovalId = 1;
   private lastKillAt: number | undefined;
@@ -569,6 +588,7 @@ export class AgentHost {
     this.providerFactory =
       options.providerFactory ?? ((input) => defaultProviderFactory(input, factoryOverrides));
     this.emitFn = options.emit ?? (() => {});
+    this.cursorOverlaySink = options.cursorOverlay;
     this.perceptionOverrides = options.perceptionOptions ?? {};
     this.capabilityFetchImpl = options.capabilityFetchImpl;
     this.capabilityTimeoutMs = options.capabilityTimeoutMs;
@@ -2134,6 +2154,7 @@ export class AgentHost {
       model: profile.model,
       at: this.now(),
     });
+    this.beginCursorOverlay(mode);
 
     void session
       .run(task)
@@ -2195,6 +2216,7 @@ export class AgentHost {
           this.currentTask = undefined;
           this.currentAbort = null;
           this.activePointer = null;
+          this.endCursorOverlay();
         }
         for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
         this.pendingApprovals.clear();
@@ -2229,10 +2251,126 @@ export class AgentHost {
     }
   }
 
+  // While Skyfall really drives the desktop (non dry-run input modes), the OS
+  // cursor is swapped for a transparent one and Electron draws the designed
+  // ring cursor on top. Dry-run, guide and headless hosts keep the native cursor.
+  private cursorOverlayEligible(mode: AgentMode): boolean {
+    if (!this.cursorOverlaySink) return false;
+    if (mode !== "background" && mode !== "drive" && mode !== "live") return false;
+    if (!this.helper || typeof this.helper.cursorHide !== "function") return false;
+    return this.helperInfo.running && this.helperInfo.dryRun === false;
+  }
+
+  private emitCursorOverlay(state: CursorOverlayState): boolean {
+    if (!this.cursorOverlaySink) return true;
+    try {
+      this.cursorOverlaySink(state);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private beginCursorOverlay(mode: AgentMode): void {
+    if (!this.cursorOverlayEligible(mode) || this.cursorOverlayActive) return;
+    const helper = this.helper!;
+    const token = ++this.cursorOverlayToken;
+    void (async () => {
+      try {
+        const result = await helper.cursorHide();
+        if (token !== this.cursorOverlayToken || this.disposed) {
+          // The run ended while the hide request was in flight: put the
+          // system cursor back instead of leaving it invisible.
+          try {
+            await helper.cursorRestore();
+          } catch {
+            // Helper already gone.
+          }
+          return;
+        }
+        if (!result || result.dryRun === true || result.hidden === false) return;
+        this.cursorOverlayActive = true;
+        this.cursorOverlayPressed = false;
+        if (!this.emitCursorOverlay({ active: true, pressed: false })) {
+          // The overlay could not be shown: never leave the OS cursor hidden
+          // without a ring to replace it.
+          this.cursorOverlayActive = false;
+          this.cursorOverlayPressed = false;
+          this.emitCursorOverlay({ active: false, pressed: false });
+          try {
+            await helper.cursorRestore();
+          } catch {
+            // Helper already gone.
+          }
+          return;
+        }
+        this.startCursorOverlayPoll(token);
+      } catch {
+        // Older helpers or a failed hide leave the native cursor untouched.
+      }
+    })();
+  }
+
+  private startCursorOverlayPoll(token: number): void {
+    this.stopCursorOverlayPoll();
+    const helper = this.helper;
+    if (!helper || typeof helper.pointerPressing !== "function") return;
+    this.cursorOverlayTimer = setInterval(() => {
+      if (token !== this.cursorOverlayToken || !this.cursorOverlayActive) return;
+      if (this.cursorOverlayPolling) return;
+      this.cursorOverlayPolling = true;
+      void helper
+        .pointerPressing()
+        .then((buttons) => {
+          this.cursorOverlayPolling = false;
+          if (token !== this.cursorOverlayToken || !this.cursorOverlayActive) return;
+          const pressed =
+            buttons?.any === true ||
+            buttons?.left === true ||
+            buttons?.right === true ||
+            buttons?.middle === true;
+          if (pressed === this.cursorOverlayPressed) return;
+          this.cursorOverlayPressed = pressed;
+          this.emitCursorOverlay({ active: true, pressed });
+        })
+        .catch(() => {
+          this.cursorOverlayPolling = false;
+        });
+    }, 33);
+    this.cursorOverlayTimer.unref?.();
+  }
+
+  private stopCursorOverlayPoll(): void {
+    if (this.cursorOverlayTimer) {
+      clearInterval(this.cursorOverlayTimer);
+      this.cursorOverlayTimer = null;
+    }
+    this.cursorOverlayPolling = false;
+  }
+
+  private endCursorOverlay(): void {
+    this.cursorOverlayToken++;
+    this.stopCursorOverlayPoll();
+    const wasActive = this.cursorOverlayActive;
+    this.cursorOverlayActive = false;
+    this.cursorOverlayPressed = false;
+    if (!wasActive) return;
+    this.emitCursorOverlay({ active: false, pressed: false });
+    const helper = this.helper;
+    if (helper && typeof helper.cursorRestore === "function") {
+      try {
+        void helper.cursorRestore().catch(() => {});
+      } catch {
+        // Best effort teardown.
+      }
+    }
+  }
+
   cancel(): void {
     this.stopSpeakingInternal();
     this.stopGeminiPlayback(true);
     if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    this.endCursorOverlay();
     this.releasePointerButtons();
     this.cancelInternal();
     if (this.liveActive) {
@@ -2267,6 +2405,7 @@ export class AgentHost {
     this.disposeSttEngine();
     this.disposeTtsEngine();
     this.disposeWhisperService();
+    this.endCursorOverlay();
     this.releasePointerButtons();
     this.helper?.stop();
     void this.queueIntegrationSync();
@@ -3379,6 +3518,7 @@ export class AgentHost {
       at: this.now(),
     });
     this.emitState();
+    this.beginCursorOverlay(mode);
 
     const responses: GeminiToolResponseInput[] = [];
     let executed = 0;
@@ -3563,6 +3703,7 @@ export class AgentHost {
           this.currentTask = undefined;
           this.currentAbort = null;
           this.activePointer = null;
+          this.endCursorOverlay();
         }
         for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
         this.pendingApprovals.clear();
@@ -4502,6 +4643,7 @@ export class AgentHost {
       this.handleKillSwitch(event.ts);
       return;
     }
+    this.endCursorOverlay();
     this.helperInfo = {
       running: false,
       lastError: `Native helper exited (${event.code ?? "unknown"}).`,
@@ -4512,6 +4654,7 @@ export class AgentHost {
   private handleKillSwitch(ts: number): void {
     this.lastKillAt = ts;
     this.helperInfo = { ...this.helperInfo, armed: false };
+    this.endCursorOverlay();
     this.releasePointerButtons();
     this.stopListeningSilently();
     this.stopSpeakingInternal();

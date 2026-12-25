@@ -187,6 +187,20 @@ export interface PointerReleaseResult {
   buttons: PointerButtons;
 }
 
+export interface CursorHideResult {
+  hidden: boolean;
+  active: boolean;
+  replaced?: number;
+  dryRun?: boolean;
+}
+
+export interface CursorRestoreResult {
+  restored: boolean;
+  active: boolean;
+  wasHidden?: boolean;
+  dryRun?: boolean;
+}
+
 export type HelperEvent =
   | { type: "hello"; version: string; pid: number; dryRun: boolean; hook: boolean }
   | { type: "kill_switch"; ts: number }
@@ -339,10 +353,21 @@ export class NativeHelperClient {
       } catch {
         // Ignore closed pipe.
       }
-      try {
-        child.kill();
-      } catch {
-        // Ignore already exited process.
+      // Closing stdin lets the helper run its own shutdown path (restoring
+      // the system cursor and other global state) before it exits. Force-kill
+      // only if it is still alive after a short grace period.
+      const killTimer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+        } catch {
+          // Ignore already exited process.
+        }
+      }, 800);
+      killTimer.unref?.();
+      if (child.exitCode !== null || child.signalCode !== null) {
+        clearTimeout(killTimer);
+      } else {
+        child.once("exit", () => clearTimeout(killTimer));
       }
     }
   }
@@ -458,6 +483,14 @@ export class NativeHelperClient {
     amount: number,
   ): Promise<{ performed: boolean; direction: string; amount: number; dryRun?: boolean }> {
     return this.request("pointer_wheel", { direction, amount }, 3000);
+  }
+
+  async cursorHide(): Promise<CursorHideResult> {
+    return this.request<CursorHideResult>("cursor_hide", undefined, 3000);
+  }
+
+  async cursorRestore(): Promise<CursorRestoreResult> {
+    return this.request<CursorRestoreResult>("cursor_restore", undefined, 3000);
   }
 
   async capture(options: { scale?: number } = {}): Promise<CaptureResult> {

@@ -21,7 +21,7 @@ internal sealed class HelperException : Exception
 
 internal static class Program
 {
-    private const string Version = "0.3.0";
+    private const string Version = "0.4.0";
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_SYSKEYDOWN = 0x0104;
@@ -43,6 +43,18 @@ internal static class Program
     private static DxgiCapture? _dxgi;
     private static long _dxgiNextRetryMs;
     private static readonly object CaptureGate = new();
+    private static readonly object CursorLock = new();
+    private static bool _systemCursorHidden;
+    private const uint SPI_SETCURSORS = 0x0057;
+    // Every OCR_* system cursor slot: normal, I-beam, wait, cross, up, size,
+    // icon, the four diagonal/axis resize arrows, move, unavailable, hand,
+    // app-starting and help. All are swapped to a transparent cursor while
+    // Skyfall drives the desktop, then reloaded from the user's scheme.
+    private static readonly uint[] SystemCursorIds =
+    {
+        32512, 32513, 32514, 32515, 32516, 32640, 32641, 32642,
+        32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651,
+    };
 
     private static async Task<int> Main(string[] args)
     {
@@ -79,6 +91,16 @@ internal static class Program
 
         TryEnableDpiAwareness();
         if (!noHook) StartKeyboardHook();
+        if (!_dryRun)
+        {
+            // A previous helper may have been killed before restoring the
+            // system cursor; reload the user's cursor scheme on every real
+            // startup so a hidden cursor can never outlive the helper.
+            try { SystemParametersInfoW(SPI_SETCURSORS, 0, IntPtr.Zero, 0); } catch { }
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreSystemCursorsOnExit();
+            AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreSystemCursorsOnExit();
+            Console.CancelKeyPress += (_, _) => RestoreSystemCursorsOnExit();
+        }
 
         WriteJson(new
         {
@@ -182,6 +204,9 @@ internal static class Program
                 WriteError(null, "invalid_json", "Request is not valid JSON.");
             }
         }
+        // Normal stdin close (app quit / dispose): always put the user's
+        // system cursors back before the process exits.
+        RestoreSystemCursorsOnExit();
         return 0;
     }
 
@@ -222,6 +247,10 @@ internal static class Program
                 return await Task.Run(() => PointerReleaseAll());
             case "pointer_wheel":
                 return await Task.Run(() => PointerWheel(payload));
+            case "cursor_hide":
+                return await Task.Run(() => CursorHide());
+            case "cursor_restore":
+                return await Task.Run(() => CursorRestore());
             case "capture":
                 return CapturePayload(payload);
             case "bench_capture":
@@ -549,6 +578,91 @@ internal static class Program
         };
         Emit(wheel);
         return new { performed = true, direction, amount, dryRun = _dryRun };
+    }
+
+    // ---------- System cursor visibility (desktop ring cursor) ----------
+    // While Skyfall drives the real desktop it swaps every system cursor for
+    // a fully transparent one and draws its own ring overlay from Electron.
+    // cursor_restore reloads the user's cursor scheme via SPI_SETCURSORS.
+
+    private static IntPtr CreateBlankCursor()
+    {
+        const int size = 32;
+        const int maskStride = ((size + 31) / 32) * 4;
+        // A monochrome cursor bitmap is two masks stacked vertically: the AND
+        // mask (top) and XOR mask (bottom). AND=1, XOR=0 leaves every screen
+        // pixel untouched, producing an invisible cursor.
+        byte[] bits = new byte[maskStride * size * 2];
+        Array.Fill(bits, (byte)0xFF, 0, maskStride * size);
+        IntPtr mask = CreateBitmap(size, size * 2, 1, 1, bits);
+        if (mask == IntPtr.Zero) return IntPtr.Zero;
+        ICONINFO info = new()
+        {
+            fIcon = false,
+            xHotspot = 0,
+            yHotspot = 0,
+            hbmMask = mask,
+            hbmColor = IntPtr.Zero,
+        };
+        IntPtr cursor = CreateIconIndirect(ref info);
+        DeleteObject(mask);
+        return cursor;
+    }
+
+    private static object CursorHide()
+    {
+        if (_dryRun) return new { hidden = false, active = false, replaced = 0, dryRun = true };
+        lock (CursorLock)
+        {
+            if (_systemCursorHidden)
+                return new { hidden = true, active = true, replaced = SystemCursorIds.Length, dryRun = false };
+            int replaced = 0;
+            foreach (uint id in SystemCursorIds)
+            {
+                // SetSystemCursor consumes the handle it is given, so each slot
+                // needs its own freshly created transparent cursor.
+                IntPtr cursor = CreateBlankCursor();
+                if (cursor == IntPtr.Zero) continue;
+                if (SetSystemCursor(cursor, id)) replaced++;
+            }
+            _systemCursorHidden = replaced > 0;
+            if (_systemCursorHidden)
+            {
+                // Nudge the pointer so the window underneath reloads its cursor
+                // immediately instead of keeping the old arrow until next move.
+                POINT point = new();
+                if (GetCursorPos(out point)) SetCursorPos(point.X, point.Y);
+            }
+            return new { hidden = _systemCursorHidden, active = _systemCursorHidden, replaced, dryRun = false };
+        }
+    }
+
+    private static object CursorRestore()
+    {
+        if (_dryRun) return new { restored = false, active = false, dryRun = true };
+        lock (CursorLock)
+        {
+            bool wasHidden = _systemCursorHidden;
+            bool ok = SystemParametersInfoW(SPI_SETCURSORS, 0, IntPtr.Zero, 0);
+            _systemCursorHidden = false;
+            return new { restored = ok, active = false, wasHidden, dryRun = false };
+        }
+    }
+
+    private static void RestoreSystemCursorsOnExit()
+    {
+        bool hidden;
+        lock (CursorLock) hidden = _systemCursorHidden;
+        if (!hidden) return;
+        try
+        {
+            SystemParametersInfoW(SPI_SETCURSORS, 0, IntPtr.Zero, 0);
+            lock (CursorLock) _systemCursorHidden = false;
+        }
+        catch
+        {
+            // Process teardown is best effort.
+        }
     }
 
     // ---------- Input injection ----------
@@ -2152,6 +2266,17 @@ internal static class Program
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct ICONINFO
+    {
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct GUITHREADINFO
     {
         public uint cbSize;
@@ -2199,6 +2324,19 @@ internal static class Program
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetCursorPos(int X, int Y);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetSystemCursor(IntPtr hcur, uint id);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr CreateIconIndirect(ref ICONINFO piconinfo);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern IntPtr CreateBitmap(int nWidth, int nHeight, uint nPlanes, uint nBitCount, byte[] lpBits);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);

@@ -23,6 +23,13 @@ const rendererTs = read("renderer.ts");
 const panelHtml = read("panel.html");
 const panelCss = read("panel.css");
 const panelTs = read("panel.ts");
+const overlayHtml = read("overlay.html");
+const overlayCss = read("overlay.css");
+const overlayTs = read("overlay.ts");
+const overlayPreloadTs = readFileSync(
+  join(ROOT, "src", "desktop", "overlay-preload.cts"),
+  "utf8",
+);
 
 function htmlIds(html: string): string[] {
   return [...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1] ?? "");
@@ -367,4 +374,53 @@ test("floating panel: stylesheet covers every class and live-voice state", () =>
   assert.match(panelCss, /--voice-level/);
   assert.match(panelCss, /\[data-voice-phase/);
   assert.match(panelCss, /\[data-tone/);
+});
+
+/* ---------- Desktop ring-cursor overlay contracts ---------- */
+
+test("desktop cursor overlay: CSP lockdown, unique IDs, stylesheet coverage and minimal bridge", () => {
+  assertLockedCsp(overlayHtml, "overlay.html");
+  assertUniqueIds(overlayHtml, "overlay.html");
+  const ids = new Set(htmlIds(overlayHtml));
+  assert.ok(ids.has("desktop-cursor"), "overlay.html missing #desktop-cursor");
+  const missingById = [...new Set(getElementByIdLiterals(overlayTs))].filter((id) => !ids.has(id));
+  assert.deepEqual(missingById, [], "overlay.ts getElementById targets missing from overlay.html");
+
+  const missingClasses = [...definedCssClasses(overlayHtml)]
+    .filter((className) => !hasClassSelector(overlayCss, className))
+    .sort();
+  assert.deepEqual(missingClasses, [], "overlay.html classes missing from overlay.css");
+  assert.ok(hasClassSelector(overlayCss, "is-down"), "overlay.css missing .is-down press state");
+  assert.match(overlayCss, /:root\[data-cursor-visible="true"\]/);
+  assert.match(overlayCss, /--cursor-ring:\s*#ffffff/);
+  assert.match(overlayCss, /--cursor-press:\s*#2f8cff/);
+  assert.match(overlayCss, /--cursor-press-soft:\s*rgba\(47,\s*140,\s*255,\s*0\.22\)/);
+  assert.match(overlayCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(overlayCss, /background:\s*transparent/);
+  assert.match(overlayCss, /cursor:\s*none/);
+
+  // Geometry must travel through CSSOM custom properties so the strict
+  // style-src 'self' CSP holds; no inline styles or eval in the overlay.
+  assert.match(overlayTs, /style\.setProperty\(\s*"--cursor-x"/);
+  assert.match(overlayTs, /style\.setProperty\(\s*"--cursor-y"/);
+  assert.doesNotMatch(overlayTs, /\.style\.(?:left|top|transform|cssText)\s*=/);
+  assert.doesNotMatch(overlayTs, /\beval\s*\(|new Function\s*\(/);
+  assert.doesNotMatch(overlayHtml, /<script(?![^>]*\bsrc=)[^>]*>/i);
+
+  // The overlay preload exposes the cursor feed only — no host APIs.
+  const overlayPreloadCode = overlayPreloadTs
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+  assert.match(overlayPreloadCode, /skyfall:cursor-feed/);
+  assert.match(overlayPreloadCode, /contextBridge\.exposeInMainWorld\(\s*"skyfallOverlay"/);
+  assert.doesNotMatch(
+    overlayPreloadCode,
+    /\binvoke\b|skyfall:state|setApiKey|updateConfig|ipcRenderer\.send/,
+  );
+
+  // build:copy ships the overlay document and stylesheet.
+  const copyAssets = readFileSync(join(ROOT, "scripts", "copy-assets.mjs"), "utf8");
+  for (const asset of ["overlay.html", "overlay.css"]) {
+    assert.ok(copyAssets.includes(asset), `copy-assets.mjs must ship ${asset}`);
+  }
 });

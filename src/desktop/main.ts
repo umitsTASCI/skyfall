@@ -12,6 +12,7 @@ import {
   screen,
   session,
   Tray,
+  type Display,
   type IpcMainInvokeEvent,
   type WebContents,
 } from "electron";
@@ -52,6 +53,7 @@ import type {
 import {
   AgentHost,
   MAX_CONFIG_IMPORT_BYTES,
+  type CursorOverlayState,
   type VoiceCaptureController,
 } from "./host.ts";
 import {
@@ -72,6 +74,9 @@ const APP_ICON_PATH = join(HERE, "assets", "skyfall.ico");
 const APP_ORIGIN = "skyfall://app";
 const APP_URL = `${APP_ORIGIN}/index.html`;
 const PANEL_URL = `${APP_ORIGIN}/panel.html`;
+const OVERLAY_URL = `${APP_ORIGIN}/overlay.html`;
+const OVERLAY_PRELOAD_PATH = join(HERE, "overlay-preload.cjs");
+const OVERLAY_POLL_MS = 16;
 const SMOKE = process.env.SKYFALL_SMOKE_TEST === "1";
 
 const PANEL_WIDTH = 440;
@@ -114,6 +119,25 @@ let mainWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
 let panelRendererReady = false;
 let mainRendererReady = false;
+let overlayWindows = new Map<number, OverlayEntry>();
+let overlayActive = false;
+let overlayPressed = false;
+let overlayTimer: NodeJS.Timeout | null = null;
+
+interface CursorFeed {
+  visible: boolean;
+  x: number;
+  y: number;
+  pressed: boolean;
+}
+
+interface OverlayEntry {
+  win: BrowserWindow;
+  displayId: number;
+  bounds: PanelBounds;
+  loaded: boolean;
+  lastFeed: CursorFeed | null;
+}
 let pendingOpenSettings: { tab?: string } | null = null;
 let host: AgentHost | null = null;
 let tray: Tray | null = null;
@@ -586,6 +610,291 @@ function sendToRendererWindow(
   }
 }
 
+/* ---------- Desktop ring cursor overlay ---------- */
+// While the host drives the real desktop it hides the OS cursor via the
+// native helper and streams cursor coordinates here. One transparent,
+// click-through, never-focused window per display draws the same monochrome
+// ring cursor the app uses internally. The overlay is excluded from screen
+// capture so Skyfall's own perception frames and user recordings never see it.
+
+function sendOverlayCursorState(): void {
+  const payload = { active: overlayActive };
+  sendToRendererWindow(mainWindow, "skyfall:overlay-cursor", payload);
+  sendToRendererWindow(panelWindow, "skyfall:overlay-cursor", payload);
+}
+
+function createOverlayWindow(display: Display): OverlayEntry {
+  const bounds: PanelBounds = {
+    x: display.bounds.x,
+    y: display.bounds.y,
+    width: display.bounds.width,
+    height: display.bounds.height,
+  };
+  const win = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    acceptFirstMouse: false,
+    title: "Skyfall Cursor",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: OVERLAY_PRELOAD_PATH,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      spellcheck: false,
+      devTools: !app.isPackaged,
+      backgroundThrottling: false,
+      safeDialogs: true,
+    },
+  });
+  const entry: OverlayEntry = {
+    win,
+    displayId: display.id,
+    bounds,
+    loaded: false,
+    lastFeed: null,
+  };
+  win.setAlwaysOnTop(true, "screen-saver");
+  win.setFocusable(false);
+  win.setIgnoreMouseEvents(true);
+  win.setSkipTaskbar(true);
+  // WDA_EXCLUDEFROMCAPTURE: keep the synthetic ring out of Skyfall's own
+  // screen frames and out of screen recordings; the display still shows it.
+  win.setContentProtection(true);
+  win.removeMenu();
+  win.setMenuBarVisibility(false);
+
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (details) => {
+    if (details.url !== OVERLAY_URL) details.preventDefault();
+  });
+  win.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  win.webContents.on("console-message", (details) => {
+    const info = details as unknown as { level?: unknown; message?: unknown };
+    if (
+      (info.level === "warning" || info.level === "error") &&
+      typeof info.message === "string"
+    ) {
+      rendererErrors.push(`overlay: ${info.message.slice(0, 400)}`);
+    }
+  });
+  win.webContents.on("did-finish-load", () => {
+    entry.loaded = true;
+    entry.lastFeed = null;
+    pushOverlayFeeds();
+  });
+  win.webContents.on(
+    "did-fail-load",
+    (_event, errorCode, errorDescription, validatedURL) => {
+      entry.loaded = false;
+      if (validatedURL === OVERLAY_URL) {
+        rendererErrors.push(
+          `overlay: load failed (${errorCode}) ${errorDescription}`.slice(0, 400),
+        );
+      }
+    },
+  );
+  win.webContents.on("render-process-gone", (_event, details) => {
+    entry.loaded = false;
+    entry.lastFeed = null;
+    rendererErrors.push(`overlay: renderer gone (${details.reason})`.slice(0, 400));
+    if (overlayActive && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      try {
+        win.webContents.reload();
+      } catch {
+        // next tick will notice the window is gone
+      }
+    }
+  });
+  win.on("closed", () => {
+    if (overlayWindows.get(entry.displayId) === entry) {
+      overlayWindows.delete(entry.displayId);
+    }
+  });
+  void win.loadURL(OVERLAY_URL);
+  return entry;
+}
+
+function showOverlayEntry(entry: OverlayEntry): void {
+  const win = entry.win;
+  if (win.isDestroyed()) return;
+  win.setBounds(entry.bounds, false);
+  if (!win.isVisible()) win.showInactive();
+  // Windows can drop WS_EX_TOPMOST across hide/show; re-apply after showing.
+  win.setAlwaysOnTop(true, "screen-saver");
+  win.setIgnoreMouseEvents(true);
+  win.setFocusable(false);
+}
+
+function ensureOverlayWindows(): void {
+  let displays: Display[];
+  try {
+    displays = screen.getAllDisplays();
+  } catch {
+    return;
+  }
+  const ids = new Set(displays.map((display) => display.id));
+  for (const [id, entry] of [...overlayWindows.entries()]) {
+    if (!ids.has(id) || entry.win.isDestroyed()) {
+      if (!entry.win.isDestroyed()) entry.win.destroy();
+      overlayWindows.delete(id);
+    }
+  }
+  for (const display of displays) {
+    const nextBounds: PanelBounds = {
+      x: display.bounds.x,
+      y: display.bounds.y,
+      width: display.bounds.width,
+      height: display.bounds.height,
+    };
+    const existing = overlayWindows.get(display.id);
+    if (existing && !existing.win.isDestroyed()) {
+      const changed =
+        existing.bounds.x !== nextBounds.x ||
+        existing.bounds.y !== nextBounds.y ||
+        existing.bounds.width !== nextBounds.width ||
+        existing.bounds.height !== nextBounds.height;
+      existing.bounds = nextBounds;
+      if (changed) {
+        existing.win.setBounds(nextBounds, false);
+        existing.lastFeed = null;
+      }
+      if (overlayActive && !existing.win.isVisible()) showOverlayEntry(existing);
+      continue;
+    }
+    const entry = createOverlayWindow(display);
+    overlayWindows.set(display.id, entry);
+    if (overlayActive) showOverlayEntry(entry);
+  }
+}
+
+function pushOverlayFeeds(): void {
+  if (!overlayActive) return;
+  let point: { x: number; y: number };
+  let targetId: number;
+  try {
+    point = screen.getCursorScreenPoint();
+    targetId = screen.getDisplayNearestPoint({
+      x: Math.round(point.x),
+      y: Math.round(point.y),
+    }).id;
+  } catch {
+    return;
+  }
+  if (!overlayWindows.has(targetId)) ensureOverlayWindows();
+  for (const entry of overlayWindows.values()) {
+    if (entry.win.isDestroyed() || entry.win.webContents.isDestroyed()) continue;
+    if (!entry.loaded) continue;
+    const onTarget = entry.displayId === targetId;
+    const feed: CursorFeed = onTarget
+      ? {
+          visible: true,
+          x: Math.round((point.x - entry.bounds.x) * 100) / 100,
+          y: Math.round((point.y - entry.bounds.y) * 100) / 100,
+          pressed: overlayPressed,
+        }
+      : { visible: false, x: 0, y: 0, pressed: false };
+    const last = entry.lastFeed;
+    if (
+      last &&
+      last.visible === feed.visible &&
+      last.x === feed.x &&
+      last.y === feed.y &&
+      last.pressed === feed.pressed
+    ) {
+      continue;
+    }
+    entry.lastFeed = feed;
+    try {
+      entry.win.webContents.send("skyfall:cursor-feed", feed);
+    } catch {
+      // Window teardown between ticks is harmless.
+    }
+  }
+}
+
+function applyCursorOverlayState(state: CursorOverlayState): void {
+  const active = state.active === true;
+  if (!active) {
+    overlayPressed = false;
+    if (!overlayActive) return;
+    overlayActive = false;
+    if (overlayTimer) {
+      clearInterval(overlayTimer);
+      overlayTimer = null;
+    }
+    for (const entry of overlayWindows.values()) {
+      if (entry.win.isDestroyed()) continue;
+      if (entry.loaded && !entry.win.webContents.isDestroyed()) {
+        const hideFeed: CursorFeed = { visible: false, x: 0, y: 0, pressed: false };
+        entry.lastFeed = hideFeed;
+        try {
+          entry.win.webContents.send("skyfall:cursor-feed", hideFeed);
+        } catch {
+          // Renderer teardown is harmless during deactivation.
+        }
+      }
+      entry.win.hide();
+    }
+    sendOverlayCursorState();
+    return;
+  }
+  overlayPressed = state.pressed === true;
+  if (!overlayActive) {
+    overlayActive = true;
+    ensureOverlayWindows();
+    for (const entry of overlayWindows.values()) showOverlayEntry(entry);
+    if (!overlayTimer) {
+      overlayTimer = setInterval(pushOverlayFeeds, OVERLAY_POLL_MS);
+      overlayTimer.unref?.();
+    }
+    sendOverlayCursorState();
+  }
+  pushOverlayFeeds();
+}
+
+function handleOverlayDisplaysChanged(): void {
+  reclampPanelWindow();
+  if (!overlayActive) return;
+  ensureOverlayWindows();
+  pushOverlayFeeds();
+}
+
+function shutdownOverlayWindows(): void {
+  overlayActive = false;
+  overlayPressed = false;
+  if (overlayTimer) {
+    clearInterval(overlayTimer);
+    overlayTimer = null;
+  }
+  for (const entry of overlayWindows.values()) {
+    if (!entry.win.isDestroyed()) {
+      try {
+        entry.win.destroy();
+      } catch {
+        // Teardown is best effort while quitting.
+      }
+    }
+  }
+  overlayWindows.clear();
+}
+
 function emitToRenderer(channel: HostChannel, payload: unknown): void {
   if (channel === "skyfall:state") applyVoiceHotkey(payload as HostState);
   if (channel === "skyfall:live-audio") {
@@ -962,6 +1271,7 @@ function registerIpc(): void {
     panelRendererReady = true;
     if (host) syncPanelVisibility(host.getState());
     emitPanelBounds();
+    sendOverlayCursorState();
     return true;
   });
   ipcMain.handle("skyfall:panel-restore-bounds", (event, position: unknown) => {
@@ -1021,6 +1331,7 @@ function registerIpc(): void {
     assertSender(event);
     mainRendererReady = true;
     flushPendingOpenSettings();
+    sendOverlayCursorState();
     if (SMOKE) void finishSmoke();
     return true;
   });
@@ -1547,6 +1858,7 @@ async function startHost(): Promise<AgentHost> {
     appVersion: resolveAppVersion(),
     helperOptions: SMOKE ? { dryRun: true, noHook: true } : undefined,
     emit: emitToRenderer,
+    cursorOverlay: applyCursorOverlayState,
     voice: { createCapture: createRendererCapture },
   });
   // Load the encrypted vault (and helper ping) before any window asks for
@@ -1586,8 +1898,9 @@ if (!gotLock) {
     );
     panelWindow = createPanelWindow();
     applyShellPreferences(initialState);
-    screen.on("display-removed", reclampPanelWindow);
-    screen.on("display-metrics-changed", reclampPanelWindow);
+    screen.on("display-removed", handleOverlayDisplaysChanged);
+    screen.on("display-metrics-changed", handleOverlayDisplaysChanged);
+    screen.on("display-added", handleOverlayDisplaysChanged);
     // Populate the provider catalog from the local OpenCode install in the
     // background; startup never blocks on CLI discovery and smoke runs stay
     // hermetic against their temporary config.
@@ -1623,5 +1936,6 @@ if (!gotLock) {
     tray = null;
     host?.dispose();
     host = null;
+    shutdownOverlayWindows();
   });
 }

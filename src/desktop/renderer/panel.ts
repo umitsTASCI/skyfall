@@ -763,6 +763,9 @@ function restoreSavedPosition(): void {
 
 async function init(): Promise<void> {
   installCursorLayer();
+  skyfall.onOverlayCursor((state) => {
+    document.documentElement.dataset.overlayCursor = state.active === true ? "true" : "false";
+  });
   wireEvents();
   restoreSavedPosition();
   skyfall.onPanelBounds((bounds) => savePosition(bounds));

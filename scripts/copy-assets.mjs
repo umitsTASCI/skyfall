@@ -8,6 +8,8 @@ const copies = [
   ["src/desktop/renderer/styles.css", "dist/desktop/renderer/styles.css"],
   ["src/desktop/renderer/panel.html", "dist/desktop/renderer/panel.html"],
   ["src/desktop/renderer/panel.css", "dist/desktop/renderer/panel.css"],
+  ["src/desktop/renderer/overlay.html", "dist/desktop/renderer/overlay.html"],
+  ["src/desktop/renderer/overlay.css", "dist/desktop/renderer/overlay.css"],
   ["src/desktop/assets/tray.png", "dist/desktop/assets/tray.png"],
   ["src/desktop/assets/tray@2x.png", "dist/desktop/assets/tray@2x.png"],
   ["src/desktop/assets/skyfall.ico", "dist/desktop/assets/skyfall.ico"],
