@@ -289,8 +289,19 @@ internal static class Program
     {
         lock (OutLock)
         {
-            Console.Out.WriteLine(JsonSerializer.Serialize(value));
-            Console.Out.Flush();
+            try
+            {
+                Console.Out.WriteLine(JsonSerializer.Serialize(value));
+                Console.Out.Flush();
+            }
+            catch (IOException)
+            {
+                // The parent closed our stdout pipe; the stdin loop ends on EOF.
+            }
+            catch (ObjectDisposedException)
+            {
+                // stdout was torn down while a background event was being sent.
+            }
         }
     }
 

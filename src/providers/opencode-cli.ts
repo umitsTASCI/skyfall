@@ -264,6 +264,12 @@ export const runOpenCodeCli: OpenCodeRunner = (binary, args, options) =>
     timer.unref?.();
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
+    child.stdout?.on("error", (error: Error) => {
+      stop(`stdout: ${error.message}`);
+    });
+    child.stderr?.on("error", () => {
+      // Diagnostics only; a broken stderr pipe must not crash the host.
+    });
     child.stdout?.on("data", (chunk: string) => {
       if (stdout.length < MAX_STDOUT_BYTES) stdout += chunk;
     });

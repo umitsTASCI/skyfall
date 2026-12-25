@@ -1,3 +1,5 @@
+import { installCursorLayer } from "./cursor-layer.ts";
+
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
 type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
@@ -760,6 +762,7 @@ function restoreSavedPosition(): void {
 }
 
 async function init(): Promise<void> {
+  installCursorLayer();
   wireEvents();
   restoreSavedPosition();
   skyfall.onPanelBounds((bounds) => savePosition(bounds));

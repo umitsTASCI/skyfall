@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createDefaultConfig, mergeConfig } from "../src/config/schema.ts";
-import { FileSecretVault, type VaultCipher } from "../src/config/vault.ts";
+import { FileSecretVault, type SecretVault, type VaultCipher } from "../src/config/vault.ts";
 import {
   AgentHost,
   MAX_CONFIG_IMPORT_BYTES,
@@ -859,6 +859,44 @@ test("host: API keys persist only through the encrypted vault and reload on rest
     false,
   );
   third.dispose();
+});
+
+test("host: start waits for an asynchronous vault before reporting provider readiness", async () => {
+  const configPath = testConfigPath();
+  let releaseLoad: (() => void) | null = null;
+  const loadGate = new Promise<void>((resolve) => {
+    releaseLoad = resolve;
+  });
+  const slowVault: SecretVault = {
+    persistent: true,
+    async load() {
+      await loadGate;
+      return { "opencode-zen": "sk-slow-loaded" };
+    },
+    async set() {},
+    async clear() {},
+  };
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    vault: slowVault,
+  });
+  let started = false;
+  const starting = host.start().then(() => {
+    started = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(started, false, "start() must not resolve before the vault load completes");
+  releaseLoad?.();
+  await starting;
+  const state = host.getState();
+  assert.equal(state.vault.error, undefined);
+  assert.equal(
+    state.providers.find((item) => item.id === "opencode-zen")?.apiKeyConfigured,
+    true,
+  );
+  assert.equal(JSON.stringify(state).includes("sk-slow-loaded"), false);
+  host.dispose();
 });
 
 test("host: vault failures surface an error and never fall back to plaintext", async () => {

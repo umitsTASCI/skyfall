@@ -199,6 +199,7 @@ interface PendingOcr {
   timer: NodeJS.Timeout;
   frame: { width: number; height: number };
   startedAt: number;
+  child: ChildProcessWithoutNullStreams;
 }
 
 // Local-only OCR engine backed by the built-in Windows.Media.Ocr recognizer.
@@ -251,7 +252,7 @@ export class WindowsOcrEngine implements OcrEngine {
     this.rejectAll(new OcrError("ocr_disposed", "OCR engine has been disposed."));
     if (child) {
       try {
-        child.stdin.end();
+        if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end();
       } catch {
         // Ignore closed pipe.
       }
@@ -280,6 +281,13 @@ export class WindowsOcrEngine implements OcrEngine {
     this.stderrTail = "";
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
+    // Writes racing a bridge exit must never become uncaught stream errors in
+    // the host process; reject the affected request instead.
+    child.stdin.on("error", (error: Error) => this.handleStdinError(child, error));
+    child.stdout.on("error", (error: Error) => this.handleOutputError(child, error));
+    child.stderr.on("error", () => {
+      // Diagnostics only; a broken diagnostic pipe is ignored.
+    });
     child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
     child.stderr.on("data", (chunk: string) => {
       // Diagnostics only; keep a short tail for exit errors, never log secrets.
@@ -287,7 +295,7 @@ export class WindowsOcrEngine implements OcrEngine {
     });
     child.once("error", (error) => {
       if (this.child === child) this.child = null;
-      this.rejectAll(new OcrError("ocr_bridge_failed", `OCR bridge failed to start: ${error.message}`));
+      this.rejectAll(new OcrError("ocr_bridge_failed", `OCR bridge failed to start: ${error.message}`), child);
     });
     child.once("exit", (code) => {
       if (this.child === child) this.child = null;
@@ -295,9 +303,35 @@ export class WindowsOcrEngine implements OcrEngine {
       const hint = this.stderrTail.trim().split(/\r?\n/).pop() ?? "";
       this.rejectAll(
         new OcrError("ocr_bridge_exited", `OCR bridge exited (${detail})${hint ? `: ${hint.slice(0, 160)}` : "."}`),
+        child,
       );
     });
     return child;
+  }
+
+  private handleStdinError(child: ChildProcessWithoutNullStreams, error: Error): void {
+    if (this.child !== child) return;
+    this.child = null;
+    this.rejectAll(new OcrError("ocr_write_failed", `OCR request could not be sent: ${error.message}`), child);
+    try {
+      child.kill();
+    } catch {
+      // Process may already be gone.
+    }
+  }
+
+  private handleOutputError(child: ChildProcessWithoutNullStreams, error: Error): void {
+    if (this.child !== child) return;
+    this.child = null;
+    this.rejectAll(
+      new OcrError("ocr_bridge_failed", `OCR bridge output stream failed: ${error.message}`),
+      child,
+    );
+    try {
+      child.kill();
+    } catch {
+      // Process may already be gone.
+    }
   }
 
   private send(frame: OcrFrameInput, timeoutMs: number): Promise<OcrResult> {
@@ -309,6 +343,10 @@ export class WindowsOcrEngine implements OcrEngine {
       child = this.ensureChild();
     } catch (error) {
       return Promise.reject(error);
+    }
+    const stdin = child.stdin;
+    if (stdin.destroyed || stdin.writableEnded) {
+      return Promise.reject(new OcrError("ocr_bridge_exited", "OCR bridge input is closed."));
     }
     const id = String(this.nextId++);
     const base64 = Buffer.from(frame.data.buffer, frame.data.byteOffset, frame.data.length).toString(
@@ -336,6 +374,7 @@ export class WindowsOcrEngine implements OcrEngine {
         timer,
         frame: { width: frame.width, height: frame.height },
         startedAt,
+        child,
       });
       const header = JSON.stringify({
         id,
@@ -351,12 +390,19 @@ export class WindowsOcrEngine implements OcrEngine {
         this.pending.delete(id);
         entry.reject(new OcrError("ocr_write_failed", `OCR request could not be sent: ${error.message}`));
       };
-      child.stdin.write(`${header}\n`, (error) => {
+      const writeChunk = (text: string, callback: (error?: Error | null) => void): void => {
+        try {
+          stdin.write(text, "utf8", callback);
+        } catch (error) {
+          callback(error instanceof Error ? error : new Error("OCR write failed."));
+        }
+      };
+      writeChunk(`${header}\n`, (error) => {
         if (error) {
           writeFailed(error);
           return;
         }
-        child.stdin.write(`${chunks.join("\n")}\n`, "utf8", writeFailed);
+        writeChunk(`${chunks.join("\n")}\n`, writeFailed);
       });
     });
   }
@@ -406,8 +452,9 @@ export class WindowsOcrEngine implements OcrEngine {
     }
   }
 
-  private rejectAll(error: Error): void {
+  private rejectAll(error: Error, child?: ChildProcessWithoutNullStreams): void {
     for (const [id, entry] of [...this.pending]) {
+      if (child && entry.child !== child) continue;
       clearTimeout(entry.timer);
       this.pending.delete(id);
       entry.reject(error);

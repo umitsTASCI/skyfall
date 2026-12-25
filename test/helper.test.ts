@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   defaultHelperPath,
   HelperError,
@@ -281,6 +283,79 @@ test("perception worker sustains the preview loop with the real helper", { skip:
     } finally {
       worker.stop();
     }
+  } finally {
+    client.stop();
+  }
+});
+
+// Fake helper that answers ping, then exits while a large request is still
+// being written. Before the stream error listeners existed this surfaced as an
+// uncaught "write EOF"/EPIPE exception in the host process.
+const FAKE_EXITING_HELPER = String.raw`
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) >= 0) {
+    const line = buffer.slice(0, index);
+    buffer = buffer.slice(index + 1);
+    if (!line.trim()) continue;
+    const request = JSON.parse(line);
+    if (request.cmd === "ping") {
+      process.stdout.write(JSON.stringify({
+        id: request.id,
+        ok: true,
+        result: { pong: true, pid: process.pid, version: "fake", dryRun: true, hookActive: false, armed: true },
+      }) + "\n");
+      setTimeout(() => process.exit(0), 25);
+    }
+  }
+});
+process.stdin.on("error", () => {});
+setInterval(() => {}, 1000);
+`;
+
+test("helper client rejects pending writes cleanly when the helper exits mid-request", async () => {
+  const dir = join(tmpdir(), `skyfall-helper-write-${process.pid}-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  const script = join(dir, "fake-helper.mjs");
+  writeFileSync(script, FAKE_EXITING_HELPER, "utf8");
+  const client = new NativeHelperClient({
+    token: "write-test-token",
+    requestTimeoutMs: 3000,
+    spawnProcess: (_command, _args, options) =>
+      spawn(process.execPath, [script], {
+        stdio: options.stdio,
+        windowsHide: true,
+        env: options.env,
+      }),
+  });
+  try {
+    const ping = await client.start();
+    assert.equal(ping.pong, true);
+    // The helper exits ~25 ms after answering ping, while this payload is
+    // still draining into the stdin pipe.
+    await assert.rejects(
+      () =>
+        client.request(
+          "input",
+          { action: "type", text: "x".repeat(4 * 1024 * 1024) },
+          2500,
+        ),
+      (error: unknown) =>
+        error instanceof HelperError &&
+        ["helper_write_failed", "helper_exited", "helper_stopped"].includes(error.code),
+    );
+    const deadline = Date.now() + 3000;
+    while (client.running && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(client.running, false);
+    await assert.rejects(
+      () => client.request("ping"),
+      (error: unknown) => error instanceof HelperError && error.code === "helper_not_running",
+    );
   } finally {
     client.stop();
   }

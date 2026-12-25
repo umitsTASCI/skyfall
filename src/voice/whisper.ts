@@ -370,6 +370,9 @@ function runProcess(
     }, timeoutMs);
     timer.unref?.();
     child.stderr?.setEncoding("utf8");
+    child.stderr?.on("error", () => {
+      // Diagnostics only; a broken pipe during teardown must not crash the host.
+    });
     child.stderr?.on("data", (chunk: string) => {
       stderr = (stderr + chunk).slice(-800);
     });
@@ -588,7 +591,13 @@ export class WhisperServer {
     this.port = port;
     this.stderrTail = "";
     child.stdout?.on("data", () => {});
+    child.stdout?.on("error", () => {
+      // Server output is discarded; broken pipes during shutdown are ignored.
+    });
     child.stderr?.setEncoding("utf8");
+    child.stderr?.on("error", () => {
+      // Server diagnostics only; a broken pipe during shutdown is ignored.
+    });
     child.stderr?.on("data", (chunk: string) => {
       this.stderrTail = (this.stderrTail + chunk).slice(-600);
     });

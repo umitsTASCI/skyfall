@@ -23,8 +23,9 @@
               aria-label="Ana pencereyi aç"
             >
               <svg class="panel-mark" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M4.6 8.4 12 15.2l7.4-6.8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
-                <path d="M4.6 13.6 12 20.4l7.4-6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.55" />
+                <path d="M4.6 7.6 12 14.4l7.4-6.8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M4.6 12.8 12 19.6l7.4-6.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.55" />
+                <circle cx="12" cy="22" r="0.95" fill="currentColor" />
               </svg>
             </button>
             <input
@@ -67,6 +68,17 @@
             </button>
           </form>
 
+          <div class="panel-telemetry">
+            <span id="panel-mode" class="panel-mode" data-mode="dry_run">DRY RUN</span>
+            <span class="panel-telemetry-sep" aria-hidden="true"></span>
+            <span id="panel-provider" class="panel-provider">Skyfall</span>
+            <span class="panel-telemetry-spacer" aria-hidden="true"></span>
+            <span id="panel-status-pill" class="panel-pill" data-tone="idle">
+              <span class="panel-pill-dot" aria-hidden="true"></span>
+              <span id="panel-status-text">Hazır</span>
+            </span>
+          </div>
+
           <div id="panel-voice" class="panel-voice" hidden aria-live="polite">
             <span class="panel-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
             <span class="panel-voice-body">
@@ -92,24 +104,23 @@
           </div>
 
           <div id="panel-sheet" class="panel-sheet" hidden>
-            <div class="panel-meta">
-              <span id="panel-mode" class="panel-mode" data-mode="dry_run">DRY RUN</span>
-              <span id="panel-status-pill" class="panel-pill" data-tone="idle">
-                <span class="panel-pill-dot" aria-hidden="true"></span>
-                <span id="panel-status-text">Hazır</span>
-              </span>
+            <div class="panel-sheet-head">
+              <span class="panel-sheet-label">DURUM</span>
+              <span class="panel-sheet-rule" aria-hidden="true"></span>
             </div>
             <div id="panel-status-line" class="panel-status-line" data-tone="idle">Hazır — bir görev yazın.</div>
 
             <div class="panel-menu">
               <button id="panel-menu-provider" class="panel-row" type="button" title="Sağlayıcı ve model seç">
+                <span class="panel-row-key" aria-hidden="true">01</span>
                 <span class="panel-row-label">Yapay zekâ</span>
-                <span id="panel-provider" class="panel-row-value">Skyfall</span>
+                <span class="panel-row-value">Değiştir</span>
                 <svg class="panel-chevron" viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
               </button>
               <button id="panel-menu-voice" class="panel-row" type="button" title="Ses ayarları">
+                <span class="panel-row-key" aria-hidden="true">02</span>
                 <span class="panel-row-label">Ses</span>
                 <span id="panel-menu-voice-value" class="panel-row-value">Kapalı</span>
                 <svg class="panel-chevron" viewBox="0 0 16 16" aria-hidden="true">
@@ -117,15 +128,18 @@
                 </svg>
               </button>
               <button id="panel-reply-mode" class="panel-row panel-row-action" type="button" title="Yanıtları yazılı göster" aria-pressed="false">
+                <span class="panel-row-key" aria-hidden="true">03</span>
                 <span class="panel-row-label">Yanıt</span>
                 <span id="panel-reply-mode-value" class="panel-row-value">Yazılı</span>
                 <span class="panel-toggle" aria-hidden="true"><i></i></span>
               </button>
               <div class="panel-row panel-row-static">
+                <span class="panel-row-key" aria-hidden="true">04</span>
                 <span class="panel-row-label">Kısayol</span>
                 <span id="panel-menu-hotkey" class="panel-row-value">Ctrl+Shift+Space</span>
               </div>
               <button id="panel-settings" class="panel-row" type="button" title="Tüm ayarları aç">
+                <span class="panel-row-key" aria-hidden="true">05</span>
                 <span class="panel-row-label">Ayarlar</span>
                 <span class="panel-row-value">Tümü</span>
                 <svg class="panel-chevron" viewBox="0 0 16 16" aria-hidden="true">
@@ -167,6 +181,9 @@
           </div>
         </div>
       </section>
+    </div>
+    <div id="skyfall-cursor" class="skyfall-cursor" aria-hidden="true">
+      <span class="skyfall-cursor-ring"></span>
     </div>
   </body>
 </html>

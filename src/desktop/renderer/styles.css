@@ -1,8 +1,9 @@
 /* ==========================================================================
    Skyfall — main window design system
-   OpenAI / ChatGPT-inspired neutral surfaces, pill composer, centered chat
-   column, sidebar navigation and modal settings. Dark, light and system
+   Strict black & white: neutral grayscale surfaces, pill composer, centered
+   chat column, sidebar navigation and modal settings. Dark, light and system
    themes share one token contract; every dynamic renderer class is covered.
+   The only chroma in the app is the pointer's blue press state.
    ========================================================================== */
 
 /* ---------- Tokens ---------- */
@@ -32,24 +33,24 @@
   --primary: #ffffff;
   --primary-ink: #0d0d0d;
   --primary-hover: #e3e3e3;
-  --danger-solid: #e5484d;
-  --danger-solid-ink: #ffffff;
-  --focus: #4c8dff;
-  --link: #7aa7ff;
-  --selection: rgba(76, 141, 255, 0.35);
+  --danger-solid: #f0f0f0;
+  --danger-solid-ink: #0d0d0d;
+  --focus: #ffffff;
+  --link: #f0f0f0;
+  --selection: rgba(255, 255, 255, 0.28);
 
-  --ok-text: #6ee7b7;
-  --ok-bg: rgba(16, 185, 129, 0.12);
-  --ok-border: rgba(16, 185, 129, 0.26);
-  --warn-text: #f5c26b;
-  --warn-bg: rgba(245, 158, 11, 0.12);
-  --warn-border: rgba(245, 158, 11, 0.26);
-  --danger-text: #ff9b9b;
-  --danger-bg: rgba(239, 68, 68, 0.12);
-  --danger-border: rgba(239, 68, 68, 0.28);
-  --info-text: #8ab4ff;
-  --info-bg: rgba(59, 130, 246, 0.12);
-  --info-border: rgba(59, 130, 246, 0.28);
+  --ok-text: #e6e6e6;
+  --ok-bg: rgba(255, 255, 255, 0.08);
+  --ok-border: rgba(255, 255, 255, 0.24);
+  --warn-text: #d0d0d0;
+  --warn-bg: rgba(255, 255, 255, 0.06);
+  --warn-border: rgba(255, 255, 255, 0.2);
+  --danger-text: #ffffff;
+  --danger-bg: rgba(255, 255, 255, 0.14);
+  --danger-border: rgba(255, 255, 255, 0.42);
+  --info-text: #dcdcdc;
+  --info-bg: rgba(255, 255, 255, 0.07);
+  --info-border: rgba(255, 255, 255, 0.22);
 
   --scroll-thumb: rgba(255, 255, 255, 0.16);
   --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
@@ -58,6 +59,11 @@
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.38);
   --shadow-composer: 0 2px 12px rgba(0, 0, 0, 0.22);
   --switch-knob: #8f8f8f;
+
+  --cursor-ring: #ffffff;
+  --cursor-ring-contrast: rgba(0, 0, 0, 0.45);
+  --cursor-press: #2f8cff;
+  --cursor-press-soft: rgba(47, 140, 255, 0.22);
 
   --sidebar-width: 260px;
   --radius-sm: 8px;
@@ -88,24 +94,24 @@
   --primary: #0d0d0d;
   --primary-ink: #ffffff;
   --primary-hover: #2b2b2b;
-  --danger-solid: #d92d20;
+  --danger-solid: #1a1a1a;
   --danger-solid-ink: #ffffff;
-  --focus: #2563eb;
-  --link: #1d4ed8;
-  --selection: rgba(37, 99, 235, 0.2);
+  --focus: #0d0d0d;
+  --link: #1a1a1a;
+  --selection: rgba(0, 0, 0, 0.16);
 
-  --ok-text: #0f7b55;
-  --ok-bg: rgba(16, 185, 129, 0.09);
-  --ok-border: rgba(16, 185, 129, 0.25);
-  --warn-text: #935600;
-  --warn-bg: rgba(245, 158, 11, 0.1);
-  --warn-border: rgba(245, 158, 11, 0.3);
-  --danger-text: #b42318;
-  --danger-bg: rgba(239, 68, 68, 0.08);
-  --danger-border: rgba(239, 68, 68, 0.24);
-  --info-text: #1d4ed8;
-  --info-bg: rgba(59, 130, 246, 0.08);
-  --info-border: rgba(59, 130, 246, 0.22);
+  --ok-text: #1f1f1f;
+  --ok-bg: rgba(0, 0, 0, 0.05);
+  --ok-border: rgba(0, 0, 0, 0.2);
+  --warn-text: #3a3a3a;
+  --warn-bg: rgba(0, 0, 0, 0.045);
+  --warn-border: rgba(0, 0, 0, 0.18);
+  --danger-text: #000000;
+  --danger-bg: rgba(0, 0, 0, 0.09);
+  --danger-border: rgba(0, 0, 0, 0.36);
+  --info-text: #2b2b2b;
+  --info-bg: rgba(0, 0, 0, 0.04);
+  --info-border: rgba(0, 0, 0, 0.16);
 
   --scroll-thumb: rgba(0, 0, 0, 0.18);
   --scroll-thumb-hover: rgba(0, 0, 0, 0.3);
@@ -114,6 +120,11 @@
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.14);
   --shadow-composer: 0 2px 12px rgba(0, 0, 0, 0.06);
   --switch-knob: #9b9b9b;
+
+  --cursor-ring: #0a0a0a;
+  --cursor-ring-contrast: rgba(255, 255, 255, 0.7);
+  --cursor-press: #2f8cff;
+  --cursor-press-soft: rgba(47, 140, 255, 0.22);
 }
 
 /* ---------- Base ---------- */
@@ -3590,6 +3601,109 @@ textarea.inp {
 
 .onboarding-foot .spacer {
   flex: 1 1 auto;
+}
+
+/* ---------- Custom pointer: hollow ring, blue while pressed ---------- */
+
+:root[data-cursor="custom"],
+:root[data-cursor="custom"] * {
+  cursor: none !important;
+}
+
+.skyfall-cursor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  z-index: 2147483647;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(var(--cursor-x, -100px), var(--cursor-y, -100px), 0);
+  transition: opacity 0.12s ease;
+  will-change: transform;
+}
+
+:root[data-cursor-on="true"] .skyfall-cursor {
+  opacity: 1;
+}
+
+.skyfall-cursor-ring {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;
+  border: 2px solid var(--cursor-ring);
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: 0 0 0 1px var(--cursor-ring-contrast);
+  transform-origin: center;
+  animation: cursor-float 1.8s ease-in-out infinite;
+  transition:
+    width 0.14s ease,
+    height 0.14s ease,
+    margin 0.14s ease,
+    border-color 0.12s ease,
+    border-width 0.14s ease,
+    background-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.skyfall-cursor.is-interactive .skyfall-cursor-ring {
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border-width: 2.5px;
+}
+
+.skyfall-cursor.is-down .skyfall-cursor-ring {
+  width: 16px;
+  height: 16px;
+  margin: -8px 0 0 -8px;
+  border-color: var(--cursor-press);
+  background: var(--cursor-press-soft);
+  box-shadow: 0 0 0 1px var(--cursor-press), 0 0 12px var(--cursor-press-soft);
+  transform: scale(0.9);
+  animation: none;
+}
+
+.skyfall-cursor.is-down .skyfall-cursor-ring::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border: 1.5px solid var(--cursor-press);
+  border-radius: 50%;
+  animation: cursor-click 0.34s ease-out forwards;
+}
+
+@keyframes cursor-float {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(0.88);
+  }
+}
+
+@keyframes cursor-click {
+  from {
+    transform: scale(0.72);
+    opacity: 0.85;
+  }
+  to {
+    transform: scale(1.85);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skyfall-cursor-ring,
+  .skyfall-cursor.is-down .skyfall-cursor-ring::after {
+    animation: none !important;
+  }
 }
 
 /* ---------- Responsive + motion ---------- */

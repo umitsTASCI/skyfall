@@ -123,6 +123,24 @@ let smokeTimer: NodeJS.Timeout | undefined;
 let smokeFinishing = false;
 const rendererErrors: string[] = [];
 const smokeShotErrors: string[] = [];
+let processErrorCount = 0;
+
+// Last-resort guards: a broken child-process pipe (for example "write EOF"
+// while the helper exits) or a stray rejection must never tear down the main
+// process and pop Electron's crash dialog. Errors stay visible to smoke runs.
+function recordProcessError(kind: string, error: unknown): void {
+  processErrorCount += 1;
+  if (processErrorCount > 20) return;
+  const message = error instanceof Error ? error.message : String(error);
+  rendererErrors.push(`${kind}: ${message.slice(0, 300)}`);
+}
+
+process.on("uncaughtException", (error) => {
+  recordProcessError("main uncaughtException", error);
+});
+process.on("unhandledRejection", (reason) => {
+  recordProcessError("main unhandledRejection", reason);
+});
 
 function resolveAppVersion(): string {
   if (app.isPackaged) return app.getVersion();
@@ -1017,7 +1035,7 @@ function createWindow(startMode: StartupWindowMode = "shown"): BrowserWindow {
     minHeight: 580,
     show: false,
     frame: false,
-    backgroundColor: "#0a0c10",
+    backgroundColor: "#0d0d0d",
     title: "Skyfall",
     icon: APP_ICON_PATH,
     autoHideMenuBar: true,
@@ -1531,7 +1549,15 @@ async function startHost(): Promise<AgentHost> {
     emit: emitToRenderer,
     voice: { createCapture: createRendererCapture },
   });
-  void instance.start();
+  // Load the encrypted vault (and helper ping) before any window asks for
+  // state; otherwise the first paint shows keys as missing and every provider
+  // is blocked with "Add an API key for this provider." Start failures are
+  // recorded by AgentHost itself and must never keep windows from opening.
+  try {
+    await instance.start();
+  } catch {
+    // Keep the host alive; individual features surface their own errors.
+  }
   return instance;
 }
 

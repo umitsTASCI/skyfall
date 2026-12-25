@@ -32,6 +32,7 @@ while ($true) {
   if ($null -eq $line) { break }
   if ($line.Trim().Length -eq 0) { continue }
   $req = $line | ConvertFrom-Json
+  if ([int]$req.width -eq 88) { exit 0 }
   $sb = New-Object System.Text.StringBuilder
   for ($i = 0; $i -lt [int]$req.chunks; $i++) {
     [void]$sb.Append([Console]::In.ReadLine())
@@ -231,6 +232,36 @@ test(
       (error: unknown) => error instanceof OcrError && error.code === "ocr_disposed",
     );
     engine.dispose();
+  },
+);
+
+test(
+  "ocr: WindowsOcrEngine rejects cleanly when the bridge exits mid-write",
+  { skip: !hasPowerShell() },
+  async () => {
+    const engine = new WindowsOcrEngine({
+      scriptPath: fakeBridgePath(),
+      timeoutMs: 6000,
+      maxChunkChars: 16000,
+    });
+    try {
+      // 88x1200 BGRA -> ~563K base64 chars written as one chunk. The fake
+      // bridge reads the header and exits without draining the chunk, so the
+      // in-flight pipe write fails; it must reject instead of crashing Node.
+      const data = new Uint8Array(88 * 1200 * 4);
+      data.fill(3);
+      await assert.rejects(
+        () => engine.recognize({ width: 88, height: 1200, data }, { timeoutMs: 6000 }),
+        (error: unknown) =>
+          error instanceof OcrError &&
+          ["ocr_write_failed", "ocr_bridge_exited", "ocr_bridge_failed"].includes(error.code),
+      );
+      // The engine stays usable: a fresh request spawns a new bridge process.
+      const next = await engine.recognize({ width: 200, height: 100, data: new Uint8Array(200 * 100 * 4) });
+      assert.equal(next.backend, "windows-ocr");
+    } finally {
+      engine.dispose();
+    }
   },
 );
 

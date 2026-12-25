@@ -14,6 +14,18 @@ export class HelperError extends Error {
   }
 }
 
+export type HelperSpawnOptions = {
+  stdio: ["pipe", "pipe", "pipe"];
+  windowsHide: boolean;
+  env: NodeJS.ProcessEnv;
+};
+
+export type HelperSpawn = (
+  command: string,
+  args: string[],
+  options: HelperSpawnOptions,
+) => ChildProcessWithoutNullStreams;
+
 export interface HelperOptions {
   helperPath?: string;
   dryRun?: boolean;
@@ -22,6 +34,8 @@ export interface HelperOptions {
   requestTimeoutMs?: number;
   token?: string;
   noDxgi?: boolean;
+  /** Test seam: override how the helper process is spawned. */
+  spawnProcess?: HelperSpawn;
 }
 
 export interface HelperPing {
@@ -218,6 +232,7 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  child: ChildProcessWithoutNullStreams;
 }
 
 export class NativeHelperClient {
@@ -261,7 +276,8 @@ export class NativeHelperClient {
 
     this.startError = null;
     this.stdoutBuffer = "";
-    const child = spawn(exe, args, {
+    const spawnProcess: HelperSpawn = this.options.spawnProcess ?? spawn;
+    const child = spawnProcess(exe, args, {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: minimalEnv(token),
@@ -269,19 +285,35 @@ export class NativeHelperClient {
     this.child = child;
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
+    // A helper that exits (or closes a pipe) while a request is in flight
+    // surfaces as a stream-level EPIPE/"write EOF" error event. Without these
+    // listeners Node treats it as an uncaught exception and crashes Electron,
+    // so every pipe gets an error handler the moment the child exists.
+    child.stdin.on("error", (error: Error) => this.handleStdinError(child, error));
+    child.stdout.on("error", (error: Error) => this.handleOutputError(child, error));
+    child.stderr.on("error", () => {
+      // Helper stderr is diagnostics only; a broken diagnostic pipe is ignored.
+    });
     child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
     child.stderr.on("data", () => {
       // Helper stderr is diagnostics only; never forward secrets or raw request data.
     });
     child.once("error", (error) => {
-      this.startError = error;
-      this.rejectAll(new HelperError("helper_start_failed", `Native helper failed to start: ${error.message}`));
-      if (this.child === child) this.child = null;
+      if (this.child === child) {
+        this.startError = error;
+        this.child = null;
+      }
+      this.rejectAll(
+        new HelperError("helper_start_failed", `Native helper failed to start: ${error.message}`),
+        child,
+      );
     });
     child.once("exit", (code) => {
-      if (this.child === child) this.child = null;
-      this.rejectAll(new HelperError("helper_exited", `Native helper exited (${code ?? "null"}).`));
-      this.emit({ type: "exit", code });
+      const current = this.child === child;
+      if (current) this.child = null;
+      this.rejectAll(new HelperError("helper_exited", `Native helper exited (${code ?? "null"}).`), child);
+      // A stale exit from a replaced helper must not mark a fresh helper dead.
+      if (current || this.child === null) this.emit({ type: "exit", code });
     });
 
     try {
@@ -303,7 +335,7 @@ export class NativeHelperClient {
     this.rejectAll(new HelperError("helper_stopped", "Native helper stopped."));
     if (child) {
       try {
-        child.stdin.end();
+        if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end();
       } catch {
         // Ignore closed pipe.
       }
@@ -324,6 +356,12 @@ export class NativeHelperClient {
           : new HelperError("helper_not_running", "Native helper is not running."),
       );
     }
+    const stdin = child.stdin;
+    if (stdin.destroyed || stdin.writableEnded) {
+      return Promise.reject(
+        new HelperError("helper_write_failed", "Native helper input stream is closed."),
+      );
+    }
     const id = String(this.nextId++);
     const line = `${JSON.stringify({ id, token: this.token, cmd, ...(payload ? { payload } : {}) })}\n`;
     const timeout = timeoutMs ?? this.options.requestTimeoutMs ?? 15000;
@@ -336,17 +374,48 @@ export class NativeHelperClient {
         resolve: (value) => resolve(value as T),
         reject,
         timer,
+        child,
       });
-      child.stdin.write(line, (error) => {
-        if (!error) return;
+      const failWrite = (error: Error): void => {
         const entry = this.pending.get(id);
-        if (entry) {
-          clearTimeout(entry.timer);
-          this.pending.delete(id);
-          entry.reject(new HelperError("helper_write_failed", error.message));
-        }
-      });
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.reject(new HelperError("helper_write_failed", error.message));
+      };
+      try {
+        stdin.write(line, (error) => {
+          if (error) failWrite(error);
+        });
+      } catch (error) {
+        failWrite(error instanceof Error ? error : new Error("Native helper write failed."));
+      }
     });
+  }
+
+  private handleStdinError(child: ChildProcessWithoutNullStreams, error: Error): void {
+    if (this.child !== child) return;
+    this.child = null;
+    this.rejectAll(new HelperError("helper_write_failed", error.message), child);
+    try {
+      child.kill();
+    } catch {
+      // Process may already be gone.
+    }
+  }
+
+  private handleOutputError(child: ChildProcessWithoutNullStreams, error: Error): void {
+    if (this.child !== child) return;
+    this.child = null;
+    this.rejectAll(
+      new HelperError("helper_stream_failed", `Native helper output stream failed: ${error.message}`),
+      child,
+    );
+    try {
+      child.kill();
+    } catch {
+      // Process may already be gone.
+    }
   }
 
   async ping(): Promise<HelperPing> {
@@ -512,8 +581,9 @@ export class NativeHelperClient {
     }
   }
 
-  private rejectAll(error: Error): void {
-    for (const [id, entry] of this.pending) {
+  private rejectAll(error: Error, child?: ChildProcessWithoutNullStreams): void {
+    for (const [id, entry] of [...this.pending]) {
+      if (child && entry.child !== child) continue;
       clearTimeout(entry.timer);
       entry.reject(error);
       this.pending.delete(id);

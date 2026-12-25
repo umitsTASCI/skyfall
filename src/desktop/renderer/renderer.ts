@@ -11,6 +11,7 @@ import {
 } from "./config-ux.ts";
 import { VoiceAudioEngine, type VoiceAudioSettings } from "./audio.ts";
 import { LivePcmPlayer } from "./playback.ts";
+import { installCursorLayer } from "./cursor-layer.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -6224,6 +6225,7 @@ function wireEvents(): void {
 }
 
 async function init(): Promise<void> {
+  installCursorLayer();
   wireEvents();
   skyfall.onState((next) => applyState(next));
   skyfall.onAgentEvent((event) => handleAgentEvent(event));
