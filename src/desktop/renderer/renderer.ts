@@ -1671,6 +1671,9 @@ function handleAgentEvent(event: AgentEventView): void {
           appendActivity("success", "Tamamlandı.", inner.message, event.at);
           pushPaletteAction("done", "Görev tamamlandı", inner.message ?? "Tamamlandı");
           return;
+        case "notice":
+          appendActivity("info", "Bilgi", inner.message, event.at);
+          return;
         case "error":
           appendActivity("danger", "Hata", inner.message, event.at);
           return;

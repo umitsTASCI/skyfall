@@ -84,6 +84,49 @@ test("stream parser flushes trailing line and skips fences", () => {
   assert.deepEqual(parser2.finish(), [{ action: "done", message: "ok" }]);
 });
 
+test("stream parser ignores chatty prose and fences while extracting actions", () => {
+  const parser = new ActionStreamParser();
+  const stream = [
+    "I'll open the browser and search for the episode.\n",
+    "```json\n",
+    "{\n",
+    '  "action": "move",\n',
+    '  "x": 10,\n',
+    '  "y": 20\n',
+    "}\n",
+    "```\n",
+    'Next I will click the result: {"action":"click","id":"e2"} and finish.\n',
+    "[\n",
+    '  {"action":"say","text":"buldum"},\n',
+    '  {"action":"done","message":"bitti"}\n',
+    "]",
+  ].join("");
+  const actions = [];
+  for (let index = 0; index < stream.length; index += 5) {
+    actions.push(...parser.push(stream.slice(index, index + 5)));
+  }
+  actions.push(...parser.finish());
+  assert.deepEqual(actions, [
+    { action: "move", x: 10, y: 20 },
+    { action: "click", target: { id: "e2" } },
+    { action: "say", text: "buldum" },
+    { action: "done", message: "bitti" },
+  ]);
+});
+
+test("stream parser still rejects malformed action JSON", () => {
+  assert.throws(
+    () => new ActionStreamParser().push('{"action":"teleport"}\n'),
+    ActionParseError,
+  );
+  assert.throws(() => new ActionStreamParser().push('{"action":"click","id":"e1","x":2,"y":3}\n'), ActionParseError);
+  assert.throws(() => {
+    const parser = new ActionStreamParser();
+    parser.push('{"action":"move","x":1');
+    parser.finish();
+  }, ActionParseError);
+});
+
 test("parses OpenSky-parity JSON actions and DSL lines", () => {
   assert.deepEqual(parseActionLine('{"action":"middle_click","id":"e4"}'), {
     action: "middle_click",

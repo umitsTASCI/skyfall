@@ -4,6 +4,7 @@ import { AgentSession, type SessionEvent, type SessionResult } from "../src/core
 import { DryRunExecutor, type ActionExecutor, type ExecutionContext } from "../src/core/executor.ts";
 import { SafetyGate } from "../src/core/safety.ts";
 import { TargetError, type WorldState } from "../src/core/world.ts";
+import { ProviderError, type ProviderPrompt } from "../src/providers/types.ts";
 import { ScriptedProvider } from "./support.ts";
 
 function world(overrides: Partial<WorldState> = {}): WorldState {
@@ -519,4 +520,152 @@ test("empty provider response does not loop and reports incomplete", async () =>
   assert.equal(result.status, "incomplete");
   assert.equal(result.turns, 1);
   assert.equal(provider.prompts.length, 1);
+});
+
+function imageRejectingProvider(scripts: string[], status = 503) {
+  const prompts: ProviderPrompt[] = [];
+  return {
+    id: "vision",
+    model: "vision-1",
+    supportsVision: true,
+    prompts,
+    async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+      prompts.push(prompt);
+      if (prompt.images?.length) {
+        throw new ProviderError("content safety screening is temporarily unavailable", { status });
+      }
+      const script = scripts.shift() ?? "";
+      if (script) yield script;
+    },
+  };
+}
+
+test("image rejection retries the turn text-only and skips frames for the rest of the run", async () => {
+  const provider = imageRejectingProvider([
+    '{"action":"move","x":1,"y":1}\n',
+    '{"action":"done","message":"tamam"}\n',
+  ]);
+  const executor = new DryRunExecutor();
+  const events: SessionEvent[] = [];
+  let frames = 0;
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "live",
+    getWorld: () => world(),
+    captureFrame: async () => {
+      frames++;
+      return { mimeType: "image/jpeg", dataBase64: "ZmFrZQ==" };
+    },
+    onEvent: (event) => events.push(event),
+  }).run("bir şey yap");
+
+  assert.equal(result.status, "done");
+  assert.equal(result.message, "tamam");
+  assert.equal(result.turns, 2);
+  assert.equal(executor.executed.length, 1);
+  // Turn 1: image attempt rejected, text-only retry sends no image. Turn 2
+  // must not capture or attach a frame again.
+  assert.equal(frames, 1);
+  assert.equal(provider.prompts.length, 3);
+  assert.equal(provider.prompts[0]?.images?.length, 1);
+  assert.equal(provider.prompts[1]?.images, undefined);
+  assert.equal(provider.prompts[2]?.images, undefined);
+  const retryUser = provider.prompts[1]?.user ?? "";
+  assert.ok(retryUser.includes('"screenshot"'));
+  assert.ok(retryUser.includes("rejected image input"));
+  assert.ok(retryUser.includes("Tile 2"));
+  // The notice is surfaced once, when the frame was first rejected.
+  assert.equal(events.filter((event) => event.type === "notice").length, 1);
+  assert.ok(events.some((event) => event.type === "notice"));
+  assert.equal(result.records[0]?.executed, true);
+});
+
+test("auth rejection on an image request is not retried text-only", async () => {
+  const provider = imageRejectingProvider([], 401);
+  let frames = 0;
+  const result = await new AgentSession({
+    provider,
+    executor: new DryRunExecutor(),
+    mode: "live",
+    captureFrame: () => {
+      frames++;
+      return { mimeType: "image/jpeg", dataBase64: "ZmFrZQ==" };
+    },
+  }).run("görev");
+  assert.equal(result.status, "failed");
+  assert.ok(result.error?.includes("screening"));
+  assert.equal(provider.prompts.length, 1);
+  assert.equal(frames, 1);
+});
+
+test("provider failure after an action executed is not replayed text-only", async () => {
+  const prompts: ProviderPrompt[] = [];
+  const provider = {
+    id: "partial",
+    model: "partial-1",
+    supportsVision: true,
+    async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+      prompts.push(prompt);
+      yield '{"action":"move","x":2,"y":3}\n';
+      throw new ProviderError("screening outage", { status: 503 });
+    },
+  };
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({
+    provider,
+    executor,
+    mode: "live",
+    captureFrame: () => ({ mimeType: "image/jpeg", dataBase64: "ZmFrZQ==" }),
+  }).run("hareket et");
+  assert.equal(result.status, "failed");
+  assert.equal(prompts.length, 1);
+  assert.equal(executor.executed.length, 1);
+});
+
+test("provider failure without an attached frame fails normally", async () => {
+  let prompts = 0;
+  const provider = {
+    id: "failing",
+    model: "failing",
+    supportsVision: true,
+    async *stream(): AsyncIterable<string> {
+      prompts++;
+      throw new ProviderError("screening outage", { status: 503 });
+    },
+  };
+  const result = await new AgentSession({
+    provider,
+    executor: new DryRunExecutor(),
+    mode: "live",
+    getWorld: () => world(),
+  }).run("görev");
+  assert.equal(result.status, "failed");
+  assert.equal(prompts, 1);
+});
+
+test("failed text-only retry reports the retry error", async () => {
+  const prompts: ProviderPrompt[] = [];
+  const provider = {
+    id: "always-fails",
+    model: "always-fails",
+    supportsVision: true,
+    async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+      prompts.push(prompt);
+      throw new ProviderError(
+        prompt.images?.length ? "images rejected" : "text endpoint unavailable",
+        { status: 503 },
+      );
+    },
+  };
+  const result = await new AgentSession({
+    provider,
+    executor: new DryRunExecutor(),
+    mode: "live",
+    captureFrame: () => ({ mimeType: "image/jpeg", dataBase64: "ZmFrZQ==" }),
+  }).run("görev");
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, "text endpoint unavailable");
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1]?.images, undefined);
 });

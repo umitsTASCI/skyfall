@@ -1,5 +1,6 @@
 import type { AgentMode } from "../config/schema.ts";
 import {
+  ActionParseError,
   ActionStreamParser,
   redactAction,
   type Action,
@@ -7,7 +8,7 @@ import {
   type TargetRef,
 } from "../protocol/actions.ts";
 import { buildPlannerPrompt, type PlannerPromptContext } from "../providers/prompt.ts";
-import type { PlannerProvider, ProviderImage } from "../providers/types.ts";
+import { ProviderError, type PlannerProvider, type ProviderImage } from "../providers/types.ts";
 import { planReflex } from "../reflex/reflex.ts";
 import type { ActionExecutor } from "./executor.ts";
 import { SafetyGate, type SafetyDecision } from "./safety.ts";
@@ -38,6 +39,7 @@ export type SessionEvent =
   | { type: "blocked"; action: Action; reason: string }
   | { type: "approval_required"; action: Action }
   | { type: "say"; text: string }
+  | { type: "notice"; message: string }
   | { type: "done"; message?: string }
   | { type: "error"; message: string };
 
@@ -90,6 +92,17 @@ const MAX_ACTION_FEEDBACK = 1800;
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+// A vision-capable model can still reject image input at runtime (provider
+// screening outage, unsupported image, gateway quirk). Only auth/billing
+// rejections and malformed model output are never worth retrying text-only.
+function shouldRetryWithoutImages(error: unknown): boolean {
+  if (error instanceof ActionParseError) return false;
+  if (error instanceof ProviderError) {
+    return error.status !== 401 && error.status !== 402 && error.status !== 403;
+  }
+  return true;
 }
 
 // Records are already redacted before they reach history; never redact twice
@@ -208,6 +221,11 @@ export class AgentSession {
       }
     }
 
+    // A runtime image rejection disables screenshots for the rest of this run
+    // so later turns keep working from text targets instead of failing again.
+    let attachFrames = true;
+    let screenshotRejected = false;
+
     for (let turn = 1; turn <= maxTurns; turn++) {
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
       turns = turn;
@@ -230,7 +248,7 @@ export class AgentSession {
                 }
               })()
             : Promise.resolve(null),
-          captureFrame
+          captureFrame && attachFrames
             ? (async () => {
                 try {
                   return await captureFrame();
@@ -243,10 +261,15 @@ export class AgentSession {
         currentWorld = world;
         frame = captured;
       }
-      const prompt = buildPlannerPrompt(task, currentWorld, history, promptContext);
+      let prompt = buildPlannerPrompt(
+        task,
+        currentWorld,
+        history,
+        promptContext,
+        screenshotRejected ? { screenshotUnavailable: true } : null,
+      );
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
 
-      const parser = new ActionStreamParser();
       const controller = new AbortController();
       const onExternalAbort = () => controller.abort();
       if (signal) {
@@ -267,7 +290,6 @@ export class AgentSession {
         observations,
       };
 
-      let outcome: TerminalOutcome | null = null;
       const handleActions = async (actions: Action[]): Promise<TerminalOutcome | null> => {
         for (const action of actions) {
           if (stepCount >= maxSteps) {
@@ -278,26 +300,68 @@ export class AgentSession {
         }
         return null;
       };
+      const runTurnStream = async (
+        activePrompt: { system: string; user: string },
+        withFrame: boolean,
+      ): Promise<{ outcome: TerminalOutcome | null; error: unknown }> => {
+        const parser = new ActionStreamParser();
+        let turnOutcome: TerminalOutcome | null = null;
+        try {
+          const request = {
+            ...activePrompt,
+            signal: controller.signal,
+            ...(withFrame && frame ? { images: [frame] } : {}),
+          };
+          stream: for await (const chunk of this.options.provider.stream(request)) {
+            if (signal?.aborted) break;
+            turnOutcome = await handleActions(parser.push(chunk));
+            if (turnOutcome) break stream;
+          }
+          if (!turnOutcome && !signal?.aborted) {
+            turnOutcome = await handleActions(parser.finish());
+          }
+          return { outcome: turnOutcome, error: null };
+        } catch (error) {
+          return { outcome: turnOutcome, error };
+        }
+      };
 
+      let outcome: TerminalOutcome | null = null;
       try {
-        const request = {
-          ...prompt,
-          signal: controller.signal,
-          ...(frame ? { images: [frame] } : {}),
-        };
-        stream: for await (const chunk of this.options.provider.stream(request)) {
-          if (signal?.aborted) break;
-          outcome = await handleActions(parser.push(chunk));
-          if (outcome) break stream;
+        let attempt = await runTurnStream(prompt, attachFrames);
+        const mayRetryWithoutImage =
+          attempt.error !== null &&
+          attempt.outcome === null &&
+          attachFrames &&
+          frame !== null &&
+          records.length === recordsAtStart &&
+          !signal?.aborted &&
+          shouldRetryWithoutImages(attempt.error);
+        if (mayRetryWithoutImage) {
+          // Vision-capable endpoints can still reject images at runtime
+          // (screening outage, unsupported image, gateway quirk). Keep the
+          // task moving with text state (targets, OCR, active window) instead
+          // of failing the whole run on the screenshot.
+          attachFrames = false;
+          screenshotRejected = true;
+          this.emit({
+            type: "notice",
+            message:
+              "Sağlayıcı ekran görüntüsünü kabul etmedi; görev metin hedefleriyle sürdürülüyor.",
+          });
+          prompt = buildPlannerPrompt(task, currentWorld, history, promptContext, {
+            screenshotUnavailable: true,
+          });
+          attempt = await runTurnStream(prompt, false);
         }
-        if (!outcome && !signal?.aborted) {
-          outcome = await handleActions(parser.finish());
+        if (attempt.error !== null) {
+          if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
+          const message =
+            attempt.error instanceof Error ? attempt.error.message : String(attempt.error);
+          this.emit({ type: "error", message });
+          return { status: "failed", records, turns, error: message };
         }
-      } catch (error) {
-        if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
-        const message = error instanceof Error ? error.message : String(error);
-        this.emit({ type: "error", message });
-        return { status: "failed", records, turns, error: message };
+        outcome = attempt.outcome;
       } finally {
         signal?.removeEventListener("abort", onExternalAbort);
       }
