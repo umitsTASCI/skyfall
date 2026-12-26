@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TAB_MIN_LEVEL } from "../src/desktop/renderer/config-ux.ts";
+import { ACTION_KINDS } from "../src/protocol/actions.ts";
 
 // Static contract checks between the Electron renderer sources, their HTML
 // documents and the design-system stylesheets. These catch missing IDs,
@@ -217,6 +218,29 @@ test("main renderer: required smoke and UI hook IDs are present", () => {
     "confirm-text",
     "confirm-ok",
     "confirm-cancel",
+    // Authority center UI hooks
+    "authority-button",
+    "authority-backdrop",
+    "authority-dialog",
+    "authority-close",
+    "authority-close-btn",
+    "authority-summary",
+    "authority-notice",
+    "authority-body",
+    "authority-settings",
+    "authority-calibration",
+    // Pointer calibration UI hooks
+    "calibration-button",
+    "calibration-backdrop",
+    "calibration-dialog",
+    "calibration-close",
+    "calibration-close-btn",
+    "calibration-info",
+    "calibration-board",
+    "calibration-dot",
+    "calibration-result",
+    "calibration-reset",
+    "calibration-start",
     // Titlebar / window controls
     "app",
     "panel-button",
@@ -255,6 +279,33 @@ test("main renderer: required smoke and UI hook IDs are present", () => {
   assert.match(mainHtml, /data-config-level="expert"/);
 });
 
+test("authority center: every action kind is labelled, grouped and editable", () => {
+  const labelBlock = rendererTs.match(
+    /const AUTHORITY_KIND_LABELS: Record<ActionKind, string>\s*=\s*\{([\s\S]*?)\n\};/,
+  );
+  assert.ok(labelBlock, "AUTHORITY_KIND_LABELS literal not found");
+  const labels = [...(labelBlock[1] ?? "").matchAll(/^\s{2}([a-z_]+):/gm)].map(
+    (match) => match[1] ?? "",
+  );
+  assert.deepEqual([...labels].sort(), [...ACTION_KINDS].sort());
+
+  const groupsBlock = rendererTs.match(
+    /const AUTHORITY_RULE_GROUPS: Array<\{ title: string; kinds: ActionKind\[\] \}>\s*=\s*\[([\s\S]*?)\n\];/,
+  );
+  assert.ok(groupsBlock, "AUTHORITY_RULE_GROUPS literal not found");
+  const grouped = new Set(
+    [...(groupsBlock[1] ?? "").matchAll(/"([a-z_]+)"/g)]
+      .map((match) => match[1] ?? "")
+      .filter((kind) => (ACTION_KINDS as readonly string[]).includes(kind)),
+  );
+  const ungrouped = ACTION_KINDS.filter((kind) => !grouped.has(kind));
+  assert.deepEqual(ungrouped, [], "action kinds missing from the authority rule groups");
+
+  assert.match(rendererTs, /AUTHORITY_DECISION_LABELS[\s\S]*?allow:\s*"İzin ver"[\s\S]*?ask:\s*"Onay iste"[\s\S]*?deny:\s*"Engelle"/);
+  assert.match(rendererTs, /buildPatch\(`safety\.rules\.\$\{kind\}`, decision\)/);
+  assert.match(rendererTs, /dataset\.authorityKey/);
+});
+
 test("main renderer: static IDs are unique and aria-controls targets exist", () => {
   assertUniqueIds(mainHtml, "index.html");
   const staticIds = new Set(htmlIds(mainHtml));
@@ -288,6 +339,17 @@ test("settings tabs contract matches TAB_MIN_LEVEL and renders data-settings-tab
 
 test("main renderer: CSP, inline-script and inline-style lockdown", () => {
   assertLockedCsp(mainHtml, "index.html");
+});
+
+test("calibration modal renders one random dot with a 10-of-15 hit gate", () => {
+  assert.equal((mainHtml.match(/class="calibration-dot"/g) ?? []).length, 1);
+  assert.ok(!mainHtml.includes("calibration-dot-0"), "fixed numbered calibration dots must be gone");
+  assert.match(rendererTs, /const CALIBRATION_TARGET_HITS = 10;/);
+  assert.match(rendererTs, /const CALIBRATION_MAX_CLICKS = 15;/);
+  assert.match(rendererTs, /pickNextCalibrationTarget\(/);
+  assert.match(rendererTs, /style\.setProperty\(\s*"--calibration-dot-x"/);
+  assert.match(rendererTs, /style\.setProperty\(\s*"--calibration-dot-y"/);
+  assert.match(mainCss, /\.calibration-dot-gone\s*\{[^}]*display\s*:\s*none/);
 });
 
 /* ---------- Main window stylesheet contracts ---------- */
@@ -333,6 +395,7 @@ test("floating panel: byId hooks, smoke IDs and unique IDs", () => {
     "panel-menu-provider",
     "panel-menu-voice",
     "panel-menu-voice-value",
+    "panel-menu-authority",
     "panel-reply-mode",
     "panel-reply-mode-value",
     "panel-menu-hotkey",

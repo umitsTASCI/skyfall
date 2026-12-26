@@ -45,6 +45,8 @@ export interface HelperPing {
   dryRun: boolean;
   hookActive: boolean;
   armed: boolean;
+  mouseHookActive?: boolean;
+  pointerLocked?: boolean;
 }
 
 export interface CaptureResult {
@@ -180,6 +182,12 @@ export interface PointerButtonResult {
   buttons: PointerButtons;
 }
 
+export interface PointerLockResult {
+  locked: boolean;
+  dryRun?: boolean;
+  mouseHookActive?: boolean;
+}
+
 export interface PointerReleaseResult {
   released: PointerButtonName[];
   emitted: boolean;
@@ -198,6 +206,33 @@ export interface CursorRestoreResult {
   restored: boolean;
   active: boolean;
   wasHidden?: boolean;
+  dryRun?: boolean;
+}
+
+// Windows Core Audio master render endpoint state used for smart ducking.
+export interface AudioStatusResult {
+  available: boolean;
+  volume: number;
+  muted: boolean;
+  ducked: boolean;
+  peak: number;
+  dryRun?: boolean;
+}
+
+export interface AudioDuckResult {
+  ducked: boolean;
+  before: number;
+  target: number;
+  volume: number;
+  reason: string;
+  dryRun?: boolean;
+}
+
+export interface AudioRestoreResult {
+  restored: boolean;
+  ducked: boolean;
+  volume: number;
+  reason: string;
   dryRun?: boolean;
 }
 
@@ -291,9 +326,11 @@ export class NativeHelperClient {
     this.startError = null;
     this.stdoutBuffer = "";
     const spawnProcess: HelperSpawn = this.options.spawnProcess ?? spawn;
+    // The helper is a WinExe (no console window), so spawning it with a normal
+    // show state never flashes a shell and never hands it SW_HIDE startup info.
     const child = spawnProcess(exe, args, {
       stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
+      windowsHide: false,
       env: minimalEnv(token),
     });
     this.child = child;
@@ -474,6 +511,17 @@ export class NativeHelperClient {
     return this.request<PointerButtons>("pointer_pressing", undefined, 2000);
   }
 
+  // Helper-side low-level mouse lock: while locked, every physical mouse
+  // event is swallowed and only Skyfall's own tagged SendInput mouse events
+  // pass. Esc x2 (kill switch) unlocks and stops the run.
+  async pointerLock(): Promise<PointerLockResult> {
+    return this.request<PointerLockResult>("pointer_lock", undefined, 3000);
+  }
+
+  async pointerUnlock(): Promise<PointerLockResult> {
+    return this.request<PointerLockResult>("pointer_unlock", undefined, 3000);
+  }
+
   async pointerReleaseAll(): Promise<PointerReleaseResult> {
     return this.request<PointerReleaseResult>("pointer_release_all", undefined, 3000);
   }
@@ -491,6 +539,18 @@ export class NativeHelperClient {
 
   async cursorRestore(): Promise<CursorRestoreResult> {
     return this.request<CursorRestoreResult>("cursor_restore", undefined, 3000);
+  }
+
+  async audioStatus(): Promise<AudioStatusResult> {
+    return this.request<AudioStatusResult>("audio_status", undefined, 3000);
+  }
+
+  async duckAudio(factor: number, fadeMs: number): Promise<AudioDuckResult> {
+    return this.request<AudioDuckResult>("audio_duck", { factor, fadeMs }, 4000);
+  }
+
+  async restoreAudio(fadeMs: number): Promise<AudioRestoreResult> {
+    return this.request<AudioRestoreResult>("audio_restore", { fadeMs }, 4000);
   }
 
   async capture(options: { scale?: number } = {}): Promise<CaptureResult> {

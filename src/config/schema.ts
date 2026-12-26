@@ -88,11 +88,39 @@ export interface SkyfallConfig {
     // When false, automatic replies from agent runs stay silent while manual
     // speak() and spoken Live replies still work.
     speakReplies: boolean;
+    // Akıllı PC sesi kısma: Skyfall konuşurken veya mikrofonla dinlerken PC
+    // çıkış sesi (müzik/video) kısılır, sonra kullanıcının ses seviyesi aynen
+    // geri yüklenir. Asla sesi açmaz; kullanıcı elle değiştirdiyse ona uyar.
+    duck: {
+      enabled: boolean;
+      speaking: boolean;
+      listening: boolean;
+      level: number;
+      threshold: number;
+      restoreDelayMs: number;
+      fadeMs: number;
+      cooldownMs: number;
+      quietReleaseMs: number;
+    };
   };
   mouse: {
     enabled: boolean;
     smoothMove: boolean;
     moveDurationMs: number;
+    // Yavaş fare: when enabled, pointer moves, click settles and wheel rests
+    // are stretched by slowFactor so motion is calm and easy to follow.
+    slowMode: boolean;
+    slowFactor: number;
+    // Screen-relative click accuracy measured by the calibration test.
+    calibration: {
+      enabled: boolean;
+      scaleX: number;
+      scaleY: number;
+      offsetX: number;
+      offsetY: number;
+      screenWidth: number;
+      screenHeight: number;
+    };
     restoreCursor: boolean;
     guardUserDrag: boolean;
     takeoverDistancePx: number;
@@ -296,11 +324,33 @@ export function createDefaultConfig(): SkyfallConfig {
       geminiModel: "gemini-4-live",
       geminiVoice: "Zephyr",
       speakReplies: false,
+      duck: {
+        enabled: true,
+        speaking: true,
+        listening: true,
+        level: 25,
+        threshold: 12,
+        restoreDelayMs: 1200,
+        fadeMs: 260,
+        cooldownMs: 4000,
+        quietReleaseMs: 4500,
+      },
     },
     mouse: {
       enabled: true,
       smoothMove: true,
       moveDurationMs: 180,
+      slowMode: false,
+      slowFactor: 3,
+      calibration: {
+        enabled: true,
+        scaleX: 1,
+        scaleY: 1,
+        offsetX: 0,
+        offsetY: 0,
+        screenWidth: 0,
+        screenHeight: 0,
+      },
       restoreCursor: true,
       guardUserDrag: true,
       takeoverDistancePx: 200,
@@ -476,11 +526,33 @@ const CONFIG_SPEC = obj({
     geminiModel: str(),
     geminiVoice: str(),
     speakReplies: bool(),
+    duck: obj({
+      enabled: bool(),
+      speaking: bool(),
+      listening: bool(),
+      level: num(1, 100, true),
+      threshold: num(1, 100, true),
+      restoreDelayMs: num(0, 10000, true),
+      fadeMs: num(0, 1500, true),
+      cooldownMs: num(0, 30000, true),
+      quietReleaseMs: num(500, 30000, true),
+    }),
   }),
   mouse: obj({
     enabled: bool(),
     smoothMove: bool(),
     moveDurationMs: num(20, 3000, true),
+    slowMode: bool(),
+    slowFactor: num(1, 10, true),
+    calibration: obj({
+      enabled: bool(),
+      scaleX: num(0.9, 1.1),
+      scaleY: num(0.9, 1.1),
+      offsetX: num(-120, 120),
+      offsetY: num(-120, 120),
+      screenWidth: num(0, 20000, true),
+      screenHeight: num(0, 20000, true),
+    }),
     restoreCursor: bool(),
     guardUserDrag: bool(),
     takeoverDistancePx: num(20, 2000, true),

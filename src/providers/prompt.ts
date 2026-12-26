@@ -78,7 +78,7 @@ export interface PlannerPromptContext {
   preferences?: string[];
   session?: string[];
   sessionId?: string;
-  pointer?: { enabled: boolean; smooth: boolean; restoreCursor: boolean };
+  pointer?: { enabled: boolean; smooth: boolean; slow?: boolean; restoreCursor: boolean };
 }
 
 // `history` holds short, already-redacted summaries of previous turns and

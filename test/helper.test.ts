@@ -27,7 +27,20 @@ test("helper client pings and validates input in dry-run mode", { skip: !hasHelp
     assert.equal(ping.pong, true);
     assert.equal(ping.dryRun, true);
     assert.equal(ping.hookActive, false);
+    assert.equal(ping.mouseHookActive, false);
+    assert.equal(ping.pointerLocked, false);
     assert.equal(ping.armed, true);
+    // Dry-run mouse lock is always a no-op: it can never freeze the mouse.
+    assert.deepEqual(await client.pointerLock(), {
+      locked: false,
+      dryRun: true,
+      mouseHookActive: false,
+    });
+    assert.deepEqual(await client.pointerUnlock(), {
+      locked: false,
+      dryRun: true,
+      mouseHookActive: false,
+    });
 
     await client.input({ action: "move", x: 100, y: 200 });
     await client.input({ action: "click", x: 500, y: 500 });
@@ -238,6 +251,20 @@ test("helper OpenSky-parity commands are dry-run safe and capture_image returns 
     const restored = await client.cursorRestore();
     assert.equal(restored.dryRun, true);
     assert.equal(restored.active, false);
+
+    // Core Audio ducking commands are dry-run no-ops as well: they must never
+    // touch the user's real render volume in dry-run mode.
+    const audio = await client.audioStatus();
+    assert.equal(audio.dryRun, true);
+    assert.equal(audio.available, false);
+    assert.equal(audio.ducked, false);
+    const ducked = await client.duckAudio(0.25, 250);
+    assert.equal(ducked.dryRun, true);
+    assert.equal(ducked.ducked, true);
+    assert.equal(ducked.target, 0.125);
+    const volumeBack = await client.restoreAudio(250);
+    assert.equal(volumeBack.dryRun, true);
+    assert.equal(volumeBack.ducked, false);
 
     const image = await client.captureImage({ scale: 0.25, quality: 70 });
     assert.equal(image.mimeType, "image/jpeg");

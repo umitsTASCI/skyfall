@@ -242,22 +242,95 @@ function makeStt(onListen: () => void) {
   };
 }
 
-function fakeHelper(options: { secure?: boolean } = {}): {
+function fakeHelper(options: { secure?: boolean; pointerLock?: boolean; pointerLockError?: string } = {}): {
   helper: NativeHelperClient;
   inputs: HelperInput[];
   captureOptions: Array<{ scale?: number; quality?: number }>;
   captureImageCalls: () => number;
   setCaptureImage: (value: "jpeg" | "null" | "throw") => void;
+  lockCalls: () => number;
+  unlockCalls: () => number;
+  lockEvents: () => string[];
+  audio: {
+    volume: number;
+    saved: number;
+    muted: boolean;
+    ducked: boolean;
+    peak: number;
+    available: boolean;
+    duckCalls: Array<{ factor: number; fadeMs: number }>;
+    restoreCalls: number[];
+    statusCalls: number;
+  };
 } {
   const inputs: HelperInput[] = [];
   const captureOptions: Array<{ scale?: number; quality?: number }> = [];
   let captureMode: "jpeg" | "null" | "throw" = "jpeg";
+  let lockCalls = 0;
+  let unlockCalls = 0;
+  const lockEvents: string[] = [];
+  let started = false;
+  const audio = {
+    volume: 0.8,
+    saved: 0.8,
+    muted: false,
+    ducked: false,
+    peak: 0,
+    available: true,
+    duckCalls: [] as Array<{ factor: number; fadeMs: number }>,
+    restoreCalls: [] as number[],
+    statusCalls: 0,
+  };
   const helper = {
+    async audioStatus() {
+      audio.statusCalls++;
+      return {
+        available: audio.available,
+        volume: audio.volume,
+        muted: audio.muted,
+        ducked: audio.ducked,
+        peak: audio.peak,
+      };
+    },
+    async duckAudio(factor: number, fadeMs: number) {
+      audio.duckCalls.push({ factor, fadeMs });
+      if (!audio.available || audio.muted) {
+        return {
+          ducked: audio.ducked,
+          before: audio.saved,
+          target: audio.volume,
+          volume: audio.volume,
+          reason: audio.muted ? "muted" : "unavailable",
+        };
+      }
+      if (!audio.ducked) {
+        audio.saved = audio.volume;
+        audio.ducked = true;
+      }
+      audio.volume = audio.saved * factor;
+      return {
+        ducked: true,
+        before: audio.saved,
+        target: audio.volume,
+        volume: audio.volume,
+        reason: "",
+      };
+    },
+    async restoreAudio(fadeMs: number) {
+      audio.restoreCalls.push(fadeMs);
+      if (!audio.ducked) {
+        return { restored: false, ducked: false, volume: audio.volume, reason: "" };
+      }
+      audio.ducked = false;
+      audio.volume = audio.saved;
+      return { restored: true, ducked: false, volume: audio.volume, reason: "" };
+    },
     get running() {
-      return true;
+      return started;
     },
     onEvent: () => () => {},
     async start() {
+      started = true;
       return { pong: true, pid: 4242, version: "test", dryRun: false, hookActive: true, armed: true };
     },
     async arm() {},
@@ -287,6 +360,26 @@ function fakeHelper(options: { secure?: boolean } = {}): {
       };
     },
     async pointerReleaseAll() {},
+    ...(options.pointerLock
+      ? {
+          async pointerLock() {
+            lockCalls++;
+            if (options.pointerLockError) {
+              lockEvents.push("lock-failed");
+              throw Object.assign(new Error("pointer lock failed"), {
+                code: options.pointerLockError,
+              });
+            }
+            lockEvents.push("lock");
+            return { locked: true, dryRun: false, mouseHookActive: true };
+          },
+          async pointerUnlock() {
+            unlockCalls++;
+            lockEvents.push("unlock");
+            return { locked: false, dryRun: false, mouseHookActive: true };
+          },
+        }
+      : {}),
   } as unknown as NativeHelperClient;
   return {
     helper,
@@ -296,6 +389,10 @@ function fakeHelper(options: { secure?: boolean } = {}): {
     setCaptureImage: (value) => {
       captureMode = value;
     },
+    lockCalls: () => lockCalls,
+    unlockCalls: () => unlockCalls,
+    lockEvents: () => lockEvents,
+    audio,
   };
 }
 
@@ -1754,6 +1851,135 @@ test("host: gemini tool calls use approval, screenshots only with frame consent 
   }
 });
 
+test("host: gemini tool batches hold the mouse lock and refuse to run during calibration", async () => {
+  const sink = hostSink();
+  const capture = fakeCapture();
+  const tts = fakeTts();
+  const helper = fakeHelper({ pointerLock: true });
+  const sockets: FakeSocket[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: helper.helper,
+    emit: sink.emit,
+    providerFactory: scriptedFactory('{"action":"done","message":"Tamam"}\n'),
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      geminiSocketFactory: (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    await host.start();
+    configureGeminiHost(host, {
+      agent: { mode: "drive" },
+      privacy: { shareFramesWithCloud: false },
+    });
+    assert.equal((await host.setVoiceKey("AIza-lock-key")).ok, true);
+    const { socket } = await startGeminiSession(host, sockets, capture);
+
+    // 1) A real-mode beat acquires the lock for the batch and releases it after.
+    socket.receive({
+      toolCall: {
+        functionCalls: [
+          { id: "lock-1", name: "desktop", args: { steps: [{ action: "wait", ms: 1 }] } },
+        ],
+      },
+    });
+    await waitFor(() => socket.frames("toolResponse").length === 1);
+    assert.match(
+      socket.frames("toolResponse")[0]!.functionResponses[0].response.output,
+      /wait 1ms: tamam/,
+    );
+    await waitFor(() => helper.unlockCalls() === 1);
+    assert.deepEqual(helper.lockEvents(), ["lock", "unlock"]);
+    assert.equal(host.getState().helper.pointerLocked, false);
+
+    // 2) Calibration owns the mouse lock: the batch is refused without running.
+    const calibration = await host.setCalibrationInputLock(true);
+    assert.deepEqual(calibration, { ok: true, locked: true });
+    assert.equal(host.getState().helper.pointerLocked, true);
+    socket.receive({
+      toolCall: {
+        functionCalls: [
+          { id: "lock-2", name: "desktop", args: { steps: [{ action: "wait", ms: 1 }] } },
+        ],
+      },
+    });
+    await waitFor(() => socket.frames("toolResponse").length === 2);
+    assert.match(
+      socket.frames("toolResponse")[1]!.functionResponses[0].response.output,
+      /kalibrasyon sürüyor/,
+    );
+    assert.deepEqual(helper.lockEvents(), ["lock", "unlock", "lock"]);
+    assert.equal(host.getState().helper.pointerLocked, true);
+    assert.deepEqual(await host.setCalibrationInputLock(false), { ok: true, locked: false });
+    assert.deepEqual(helper.lockEvents(), ["lock", "unlock", "lock", "unlock"]);
+    assert.equal(host.getState().helper.pointerLocked, false);
+    host.stopListening();
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: gemini tool batch fails softly without acting when the mouse lock is refused", async () => {
+  const sink = hostSink();
+  const capture = fakeCapture();
+  const tts = fakeTts();
+  const helper = fakeHelper({ pointerLock: true, pointerLockError: "mouse_hook_unavailable" });
+  const sockets: FakeSocket[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: helper.helper,
+    emit: sink.emit,
+    providerFactory: scriptedFactory('{"action":"done","message":"Tamam"}\n'),
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      geminiSocketFactory: (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    await host.start();
+    configureGeminiHost(host, {
+      agent: { mode: "drive" },
+      privacy: { shareFramesWithCloud: false },
+    });
+    assert.equal((await host.setVoiceKey("AIza-lock-fail-key")).ok, true);
+    const { socket } = await startGeminiSession(host, sockets, capture);
+    socket.receive({
+      toolCall: {
+        functionCalls: [
+          { id: "lock-fail", name: "desktop", args: { steps: [{ action: "wait", ms: 1 }] } },
+        ],
+      },
+    });
+    await waitFor(() => socket.frames("toolResponse").length === 1);
+    const response = socket.frames("toolResponse")[0]!.functionResponses[0];
+    assert.match(response.response.output, /Fare kilidi etkinleştirilemedi/);
+    assert.doesNotMatch(response.response.output, /wait 1ms: tamam/);
+    const finished = sink.events.filter((event) => event.type === "finished").at(-1);
+    assert.ok(finished && finished.type === "finished");
+    assert.equal(finished.status, "failed");
+    assert.equal(finished.executed, 0);
+    assert.equal(finished.error, "Fare kilidi etkinleştirilemedi; eylemler yapılmadı.");
+    assert.equal(helper.lockCalls(), 1);
+    assert.equal(helper.unlockCalls(), 0);
+    assert.deepEqual(helper.lockEvents(), ["lock-failed"]);
+    assert.equal(host.getState().helper.pointerLocked, false);
+    host.stopListening();
+  } finally {
+    host.dispose();
+  }
+});
+
 test("host: gemini batches handle busy runs, per-turn limits, cancellation and barge-in", async () => {
   const sink = hostSink();
   const capture = fakeCapture();
@@ -2583,6 +2809,228 @@ test("host: gemini written reply mode drops spoken audio, emits reply text and s
     assert.equal(sink.liveAudio.length, 2);
     assert.equal(host.getState().voice.live.phase, "listening");
     assert.equal(host.getState().voice.speaking, false);
+    host.stopListening();
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: smart PC audio ducking ducks on loud PC audio while listening, holds through a spoken turn and restores after it", async () => {
+  const capture = fakeCapture();
+  const tts = fakeTts();
+  const helper = fakeHelper();
+  const sockets: FakeSocket[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: helper.helper,
+    emit: () => {},
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      geminiSocketFactory: (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    configureGeminiHost(host, {
+      voice: {
+        duck: {
+          enabled: true,
+          speaking: true,
+          listening: true,
+          level: 25,
+          threshold: 10,
+          restoreDelayMs: 40,
+          fadeMs: 0,
+          cooldownMs: 80,
+          quietReleaseMs: 500,
+        },
+      },
+    });
+    assert.equal((await host.setVoiceKey("AIzaSy-test-key-0001")).ok, true);
+    const initial = host.getState().voice.duck;
+    assert.equal(initial.enabled, true);
+    assert.equal(initial.active, false);
+    assert.equal(initial.ducked, false);
+
+    const { socket } = await startGeminiSession(host, sockets, capture);
+    // Loud PC audio (music/video) engages the mask holder after two polls.
+    helper.audio.peak = 0.35;
+    await waitFor(() => host.getState().voice.duck.ducked === true, 3000);
+    assert.ok(Math.abs(helper.audio.volume - 0.2) < 1e-9, `volume ${helper.audio.volume}`);
+    assert.equal(helper.audio.saved, 0.8);
+    assert.equal(host.getState().voice.duck.reason, "pc_audio");
+    assert.equal(host.getState().voice.duck.holders.mask, true);
+    assert.equal(host.getState().voice.duck.pcAudio, true);
+
+    // The user speaks: the turn holder pins the duck through the turn.
+    socket.receive({ voiceActivity: { type: "ACTIVITY_START" } });
+    await waitFor(() => host.getState().voice.live.phase === "hearing");
+    assert.equal(host.getState().voice.duck.holders.turn, true);
+    assert.equal(host.getState().voice.duck.holders.mask, true);
+    socket.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "QUJDREVGRw==" } }],
+        },
+      },
+    });
+    await waitFor(() => host.getState().voice.live.phase === "speaking");
+    assert.equal(host.getState().voice.duck.holders.speech, true);
+    assert.equal(helper.audio.ducked, true);
+
+    // The music stops during the reply; playback ends and the turn completes.
+    helper.audio.peak = 0;
+    host.handleVoiceCaptureEvent({ type: "playback", playing: true });
+    socket.receive({ serverContent: { turnComplete: true } });
+    host.handleVoiceCaptureEvent({ type: "playback", playing: false });
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+    assert.equal(host.getState().voice.duck.holders.mask, false);
+    await waitFor(() => helper.audio.restoreCalls.length >= 1, 3000);
+    await waitFor(() => host.getState().voice.duck.ducked === false, 1000);
+    assert.equal(helper.audio.volume, 0.8);
+    assert.equal(host.getState().voice.duck.active, false);
+    host.stopListening();
+    await waitFor(() => host.getState().voice.live.active === false);
+    assert.equal(helper.audio.ducked, false);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: local TTS ducks while speaking and dispose restores a still-active duck immediately", async () => {
+  const helper = fakeHelper();
+  let resolveSpeak: ((value: {
+    backend: string;
+    voice: string;
+    elapsedMs: number;
+    skipped: boolean;
+    textLength: number;
+  }) => void) | null = null;
+  const slowTts: TtsEngine = {
+    backend: "fake-tts",
+    speak(text: string) {
+      return new Promise((resolve) => {
+        resolveSpeak = resolve;
+        void text;
+      });
+    },
+    stop() {},
+    dispose() {},
+  };
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: helper.helper,
+    emit: () => {},
+    voice: { createTts: () => slowTts, createCapture: () => fakeCapture().controller },
+  });
+  try {
+    assert.equal(
+      host.updateConfig({
+        voice: {
+          duck: { restoreDelayMs: 5000, fadeMs: 0, level: 20 },
+          speakReplies: true,
+        },
+      }).ok,
+      true,
+    );
+    const speaking = host.speak("Merhaba abicim");
+    await waitFor(() => helper.audio.ducked === true);
+    assert.ok(Math.abs(helper.audio.volume - 0.16) < 1e-9, `volume ${helper.audio.volume}`);
+    assert.equal(host.getState().voice.duck.reason, "speaking");
+    assert.equal(host.getState().voice.duck.holders.speech, true);
+    assert.equal(host.getState().voice.speaking, true);
+    // dispose() must not wait out the 5 s restore delay.
+    host.dispose();
+    await waitFor(() => helper.audio.restoreCalls.length >= 1, 1000);
+    assert.equal(helper.audio.volume, 0.8);
+    assert.equal(helper.audio.ducked, false);
+    resolveSpeak?.({
+      backend: "fake-tts",
+      voice: "Fake Voice",
+      elapsedMs: 1,
+      skipped: false,
+      textLength: 13,
+    });
+    await speaking;
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: goAway waits for the active turn instead of renewing the socket mid-reply", async () => {
+  const sink = hostSink();
+  const capture = fakeCapture();
+  const tts = fakeTts();
+  const helper = fakeHelper();
+  const sockets: FakeSocket[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: helper.helper,
+    emit: sink.emit,
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      geminiSocketFactory: (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  try {
+    configureGeminiHost(host, { voice: { speakReplies: true } });
+    assert.equal((await host.setVoiceKey("AIzaSy-test-key-0001")).ok, true);
+    const { socket } = await startGeminiSession(host, sockets, capture);
+    // The server starts streaming a reply, then announces goAway mid-turn.
+    socket.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: GEMINI_LIVE_OUTPUT_MIME, data: "QUJDRA==" } }],
+        },
+      },
+    });
+    await waitFor(() => host.getState().voice.live.phase === "speaking");
+    assert.equal(sink.liveAudio.at(-1)?.kind, "audio");
+    socket.receive({
+      sessionResumptionUpdate: { resumable: true, newHandle: "resume-turn" },
+      goAway: { timeLeft: "5s" },
+    });
+    await sleep(40);
+    assert.equal(sockets.length, 1);
+    assert.equal(socket.closed, false);
+    // The renderer reports playback start, then a gap ends playback before
+    // turnComplete arrives. The socket must stay open: the turn is not done.
+    host.handleVoiceCaptureEvent({ type: "playback", playing: true });
+    host.handleVoiceCaptureEvent({ type: "playback", playing: false });
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+    await sleep(60);
+    assert.equal(sockets.length, 1);
+    assert.equal(socket.closed, false);
+    // A later chunk of the same turn still arrives on the original socket.
+    socket.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: GEMINI_LIVE_OUTPUT_MIME, data: "QUJDREVG" } }],
+        },
+      },
+    });
+    await waitFor(() => host.getState().voice.live.phase === "speaking");
+    assert.equal(socket.closed, false);
+    host.handleVoiceCaptureEvent({ type: "playback", playing: true });
+    // turnComplete ends the turn, sends the flush, and only then allows renewal.
+    socket.receive({ serverContent: { turnComplete: true } });
+    await waitFor(() => sink.liveAudio.at(-1)?.kind === "flush");
+    host.handleVoiceCaptureEvent({ type: "playback", playing: false });
+    await waitFor(() => sockets.length === 2);
+    assert.equal(socket.closed, true);
+    const renewed = sockets[1]!;
+    renewed.open();
+    await waitFor(() => renewed.frames("setup").length === 1);
+    assert.deepEqual(renewed.frames("setup")[0]!.sessionResumption, { handle: "resume-turn" });
     host.stopListening();
   } finally {
     host.dispose();

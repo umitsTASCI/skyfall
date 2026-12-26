@@ -66,6 +66,18 @@
 
         <div class="sidebar-group sidebar-utility">
           <button
+            id="authority-button"
+            class="side-btn side-btn-icon"
+            type="button"
+            title="Tüm yetkileri ve izinleri göster"
+          >Yetkiler</button>
+          <button
+            id="calibration-button"
+            class="side-btn side-btn-icon"
+            type="button"
+            title="Fare tıklama doğruluğunu test et ve kalibre et"
+          >Kalibrasyon</button>
+          <button
             id="memory-button"
             class="side-btn side-btn-icon"
             type="button"
@@ -356,6 +368,69 @@
             <button id="confirm-ok" class="btn btn-primary btn-sm" type="button">Etkinleştir</button>
           </div>
         </div>
+      </div>
+
+      <div id="authority-backdrop" class="modal-backdrop" hidden>
+        <section
+          id="authority-dialog"
+          class="modal authority-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="authority-title"
+        >
+          <header class="authority-head">
+            <div>
+              <h3 id="authority-title">Tüm yetkiler</h3>
+              <p class="authority-lead">
+                Skyfall'ın bu bilgisayarda neleri yapabileceğini ve her eylemin nasıl
+                denetlendiğini tek yerde gösterir. Kural ve izin değişiklikleri anında kaydedilir.
+              </p>
+            </div>
+            <button id="authority-close" class="icon-btn" type="button" aria-label="Yetkileri kapat">✕</button>
+          </header>
+          <div id="authority-summary" class="authority-summary"></div>
+          <div id="authority-notice" class="authority-notice" aria-live="polite" hidden></div>
+          <div id="authority-body" class="authority-body"></div>
+          <footer class="modal-actions authority-actions">
+            <button id="authority-settings" class="btn btn-ghost btn-sm" type="button">Güvenlik ayarları</button>
+            <button id="authority-calibration" class="btn btn-ghost btn-sm" type="button">Kalibrasyonu aç</button>
+            <button id="authority-close-btn" class="btn btn-primary btn-sm" type="button">Kapat</button>
+          </footer>
+        </section>
+      </div>
+
+      <div id="calibration-backdrop" class="modal-backdrop" hidden>
+        <section
+          id="calibration-dialog"
+          class="modal calibration-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="calibration-title"
+        >
+          <header class="calibration-head">
+            <div>
+              <h3 id="calibration-title">Fare kalibrasyonu</h3>
+              <p class="calibration-lead">
+                Skyfall rastgele yerlere çıkan noktalara gerçek tıklama yapar. Tıklanan nokta
+                kaybolur, anında rastgele yeni bir yerde yenisi çıkar. 15 tıklama içinde 10 isabet
+                gerekir. Test sürerken fare kilitlenir; siz müdahale edemezsiniz. Esc ×2 testi
+                anında durdurur, fareyi serbest bırakır. İsabetler ölçülüp koordinat düzeltmesi
+                otomatik kaydedilir.
+              </p>
+            </div>
+            <button id="calibration-close" class="icon-btn" type="button" aria-label="Kalibrasyonu kapat">✕</button>
+          </header>
+          <div id="calibration-info" class="calibration-info"></div>
+          <div id="calibration-board" class="calibration-board" aria-label="Tıklama testi hedef alanı">
+            <div id="calibration-dot" class="calibration-dot" aria-hidden="true"></div>
+          </div>
+          <div id="calibration-result" class="calibration-result" aria-live="polite"></div>
+          <footer class="modal-actions calibration-actions">
+            <button id="calibration-reset" class="btn btn-ghost btn-sm" type="button">Sıfırla</button>
+            <button id="calibration-close-btn" class="btn btn-ghost btn-sm" type="button">Kapat</button>
+            <button id="calibration-start" class="btn btn-primary btn-sm" type="button">Testi başlat</button>
+          </footer>
+        </section>
       </div>
 
       <div id="onboarding-overlay" class="onboarding-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="onboarding-title">

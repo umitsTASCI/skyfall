@@ -44,12 +44,17 @@ import type {
   IntegrationStatusSnapshot,
 } from "../integrations/mcp.ts";
 import { NativeExecutor, type HelperSink } from "../native/executor.ts";
-import { SkyfallPointer } from "../native/pointer.ts";
+import { PointerError, SkyfallPointer } from "../native/pointer.ts";
+import {
+  applyPointerCorrection,
+  pixelToNormalized,
+} from "../native/calibration.ts";
 import {
   NativeHelperClient,
   type HelperEvent,
   type HelperOptions,
   type HelperPing,
+  type PointerRect,
 } from "../native/helper-client.ts";
 import { OpenAICompatibleProvider } from "../providers/openai-compatible.ts";
 import {
@@ -82,6 +87,12 @@ import {
 import { createOcrSource } from "../vision/ocr-source.ts";
 import { createOcrEngine, type OcrEngine } from "../vision/ocr.ts";
 import { VoiceError, extractWakeCommand, normalizeSpeechText } from "../voice/common.ts";
+import {
+  SystemAudioDucker,
+  defaultDuckSnapshot,
+  type AudioDuckHelper,
+  type DuckSettings,
+} from "../voice/ducking.ts";
 import {
   PROVIDER_STT_UNAVAILABLE_MESSAGE,
   createSttEngine,
@@ -162,6 +173,23 @@ export interface ProviderFactoryInput {
   config: SkyfallConfig;
   apiKey?: string;
 }
+
+export interface CalibrationProbeResult {
+  ok: true;
+  expected: { x: number; y: number };
+  target: { x: number; y: number };
+  input: { x: number; y: number };
+  cursor: { x: number; y: number };
+  primary: PointerRect;
+}
+
+export interface CalibrationProbeFailure {
+  ok: false;
+  code: string;
+  message: string;
+}
+
+export type CalibrationProbeOutcome = CalibrationProbeResult | CalibrationProbeFailure;
 
 // Main process -> renderer microphone capture bridge. The main window renderer
 // owns the microphone; commands travel over authenticated IPC and nothing is
@@ -456,6 +484,7 @@ export class AgentHost {
   private voiceKey: string | undefined;
   private geminiError: string | undefined;
   private readonly helper: NativeHelperClient | null;
+  private audioDucker: SystemAudioDucker | null = null;
   private helperUnsubscribe: (() => void) | undefined;
   private helperInfo: HelperSummary = { running: false };
   private readonly providerFactory: (input: ProviderFactoryInput) => PlannerProvider;
@@ -509,6 +538,10 @@ export class AgentHost {
   private geminiReplyRecorded = false;
   private geminiPlayback: "idle" | "pending" | "playing" = "idle";
   private geminiPlaybackTimer: NodeJS.Timeout | null = null;
+  // True from the first model output of a turn until that turn completes or is
+  // interrupted. While set, a pending goAway must not renew the socket: doing
+  // that between chunks closed the connection mid-reply and cut the voice off.
+  private geminiTurnActive = false;
   private geminiRenewRequested = false;
   private geminiRenewing = false;
   private geminiSeenCalls = new Set<string>();
@@ -543,6 +576,16 @@ export class AgentHost {
   private currentTask: string | undefined;
   private currentAbort: AbortController | null = null;
   private activePointer: SkyfallPointer | null = null;
+  // Helper-side OS mouse lock: while Skyfall drives the desktop the helper
+  // swallows physical mouse input, so the user cannot fight the pointer.
+  // Esc x2 (kill switch) always breaks the lock immediately.
+  private pointerLockWanted = false;
+  private pointerLockPaused = false;
+  private pointerLockCalibration = false;
+  private pointerLockTransient = false;
+  private pointerLockActive = false;
+  private pointerLockQueue: Promise<void> = Promise.resolve();
+  private calibrationClickBusy = false;
   private readonly cursorOverlaySink: ((state: CursorOverlayState) => void) | undefined;
   private cursorOverlayToken = 0;
   private cursorOverlayActive = false;
@@ -624,6 +667,60 @@ export class AgentHost {
         });
       this.helperUnsubscribe = this.helper.onEvent((event) => this.onHelperEvent(event));
     }
+    const duckHelper =
+      this.helper && typeof this.helper.audioStatus === "function"
+        ? (this.helper as unknown as AudioDuckHelper)
+        : null;
+    this.audioDucker = new SystemAudioDucker({
+      helper: duckHelper,
+      settings: this.duckSettings(this.config.voice.duck),
+      onChange: () => {
+        if (!this.disposed) this.emitState();
+      },
+    });
+  }
+
+  private duckSettings(duck: SkyfallConfig["voice"]["duck"]): DuckSettings {
+    return {
+      enabled: duck.enabled,
+      speaking: duck.speaking,
+      listening: duck.listening,
+      level: duck.level,
+      threshold: duck.threshold,
+      restoreDelayMs: duck.restoreDelayMs,
+      fadeMs: duck.fadeMs,
+      cooldownMs: duck.cooldownMs,
+      quietReleaseMs: duck.quietReleaseMs,
+    };
+  }
+
+  // Feeds the smart PC audio ducker from the current voice pipeline state.
+  // Called from every place that flips listening / phase / playback, so the
+  // duck holders always mirror what Skyfall is really doing.
+  private syncAudioDuck(): void {
+    const ducker = this.audioDucker;
+    if (!ducker) return;
+    const geminiSpeaking = this.liveActive && this.liveBackend === "gemini" && this.geminiPlayback !== "idle";
+    const speaking = this.pendingSpeaks > 0 || geminiSpeaking;
+    const liveListening =
+      this.liveActive &&
+      !this.voiceMuted &&
+      this.livePhase !== "starting" &&
+      this.livePhase !== "off";
+    const legacyListening = this.listening && !this.liveActive;
+    const turn =
+      this.liveActive &&
+      !this.voiceMuted &&
+      (this.livePhase === "hearing" ||
+        this.livePhase === "thinking" ||
+        this.running ||
+        this.geminiToolRun !== null ||
+        speaking);
+    ducker.sync({
+      listening: liveListening || legacyListening,
+      turn,
+      speaking,
+    });
   }
 
   async start(): Promise<void> {
@@ -1131,6 +1228,7 @@ export class AgentHost {
       context.pointer = {
         enabled: this.config.mouse.enabled,
         smooth: this.config.mouse.smoothMove,
+        slow: this.config.mouse.slowMode,
         restoreCursor: this.config.mouse.restoreCursor,
       };
     }
@@ -1333,6 +1431,7 @@ export class AgentHost {
   private startMemoryCommand(task: string, command: MemoryCommand): RunAccepted {
     const controller = new AbortController();
     this.running = true;
+    this.syncAudioDuck();
     this.runSaidTexts = new Set<string>();
     this.currentTask = task;
     this.currentAbort = controller;
@@ -2000,6 +2099,13 @@ export class AgentHost {
     if (this.running) {
       return { accepted: false, code: "already_running", message: "A task is already running." };
     }
+    if (this.pointerLockCalibration || this.calibrationClickBusy) {
+      return {
+        accepted: false,
+        code: "busy",
+        message: "Kalibrasyon sürüyor; görev başlatılamadı.",
+      };
+    }
     if (this.memoryStore) {
       const memoryCommand = parseMemoryCommand(task);
       if (memoryCommand) return this.startMemoryCommand(task, memoryCommand);
@@ -2065,6 +2171,7 @@ export class AgentHost {
     const controller = new AbortController();
     const perception = this.createPerception();
     this.running = true;
+    this.syncAudioDuck();
     this.runSaidTexts = new Set<string>();
     this.currentTask = task;
     this.currentAbort = controller;
@@ -2155,9 +2262,21 @@ export class AgentHost {
       at: this.now(),
     });
     this.beginCursorOverlay(mode);
+    const lockReady = this.beginRunPointerLock(mode);
 
-    void session
-      .run(task)
+    void (async () => {
+      if (lockReady) {
+        const locked = await lockReady.catch(() => false);
+        if (!locked && !controller.signal.aborted) {
+          // Never drive the real desktop unlocked: without the helper-side
+          // mouse lock the user's physical mouse could fight every action.
+          throw new Error(
+            "Fare kilidi etkinleştirilemedi; görev başlatılmadı. Yardımcıyı yeniden başlatıp tekrar deneyin.",
+          );
+        }
+      }
+      return await session.run(task);
+    })()
       .then((result) => {
         const at = this.now();
         const executed = result.records.filter((record) => record.executed).length;
@@ -2217,6 +2336,7 @@ export class AgentHost {
           this.currentAbort = null;
           this.activePointer = null;
           this.endCursorOverlay();
+          this.endRunPointerLock();
         }
         for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
         this.pendingApprovals.clear();
@@ -2229,15 +2349,328 @@ export class AgentHost {
 
   private createPointer(): SkyfallPointer | null {
     if (!this.helper || !this.config.mouse.enabled) return null;
+    return this.createConfiguredPointer(this.helper);
+  }
+
+  private createConfiguredPointer(helper: NativeHelperClient): SkyfallPointer {
     const mouse = this.config.mouse;
-    return new SkyfallPointer(this.helper, {
+    return new SkyfallPointer(helper, {
       smoothMove: mouse.smoothMove,
       moveDurationMs: mouse.moveDurationMs,
+      slowMode: mouse.slowMode,
+      slowFactor: mouse.slowFactor,
+      calibration: mouse.calibration,
       restoreCursor: mouse.restoreCursor,
       guardUserDrag: mouse.guardUserDrag,
       takeoverDistancePx: mouse.takeoverDistancePx,
       wheelRestMs: mouse.wheelRestMs,
+      isUserInputLocked: () => this.pointerLockActive,
     });
+  }
+
+  // ---------- Helper mouse lock (user interference prevention) ----------
+  // The helper's low-level mouse hook swallows every untagged physical mouse
+  // event while locked; only Skyfall's tagged input passes. Lock lifetime is
+  // serialized here and released on run end, approval wait, cancel, kill
+  // switch, helper exit and dispose. Esc x2 remains the user's interrupt.
+
+  private helperPointerLockSupported(): boolean {
+    const helper = this.helper as
+      | (Partial<NativeHelperClient> & { pointerLock?: unknown; pointerUnlock?: unknown })
+      | null;
+    return (
+      !!helper &&
+      typeof helper.pointerLock === "function" &&
+      typeof helper.pointerUnlock === "function"
+    );
+  }
+
+  private pointerLockDesired(): boolean {
+    return (
+      !this.disposed &&
+      (this.pointerLockCalibration ||
+        this.pointerLockTransient ||
+        (this.pointerLockWanted && !this.pointerLockPaused))
+    );
+  }
+
+  private syncPointerLock(): Promise<void> {
+    const step = async () => {
+      while (this.helperPointerLockSupported()) {
+        const desired = this.pointerLockDesired();
+        if (desired === this.pointerLockActive) return;
+        const helper = this.helper;
+        if (!helper) {
+          this.pointerLockActive = false;
+          return;
+        }
+        if (desired) {
+          try {
+            const result = await helper.pointerLock();
+            if (result?.locked === true) {
+              this.pointerLockActive = true;
+            } else {
+              // Dry-run or a helper without a mouse hook: never claim a lock.
+              this.pointerLockActive = false;
+              return;
+            }
+          } catch {
+            this.pointerLockActive = false;
+            return;
+          }
+        } else {
+          try {
+            await helper.pointerUnlock();
+          } catch {
+            // Helper already stopped/exited; its exit path drops the lock.
+          }
+          this.pointerLockActive = false;
+        }
+      }
+    };
+    const run = this.pointerLockQueue.then(step, step);
+    this.pointerLockQueue = run.catch(() => {});
+    return this.pointerLockQueue;
+  }
+
+  private inputLockEligibleForRun(mode: AgentMode): boolean {
+    if (!this.helperPointerLockSupported()) return false;
+    if (!this.helperInfo.running || this.helperInfo.dryRun !== false) return false;
+    if (!this.config.mouse.enabled) return false;
+    return mode === "background" || mode === "drive" || mode === "live";
+  }
+
+  private beginRunPointerLock(mode: AgentMode): Promise<boolean> | null {
+    const eligible = this.inputLockEligibleForRun(mode);
+    this.pointerLockWanted = eligible;
+    this.pointerLockPaused = false;
+    if (!eligible) return null;
+    return this.syncPointerLock().then(() => this.pointerLockActive);
+  }
+
+  private endRunPointerLock(): void {
+    if (!this.pointerLockWanted && !this.pointerLockPaused) return;
+    this.pointerLockWanted = false;
+    this.pointerLockPaused = false;
+    void this.syncPointerLock();
+  }
+
+  private releaseAllPointerLocks(): void {
+    this.pointerLockWanted = false;
+    this.pointerLockPaused = false;
+    this.pointerLockCalibration = false;
+    this.pointerLockTransient = false;
+    void this.syncPointerLock();
+  }
+
+  // Helper process is gone; its exit path already dropped the OS lock.
+  private dropPointerLockState(): void {
+    this.pointerLockWanted = false;
+    this.pointerLockPaused = false;
+    this.pointerLockCalibration = false;
+    this.pointerLockTransient = false;
+    this.pointerLockActive = false;
+  }
+
+  // Calibration board holds the lock for its whole 5-click run so the user
+  // cannot bump the pointer between dots. Main-window IPC only.
+  async setCalibrationInputLock(
+    active: unknown,
+  ): Promise<{ ok: boolean; locked: boolean; message?: string }> {
+    if (this.disposed) return { ok: false, locked: false, message: "Skyfall kapanıyor." };
+    if (active !== true) {
+      this.pointerLockCalibration = false;
+      await this.syncPointerLock();
+      return { ok: true, locked: this.pointerLockActive };
+    }
+    if (!this.helper || !this.helperInfo.running) {
+      return { ok: false, locked: false, message: "Yerel yardımcı çalışmıyor." };
+    }
+    if (this.helperInfo.dryRun !== false) {
+      return { ok: false, locked: false, message: "Yardımcı dry-run modunda; fare kilitlenemez." };
+    }
+    if (this.running) {
+      return { ok: false, locked: false, message: "Bir görev sürüyor; kalibrasyon başlatılamadı." };
+    }
+    if (this.helperInfo.armed === false) {
+      return { ok: false, locked: false, message: "Acil durdurma devrede; önce yardımcıyı yeniden etkinleştirin." };
+    }
+    if (!this.helperPointerLockSupported()) {
+      // Legacy/fake helper without a mouse hook: preserve the old behavior.
+      return { ok: true, locked: false };
+    }
+    this.pointerLockCalibration = true;
+    this.pointerLockPaused = false;
+    await this.syncPointerLock();
+    if (!this.pointerLockActive) {
+      this.pointerLockCalibration = false;
+      void this.syncPointerLock();
+      return {
+        ok: false,
+        locked: false,
+        message: "Fare kilidi etkinleştirilemedi; kalibrasyon başlatılmadı.",
+      };
+    }
+    return { ok: true, locked: true };
+  }
+
+  // Real click used by the calibration board. The caller (Electron main)
+  // computes the physical pixel of a dot inside the main window; the helper
+  // moves the real pointer there through the exact same SkyfallPointer path
+  // agents use, presses once, and restores the user's cursor. Never fakes a
+  // dry-run result: calibration requires the real helper.
+  async calibrateClick(targetInput: unknown): Promise<CalibrationProbeOutcome> {
+    if (this.disposed) {
+      return { ok: false, code: "calibration_failed", message: "Skyfall kapanıyor." };
+    }
+    if (!this.helper || !this.helperInfo.running) {
+      return { ok: false, code: "helper_not_running", message: "Yerel yardımcı çalışmıyor." };
+    }
+    if (this.helperInfo.dryRun === true) {
+      return {
+        ok: false,
+        code: "dry_run",
+        message: "Kalibrasyon gerçek yardımcıyla çalışır; dry-run modunda tıklama yapılamaz.",
+      };
+    }
+    if (this.running) {
+      return {
+        ok: false,
+        code: "busy",
+        message: "Bir görev sürerken kalibrasyon başlatılamaz.",
+      };
+    }
+    if (this.calibrationClickBusy) {
+      return {
+        ok: false,
+        code: "busy",
+        message: "Kalibrasyon tıklaması zaten sürüyor.",
+      };
+    }
+    if (
+      typeof targetInput !== "object" ||
+      targetInput === null ||
+      typeof (targetInput as { x?: unknown }).x !== "number" ||
+      typeof (targetInput as { y?: unknown }).y !== "number"
+    ) {
+      return { ok: false, code: "invalid_target", message: "Kalibrasyon hedefi geçersiz." };
+    }
+    const raw = targetInput as { x: number; y: number };
+    if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)) {
+      return { ok: false, code: "invalid_target", message: "Kalibrasyon hedefi geçersiz." };
+    }
+    const expected = { x: Math.round(raw.x), y: Math.round(raw.y) };
+    const rawWindowHandle =
+      typeof (targetInput as { windowHandle?: unknown }).windowHandle === "string"
+        ? (targetInput as { windowHandle: string }).windowHandle
+        : "";
+    const windowHandle = /^0x[0-9a-fA-F]{1,16}$/.test(rawWindowHandle) ? rawWindowHandle : null;
+    const helper = this.helper;
+    const pointer = this.createConfiguredPointer(helper);
+    this.calibrationClickBusy = true;
+    // The calibration test holds the lock across the whole run; direct
+    // calibrateClick calls outside it lock transiently for this one click.
+    const transient =
+      !this.pointerLockCalibration &&
+      this.helperInfo.dryRun === false &&
+      this.helperPointerLockSupported();
+    if (transient) {
+      this.pointerLockTransient = true;
+      await this.syncPointerLock();
+    }
+    try {
+      if (transient && !this.pointerLockActive) {
+        return {
+          ok: false,
+          code: "pointer_lock_unavailable",
+          message: "Fare kilidi etkinleştirilemedi; kalibrasyon tıklaması yapılmadı.",
+        };
+      }
+      // A synthetic click only reaches the calibration board when the Skyfall
+      // window is really the OS foreground window; otherwise it would activate
+      // it, get swallowed, or land in whatever app is actually in front. Ask
+      // the helper to bring the exact window forward and verify that it worked
+      // before moving the pointer at all.
+      if (windowHandle) {
+        const focus = await helper.request<{ focused?: boolean }>(
+          "focus_window",
+          { id: windowHandle },
+          3000,
+        );
+        if (!focus || focus.focused !== true) {
+          return {
+            ok: false,
+            code: "not_focused",
+            message:
+              "Ana pencere önde değil; kalibrasyon tıklaması yapılmadı. Pencereyi öne getirip tekrar deneyin.",
+          };
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 60));
+      }
+      const initial = await pointer.state();
+      const primary = initial.primary;
+      if (
+        !primary ||
+        !Number.isFinite(primary.x) ||
+        !Number.isFinite(primary.y) ||
+        !Number.isFinite(primary.width) ||
+        !Number.isFinite(primary.height) ||
+        primary.width < 2 ||
+        primary.height < 2
+      ) {
+        return {
+          ok: false,
+          code: "calibration_failed",
+          message: "Birincil ekran bilgisi alınamadı.",
+        };
+      }
+      if (
+        expected.x < primary.x ||
+        expected.y < primary.y ||
+        expected.x >= primary.x + primary.width ||
+        expected.y >= primary.y + primary.height
+      ) {
+        return {
+          ok: false,
+          code: "outside_display",
+          message: "Kalibrasyon noktası birincil ekranın dışında.",
+        };
+      }
+      const target = pixelToNormalized(expected, primary);
+      const input = applyPointerCorrection(target, primary, this.config.mouse.calibration);
+      const cursor = await pointer.click(target, "left", 1);
+      return {
+        ok: true,
+        expected,
+        target,
+        input,
+        cursor: { x: Math.round(cursor.x), y: Math.round(cursor.y) },
+        primary,
+      };
+    } catch (error) {
+      const code =
+        error instanceof PointerError
+          ? error.code
+          : typeof (error as { code?: unknown })?.code === "string"
+            ? String((error as { code: string }).code)
+            : "calibration_failed";
+      return {
+        ok: false,
+        code,
+        message:
+          code === "kill_switch_active"
+            ? "Acil durdurma devrede; kalibrasyon tıklaması yapılmadı."
+            : error instanceof Error
+              ? error.message
+              : "Kalibrasyon tıklaması başarısız.",
+      };
+    } finally {
+      if (transient) {
+        this.pointerLockTransient = false;
+        await this.syncPointerLock();
+      }
+      this.calibrationClickBusy = false;
+    }
   }
 
   // Kill switch, cancel and dispose must never leave a synthetic mouse button
@@ -2325,10 +2758,11 @@ export class AgentHost {
           this.cursorOverlayPolling = false;
           if (token !== this.cursorOverlayToken || !this.cursorOverlayActive) return;
           const pressed =
-            buttons?.any === true ||
-            buttons?.left === true ||
-            buttons?.right === true ||
-            buttons?.middle === true;
+            !this.pointerLockActive &&
+            (buttons?.any === true ||
+              buttons?.left === true ||
+              buttons?.right === true ||
+              buttons?.middle === true);
           if (pressed === this.cursorOverlayPressed) return;
           this.cursorOverlayPressed = pressed;
           this.emitCursorOverlay({ active: true, pressed });
@@ -2370,6 +2804,11 @@ export class AgentHost {
     this.stopSpeakingInternal();
     this.stopGeminiPlayback(true);
     if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    // Stopping must hand the mouse back immediately; Esc x2 does the same in
+    // the helper before the host even sees the kill-switch event.
+    this.pointerLockWanted = false;
+    this.pointerLockPaused = false;
+    void this.syncPointerLock();
     this.endCursorOverlay();
     this.releasePointerButtons();
     this.cancelInternal();
@@ -2407,6 +2846,10 @@ export class AgentHost {
     this.disposeWhisperService();
     this.endCursorOverlay();
     this.releasePointerButtons();
+    this.releaseAllPointerLocks();
+    // Put the render volume back before the helper closes stdin (the helper
+    // also restores on exit as a second line of defence).
+    this.audioDucker?.shutdown();
     this.helper?.stop();
     void this.queueIntegrationSync();
   }
@@ -2499,6 +2942,7 @@ export class AgentHost {
     }
     const token = ++this.listenToken;
     this.listening = true;
+    this.syncAudioDuck();
     this.sttError = undefined;
     if (emitListeningEvent) {
       this.emitAgent({ type: "voice", event: { kind: "listening", source }, at: this.now() });
@@ -2519,6 +2963,7 @@ export class AgentHost {
     if (!this.listening) return;
     this.listenToken++;
     this.listening = false;
+    this.syncAudioDuck();
     const engine = this.sttEngine;
     if (engine) void engine.stop().catch(() => {});
     this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "stopped" }, at: this.now() });
@@ -2535,6 +2980,9 @@ export class AgentHost {
     const muted = mutedInput === true;
     if (this.voiceMuted === muted) return { ok: true };
     this.voiceMuted = muted;
+    // Muting stops Skyfall from listening: release any PC-audio duck that
+    // only existed so the microphone could hear over music.
+    this.syncAudioDuck();
     if (muted) {
       this.livePartial = undefined;
       const partialAbort = this.livePartialAbort;
@@ -3119,6 +3567,7 @@ export class AgentHost {
       this.geminiToolRun !== null ||
       this.pendingSpeaks > 0 ||
       this.running;
+    this.geminiTurnActive = false;
     this.flushGeminiReply();
     this.stopGeminiPlayback(true);
     this.notifyTtsSpeaking(false);
@@ -3151,6 +3600,7 @@ export class AgentHost {
     if (this.livePhase !== "starting" && this.livePhase !== "off") {
       this.setLivePhase("hearing", token);
     }
+    this.syncAudioDuck();
   }
 
   private handleGeminiInterrupted(token: number): void {
@@ -3160,6 +3610,7 @@ export class AgentHost {
       this.geminiToolRun !== null ||
       this.pendingSpeaks > 0 ||
       this.running;
+    this.geminiTurnActive = false;
     this.flushGeminiReply();
     this.stopGeminiPlayback(true);
     this.notifyTtsSpeaking(false);
@@ -3172,10 +3623,12 @@ export class AgentHost {
     if (this.livePhase !== "starting" && this.livePhase !== "off") {
       this.setLivePhase("hearing", token);
     }
+    this.syncAudioDuck();
     this.emitState();
   }
 
   private handleGeminiTurnComplete(token: number): void {
+    this.geminiTurnActive = false;
     this.finalizeGeminiHeard();
     this.flushGeminiReply();
     if (this.geminiTurnHadAudio) {
@@ -3192,6 +3645,7 @@ export class AgentHost {
     } else if (phase !== "starting" && phase !== "off") {
       this.setLivePhase("listening", token);
     }
+    this.syncAudioDuck();
     this.emitState();
   }
 
@@ -3240,13 +3694,16 @@ export class AgentHost {
     }
 
     if (event.outputTranscript) {
+      this.geminiTurnActive = true;
       this.geminiReplyTranscript += event.outputTranscript;
       this.emitGeminiReplyPartial();
     }
     if (event.visibleText) {
+      this.geminiTurnActive = true;
       this.geminiReplyVisible += event.visibleText;
       this.emitGeminiReplyPartial();
     }
+    if (event.audio.length > 0 || event.toolCalls.length > 0) this.geminiTurnActive = true;
 
     if (event.audio.length > 0) {
       // Reply mode "text": keep the transcript, drop the spoken audio so no
@@ -3294,6 +3751,7 @@ export class AgentHost {
 
     if (event.turnComplete) this.handleGeminiTurnComplete(token);
 
+    this.syncAudioDuck();
     this.maybeRenewGemini(token);
   }
 
@@ -3336,6 +3794,7 @@ export class AgentHost {
       return;
     }
     if (!this.geminiRenewRequested || this.geminiRenewing) return;
+    if (this.geminiTurnActive) return;
     if (this.geminiToolRun || this.geminiPlayback !== "idle" || this.running) return;
     if (
       this.livePhase === "thinking" ||
@@ -3484,6 +3943,12 @@ export class AgentHost {
       );
       return;
     }
+    if (this.pointerLockCalibration || this.calibrationClickBusy) {
+      respondAll(
+        "Şu anda kalibrasyon sürüyor; bu eylem yapılmadı. Kullanıcıya kısaca meşgul olduğunu söyle.",
+      );
+      return;
+    }
 
     const remaining = MAX_GEMINI_TOOL_CALLS_PER_TURN - this.geminiToolCallsThisTurn;
     const allowedCalls = Math.max(0, Math.min(calls.length, remaining));
@@ -3499,6 +3964,7 @@ export class AgentHost {
     this.geminiToolRun = run;
     this.geminiActiveCallIds = new Set(calls.map((call) => call.id));
     this.running = true;
+    this.syncAudioDuck();
     this.runSaidTexts = new Set<string>();
     const task = normalizeSpeechText(this.geminiTaskText || "Sesli komut", 400) || "Sesli komut";
     this.currentTask = task;
@@ -3519,6 +3985,7 @@ export class AgentHost {
     });
     this.emitState();
     this.beginCursorOverlay(mode);
+    const lockReady = this.beginRunPointerLock(mode);
 
     const responses: GeminiToolResponseInput[] = [];
     let executed = 0;
@@ -3528,9 +3995,23 @@ export class AgentHost {
     let failureNote: string | undefined;
 
     try {
+      const locked = lockReady ? await lockReady.catch(() => false) : true;
+      const lockFailed = !locked && !controller.signal.aborted;
+      if (lockFailed) {
+        failed = true;
+        failureNote = "Fare kilidi etkinleştirilemedi; eylemler yapılmadı.";
+      }
       for (let index = 0; index < calls.length; index++) {
         const call = calls[index]!;
         const name = call.name || GEMINI_DESKTOP_TOOL.name;
+        if (lockFailed) {
+          responses.push({
+            id: call.id,
+            name,
+            output: "Fare kilidi etkinleştirilemedi; bu eylem yapılmadı. Kullanıcıya kısaca bildir.",
+          });
+          continue;
+        }
         if (index >= allowedCalls) {
           responses.push({
             id: call.id,
@@ -3665,6 +4146,7 @@ export class AgentHost {
         }
       }
     } finally {
+      this.endRunPointerLock();
       this.geminiActiveCallIds.clear();
       const aborted = controller.signal.aborted;
       const status: "done" | "blocked" | "failed" | "aborted" = aborted
@@ -3754,6 +4236,7 @@ export class AgentHost {
   }
 
   private teardownLiveSession(): void {
+    this.geminiTurnActive = false;
     if (this.liveBackend === "gemini") {
       this.stopGeminiPlayback(true);
     }
@@ -3785,6 +4268,7 @@ export class AgentHost {
       }
     }
     this.livePhase = "off";
+    this.syncAudioDuck();
   }
 
   private stopLiveSession(reason: "stopped" | "disabled" | "rejected"): void {
@@ -3801,11 +4285,13 @@ export class AgentHost {
     if (token !== this.liveSessionToken) return;
     if (this.livePhase === phase) return;
     this.livePhase = phase;
+    this.syncAudioDuck();
     this.emitAgent({ type: "voice", event: { kind: "phase", phase }, at: this.now() });
     this.emitState();
   }
 
   private notifyTtsSpeaking(speaking: boolean): void {
+    this.syncAudioDuck();
     const capture = this.captureController;
     if (!capture) return;
     try {
@@ -3836,6 +4322,7 @@ export class AgentHost {
   }
 
   private onRunSettled(): void {
+    this.syncAudioDuck();
     if (!this.liveActive || this.disposed) return;
     if (this.liveBackend === "gemini") return;
     if (this.pendingSpeaks > 0) {
@@ -4141,6 +4628,7 @@ export class AgentHost {
   private onListenResult(token: number, result: SttResult): void {
     if (this.disposed || token !== this.listenToken) return;
     this.listening = false;
+    this.syncAudioDuck();
     const config = this.config;
     if (!config.voice.enabled || config.voice.stt === "off") {
       this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "disabled" }, at: this.now() });
@@ -4195,6 +4683,7 @@ export class AgentHost {
   private onListenError(token: number, error: unknown): void {
     if (this.disposed || token !== this.listenToken) return;
     this.listening = false;
+    this.syncAudioDuck();
     const code = error instanceof VoiceError ? error.code : "stt_failed";
     const message = error instanceof Error ? error.message : "Konuşma tanıma başarısız.";
     this.sttError = message;
@@ -4281,6 +4770,7 @@ export class AgentHost {
   private stopListeningSilently(): void {
     this.listenToken++;
     this.listening = false;
+    this.syncAudioDuck();
     const engine = this.sttEngine;
     if (!engine) return;
     void engine.stop().catch(() => {});
@@ -4365,6 +4855,10 @@ export class AgentHost {
           this.setLivePhase("thinking");
         }
       }
+    }
+    if (JSON.stringify(prevVoice.duck) !== JSON.stringify(nextVoice.duck)) {
+      this.audioDucker?.updateSettings(this.duckSettings(nextVoice.duck));
+      this.syncAudioDuck();
     }
     if (prevVoice.whisperThreads !== nextVoice.whisperThreads && this.whisperService) {
       try {
@@ -4483,6 +4977,7 @@ export class AgentHost {
         available: voice.enabled && voice.tts !== "off",
         ...(this.ttsError === undefined ? {} : { error: this.ttsError }),
       },
+      duck: this.audioDucker?.getSnapshot() ?? defaultDuckSnapshot(this.duckSettings(voice.duck)),
     };
   }
 
@@ -4594,14 +5089,29 @@ export class AgentHost {
         clearTimeout(pending.timer);
         if (onAbort) signal.removeEventListener("abort", onAbort);
         this.pendingApprovals.delete(requestId);
-        this.emitAgent({
-          type: "approval_resolved",
-          requestId,
-          approved: approved && reason === "user",
-          reason,
-          at: this.now(),
-        });
-        resolve(approved);
+        const settle = (allowed: boolean) => {
+          this.emitAgent({
+            type: "approval_resolved",
+            requestId,
+            approved: allowed,
+            reason,
+            at: this.now(),
+          });
+          resolve(allowed);
+        };
+        // Re-acquire the mouse lock before the session continues with the
+        // next action. While the card waits the user's mouse stays free.
+        this.pointerLockPaused = false;
+        if (this.pointerLockWanted && !this.disposed) {
+          void this.syncPointerLock().then(
+            () => {
+              // If the lock could not be restored, do not execute the action
+              // unlocked; treat the approval as denied.
+              settle(approved && reason === "user" && this.pointerLockActive);
+            },
+            () => settle(false),
+          );
+        } else settle(approved && reason === "user");
       };
 
       const timer = setTimeout(() => finish(false, "timeout"), timeout);
@@ -4611,6 +5121,12 @@ export class AgentHost {
         timer,
       });
 
+      // Hand the mouse back to the user so they can actually click the
+      // approval card. The lock is restored once the approval resolves.
+      if (this.pointerLockWanted) {
+        this.pointerLockPaused = true;
+        void this.syncPointerLock();
+      }
       this.emitAgent({
         type: "approval_request",
         requestId,
@@ -4648,12 +5164,16 @@ export class AgentHost {
       running: false,
       lastError: `Native helper exited (${event.code ?? "unknown"}).`,
     };
+    this.dropPointerLockState();
+    // The helper restores a ducked endpoint in its own exit path.
+    this.audioDucker?.resetAfterHelperExit();
     this.emitState();
   }
 
   private handleKillSwitch(ts: number): void {
     this.lastKillAt = ts;
     this.helperInfo = { ...this.helperInfo, armed: false };
+    this.releaseAllPointerLocks();
     this.endCursorOverlay();
     this.releasePointerButtons();
     this.stopListeningSilently();
@@ -4661,6 +5181,7 @@ export class AgentHost {
     this.stopGeminiPlayback(true);
     if (this.geminiToolRun) this.geminiToolRun.controller.abort();
     this.cancelInternal();
+    this.audioDucker?.panic();
     this.emit("skyfall:kill-switch", { ts });
     this.emitState();
   }
@@ -4731,7 +5252,7 @@ export class AgentHost {
       config,
       providers,
       catalog: this.catalog,
-      helper: { ...this.helperInfo },
+      helper: { ...this.helperInfo, pointerLocked: this.pointerLockActive },
       modes: AGENT_MODES,
       agent: {
         running: this.running,

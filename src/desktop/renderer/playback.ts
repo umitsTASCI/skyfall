@@ -4,8 +4,16 @@
 // replies are never spoken twice.
 
 const OUTPUT_SAMPLE_RATE = 24000;
-const START_LEAD_SECONDS = 0.015;
-const END_HANGOVER_MS = 80;
+// Slightly larger jitter buffer: the first chunk of a reply starts 30 ms out
+// instead of 15 ms so a busy main thread cannot underrun the opening word.
+const START_LEAD_SECONDS = 0.03;
+// A reply is one continuous utterance even if the network delivers its chunks
+// unevenly. Ending playback after a single short gap made the host flip to
+// "listening" between chunks (and risked renewing the socket mid-reply), which
+// cut the voice off. Only a real stall longer than this counts as the end
+// while the turn has not been flushed yet; after flush the tail plays out and
+// ends immediately.
+const END_HANGOVER_MS = 450;
 
 function decodePcm16Base64(data: string): Float32Array | null {
   if (typeof data !== "string" || data.length < 4) return null;
@@ -64,19 +72,21 @@ export class LivePcmPlayer {
     return this.ctx;
   }
 
-  enqueue(dataBase64: string, mimeType?: string): void {
-    if (mimeType && !/^audio\/pcm/i.test(mimeType)) return;
+  // Returns true when the chunk was actually scheduled. The renderer uses this
+  // to gate the microphone stream toward the cloud while playback is active.
+  enqueue(dataBase64: string, mimeType?: string): boolean {
+    if (mimeType && !/^audio\/pcm/i.test(mimeType)) return false;
     const samples = decodePcm16Base64(dataBase64);
-    if (!samples || samples.length === 0) return;
+    if (!samples || samples.length === 0) return false;
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (!ctx) return false;
     if (ctx.state === "suspended") void ctx.resume().catch(() => {});
     let buffer: AudioBuffer;
     try {
       buffer = ctx.createBuffer(1, samples.length, OUTPUT_SAMPLE_RATE);
       buffer.getChannelData(0).set(samples);
     } catch {
-      return;
+      return false;
     }
     if (this.endTimer) {
       clearTimeout(this.endTimer);
@@ -102,9 +112,10 @@ export class LivePcmPlayer {
       source.start(startAt);
     } catch {
       this.sources.delete(source);
-      return;
+      return false;
     }
     this.setPlaying(true);
+    return true;
   }
 
   // Model turn finished: once scheduled audio drains, report idle immediately.

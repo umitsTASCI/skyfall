@@ -7,6 +7,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  powerMonitor,
   protocol,
   safeStorage,
   screen,
@@ -107,6 +108,11 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
   ".ico": "image/x-icon",
 };
+// Pure modules shared with the main process compile outside the renderer
+// folder. Expose only exact URLs so the renderer root never widens.
+const SHARED_RENDERER_MODULES = new Map<string, string>([
+  ["/native/calibration.js", resolve(HERE, "..", "native", "calibration.js")],
+]);
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -123,6 +129,15 @@ let overlayWindows = new Map<number, OverlayEntry>();
 let overlayActive = false;
 let overlayPressed = false;
 let overlayTimer: NodeJS.Timeout | null = null;
+// Watchdog for the floating panel: Windows shells, fullscreen apps, lock/unlock
+// and display topology changes can hide the window or drop WS_EX_TOPMOST
+// without Electron emitting a matching event. While the preference is on, a
+// light periodic check brings the panel back and keeps it above other apps.
+const PANEL_WATCHDOG_MS = 1500;
+let panelWatchdogTimer: NodeJS.Timeout | null = null;
+let panelLastLoadAt = 0;
+let panelUnresponsiveTimer: NodeJS.Timeout | null = null;
+let panelReloadAttempts = 0;
 
 interface CursorFeed {
   visible: boolean;
@@ -491,6 +506,83 @@ function showPanelWindow(win: BrowserWindow): void {
   win.setAlwaysOnTop(true, "floating");
 }
 
+function panelShouldStayVisible(): boolean {
+  if (!host) return false;
+  return shouldShowFloatingPanel(host.getState().config.general);
+}
+
+function panelBoundsOnScreen(bounds: PanelBounds): boolean {
+  // Reachable when the top strip (where the drag handle lives) overlaps a
+  // display's work area; a panel hidden behind the taskbar or on a removed
+  // monitor counts as lost.
+  const probe = { x: bounds.x + bounds.width / 2, y: bounds.y + 18 };
+  return screen.getAllDisplays().some((display) => {
+    const area = display.workArea;
+    return (
+      probe.x >= area.x &&
+      probe.x <= area.x + area.width &&
+      probe.y >= area.y &&
+      probe.y <= area.y + area.height
+    );
+  });
+}
+
+function reloadPanelWindow(win: BrowserWindow): void {
+  if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+  panelRendererReady = false;
+  panelLastLoadAt = Date.now();
+  try {
+    win.webContents.reload();
+  } catch {
+    // The watchdog retries on its next tick.
+  }
+}
+
+function panelWatchdogTick(): void {
+  if (isQuitting) return;
+  const win = panelWindow;
+  if (!win || win.isDestroyed()) return;
+  if (!panelShouldStayVisible()) return;
+  if (!panelRendererReady) {
+    // A load that never reaches panel-ready (renderer crash, fail-load) must
+    // not leave the user with a permanently dead panel.
+    if (
+      !win.webContents.isDestroyed() &&
+      !win.webContents.isLoading() &&
+      Date.now() - panelLastLoadAt > 4000
+    ) {
+      reloadPanelWindow(win);
+    }
+    return;
+  }
+  if (!panelBoundsOnScreen(win.getBounds())) {
+    reclampPanelWindow();
+  }
+  if (!win.isVisible() || win.isMinimized()) {
+    showPanelWindow(win);
+  } else {
+    // No-op when still topmost; re-asserts WS_EX_TOPMOST when the shell demoted it.
+    win.setAlwaysOnTop(true, "floating");
+  }
+}
+
+function startPanelWatchdog(): void {
+  if (panelWatchdogTimer) return;
+  panelWatchdogTimer = setInterval(panelWatchdogTick, PANEL_WATCHDOG_MS);
+  panelWatchdogTimer.unref?.();
+}
+
+function stopPanelWatchdog(): void {
+  if (panelWatchdogTimer) {
+    clearInterval(panelWatchdogTimer);
+    panelWatchdogTimer = null;
+  }
+  if (panelUnresponsiveTimer) {
+    clearTimeout(panelUnresponsiveTimer);
+    panelUnresponsiveTimer = null;
+  }
+}
+
 function setPanelPreference(visible: boolean): ConfigUpdateResult {
   if (!host) return { ok: false, errors: ["Host not ready."] };
   const result = host.updateConfig({ general: { floatingPanel: visible === true } });
@@ -574,19 +666,99 @@ function createPanelWindow(): BrowserWindow {
       rendererErrors.push(`panel: ${info.message.slice(0, 400)}`);
     }
   });
+  // A stray close request (Alt+F4, taskbar "Close window", a shell-level
+  // close) used to flip floatingPanel off, which made the panel vanish until
+  // manually re-enabled. Only the explicit Gizle button or tray toggle changes
+  // the preference; any other close request is absorbed and the panel stays.
   win.on("close", (event) => {
     if (SMOKE || isQuitting) return;
     event.preventDefault();
-    const result = setPanelPreference(false);
-    if (!result.ok) win.hide();
+    if (panelShouldStayVisible()) {
+      if (!win.isVisible() || win.isMinimized()) showPanelWindow(win);
+      else win.setAlwaysOnTop(true, "floating");
+    }
   });
+  // If the window gets hidden while the preference is on (shell, display
+  // sleep, session lock), bring it back instead of letting it disappear.
+  win.on("hide", () => {
+    if (isQuitting || !panelShouldStayVisible()) return;
+    const timer = setTimeout(() => {
+      if (
+        !isQuitting &&
+        panelWindow === win &&
+        !win.isDestroyed() &&
+        panelShouldStayVisible() &&
+        panelRendererReady &&
+        !win.isVisible()
+      ) {
+        showPanelWindow(win);
+      }
+    }, 150);
+    timer.unref?.();
+  });
+  win.webContents.on("render-process-gone", (_event, details) => {
+    rendererErrors.push(`panel: renderer gone (${details.reason})`.slice(0, 400));
+    panelRendererReady = false;
+    if (isQuitting) return;
+    const timer = setTimeout(() => {
+      if (!isQuitting && panelWindow === win && !win.isDestroyed()) {
+        reloadPanelWindow(win);
+      }
+    }, 400);
+    timer.unref?.();
+  });
+  win.webContents.on("unresponsive", () => {
+    rendererErrors.push("panel: renderer unresponsive".slice(0, 400));
+    if (isQuitting) return;
+    if (panelUnresponsiveTimer) clearTimeout(panelUnresponsiveTimer);
+    panelUnresponsiveTimer = setTimeout(() => {
+      panelUnresponsiveTimer = null;
+      if (isQuitting || win.isDestroyed() || win.webContents.isDestroyed()) return;
+      try {
+        win.webContents.forcefullyCrashRenderer();
+      } catch {
+        // render-process-gone will trigger the reload.
+      }
+    }, 4000);
+    panelUnresponsiveTimer.unref?.();
+  });
+  win.webContents.on("responsive", () => {
+    if (panelUnresponsiveTimer) {
+      clearTimeout(panelUnresponsiveTimer);
+      panelUnresponsiveTimer = null;
+    }
+  });
+  win.webContents.on("did-finish-load", () => {
+    panelReloadAttempts = 0;
+  });
+  win.webContents.on(
+    "did-fail-load",
+    (_event, _errorCode, _errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame !== true || validatedURL !== PANEL_URL) return;
+      if (isQuitting) return;
+      panelRendererReady = false;
+      const delay = Math.min(5000, 400 * 2 ** panelReloadAttempts);
+      panelReloadAttempts = Math.min(5, panelReloadAttempts + 1);
+      const timer = setTimeout(() => {
+        if (!isQuitting && panelWindow === win && !win.isDestroyed()) {
+          reloadPanelWindow(win);
+        }
+      }, delay);
+      timer.unref?.();
+    },
+  );
   win.on("moved", emitPanelBounds);
   win.on("closed", () => {
     if (panelWindow === win) {
       panelWindow = null;
       panelRendererReady = false;
     }
+    if (panelUnresponsiveTimer) {
+      clearTimeout(panelUnresponsiveTimer);
+      panelUnresponsiveTimer = null;
+    }
   });
+  panelLastLoadAt = Date.now();
   void win.loadURL(PANEL_URL);
   return win;
 }
@@ -935,8 +1107,13 @@ function registerProtocol(): void {
         return new Response("Bad request", { status: 400 });
       }
       if (decoded.includes("\0")) return new Response("Bad request", { status: 400 });
-      const filePath = resolve(RENDERER_DIR, `.${decoded}`);
-      if (filePath !== RENDERER_DIR && !filePath.startsWith(RENDERER_DIR + sep)) {
+      const sharedPath = SHARED_RENDERER_MODULES.get(decoded);
+      const filePath = sharedPath ?? resolve(RENDERER_DIR, `.${decoded}`);
+      if (
+        sharedPath === undefined &&
+        filePath !== RENDERER_DIR &&
+        !filePath.startsWith(RENDERER_DIR + sep)
+      ) {
         return new Response("Forbidden", { status: 403 });
       }
       const mime = MIME[extname(filePath).toLowerCase()];
@@ -1181,6 +1358,65 @@ function registerIpc(): void {
       return false;
     }
   });
+  ipcMain.handle("skyfall:calibration-lock", async (event, active: unknown) => {
+    assertSender(event);
+    if (!host) return { ok: false, locked: false, message: "Host hazır değil." };
+    return await host.setCalibrationInputLock(active === true);
+  });
+  ipcMain.handle("skyfall:calibration-click", async (event, point: unknown) => {
+    assertSender(event);
+    const failure = (code: string, message: string) => ({ ok: false as const, code, message });
+    if (!host) return failure("host_not_ready", "Host hazır değil.");
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return failure("window_missing", "Ana pencere bulunamadı.");
+    if (
+      !point ||
+      typeof point !== "object" ||
+      typeof (point as { x?: unknown }).x !== "number" ||
+      typeof (point as { y?: unknown }).y !== "number"
+    ) {
+      return failure("invalid_point", "Kalibrasyon noktası geçersiz.");
+    }
+    const { x, y } = point as { x: number; y: number };
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) {
+      return failure("invalid_point", "Kalibrasyon noktası pencere dışında.");
+    }
+    if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
+    win.focus();
+    const bounds = win.getContentBounds();
+    const display = screen.getDisplayMatching(bounds);
+    const primary = screen.getPrimaryDisplay();
+    if (display.id !== primary.id) {
+      return failure(
+        "not_primary_display",
+        "Kalibrasyon için ana pencereyi birincil ekrana getirin.",
+      );
+    }
+    const scale = display.scaleFactor > 0 ? display.scaleFactor : 1;
+    const viewport = {
+      left: Math.round(bounds.x * scale),
+      top: Math.round(bounds.y * scale),
+      width: Math.round(bounds.width * scale),
+      height: Math.round(bounds.height * scale),
+    };
+    const expected = {
+      x: Math.round(viewport.left + x * viewport.width),
+      y: Math.round(viewport.top + y * viewport.height),
+    };
+    // The helper verifies the real OS foreground window before clicking, so
+    // hand it this window's native handle (Electron reports focus even when
+    // another app is actually in front).
+    const nativeHandle = win.getNativeWindowHandle();
+    const hwnd =
+      nativeHandle.length >= 8
+        ? nativeHandle.readBigUInt64LE(0)
+        : BigInt(nativeHandle.readUInt32LE(0));
+    const windowHandle = `0x${hwnd.toString(16).toUpperCase()}`;
+    const probe = await host.calibrateClick({ ...expected, windowHandle });
+    if (!probe.ok) return probe;
+    return { ...probe, viewport };
+  });
   ipcMain.handle("skyfall:run", (event, task: unknown) => {
     assertAnySender(event);
     return host?.run(task) ?? { accepted: false, code: "host_not_ready", message: "Host not ready." };
@@ -1384,7 +1620,6 @@ function createWindow(startMode: StartupWindowMode = "shown"): BrowserWindow {
       rendererErrors.push(info.message.slice(0, 400));
     }
   });
-
   win.once("ready-to-show", () => {
     if (SMOKE || startMode === "tray") return;
     win.show();
@@ -1901,6 +2136,14 @@ if (!gotLock) {
     screen.on("display-removed", handleOverlayDisplaysChanged);
     screen.on("display-metrics-changed", handleOverlayDisplaysChanged);
     screen.on("display-added", handleOverlayDisplaysChanged);
+    startPanelWatchdog();
+    const onPowerResume = (): void => {
+      if (!host) return;
+      syncPanelVisibility(host.getState());
+      panelWatchdogTick();
+    };
+    powerMonitor.on("resume", onPowerResume);
+    powerMonitor.on("unlock-screen", onPowerResume);
     // Populate the provider catalog from the local OpenCode install in the
     // background; startup never blocks on CLI discovery and smoke runs stay
     // hermetic against their temporary config.
@@ -1921,6 +2164,7 @@ if (!gotLock) {
 
   app.on("before-quit", () => {
     isQuitting = true;
+    stopPanelWatchdog();
     if (smokeTimer) clearTimeout(smokeTimer);
     try {
       globalShortcut.unregisterAll();

@@ -453,6 +453,52 @@ test("voice Gemini Live and spoken-reply fields have safe defaults and validate"
   assert.equal(tuned.voice.speakReplies, true);
   assert.equal(validateConfig(tuned).ok, true);
 
+  // Smart PC audio ducking defaults, coercion of older configs and bounds.
+  assert.deepEqual(base.voice.duck, {
+    enabled: true,
+    speaking: true,
+    listening: true,
+    level: 25,
+    threshold: 12,
+    restoreDelayMs: 1200,
+    fadeMs: 260,
+    cooldownMs: 4000,
+    quietReleaseMs: 4500,
+  });
+  const duckLegacy = coerceConfig({ voice: { enabled: true, speakReplies: true } });
+  assert.deepEqual(duckLegacy.voice.duck, base.voice.duck);
+  const duckTuned = mergeConfig(base, {
+    voice: {
+      duck: {
+        enabled: true,
+        speaking: false,
+        listening: true,
+        level: 1,
+        threshold: 100,
+        restoreDelayMs: 0,
+        fadeMs: 1500,
+        cooldownMs: 30000,
+        quietReleaseMs: 500,
+      },
+    },
+  });
+  assert.equal(duckTuned.voice.duck.speaking, false);
+  assert.equal(duckTuned.voice.duck.level, 1);
+  assert.equal(duckTuned.voice.duck.threshold, 100);
+  assert.equal(duckTuned.voice.duck.fadeMs, 1500);
+  assert.equal(validateConfig(duckTuned).ok, true);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { level: 0 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { level: 101 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { threshold: 0 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { threshold: 101 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { restoreDelayMs: 10001 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { fadeMs: 1501 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { cooldownMs: 30001 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { quietReleaseMs: 499 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { level: 12.5 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { enabled: "yes" } as never } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { duck: { extra: true } as never } }), ConfigError);
+
   assert.throws(() => mergeConfig(base, { voice: { liveBackend: "cloud" } as never }), ConfigError);
   assert.throws(() => mergeConfig(base, { voice: { geminiModel: 5 } as never }), ConfigError);
   assert.throws(() => mergeConfig(base, { voice: { geminiVoice: false } as never }), ConfigError);
@@ -468,6 +514,17 @@ test("mouse pointer settings default safely, validate bounds and coerce legacy c
     enabled: true,
     smoothMove: true,
     moveDurationMs: 180,
+    slowMode: false,
+    slowFactor: 3,
+    calibration: {
+      enabled: true,
+      scaleX: 1,
+      scaleY: 1,
+      offsetX: 0,
+      offsetY: 0,
+      screenWidth: 0,
+      screenHeight: 0,
+    },
     restoreCursor: true,
     guardUserDrag: true,
     takeoverDistancePx: 200,
@@ -482,6 +539,8 @@ test("mouse pointer settings default safely, validate bounds and coerce legacy c
       enabled: false,
       smoothMove: false,
       moveDurationMs: 20,
+      slowMode: true,
+      slowFactor: 10,
       restoreCursor: false,
       guardUserDrag: false,
       takeoverDistancePx: 2000,
@@ -490,6 +549,8 @@ test("mouse pointer settings default safely, validate bounds and coerce legacy c
   });
   assert.equal(tuned.mouse.enabled, false);
   assert.equal(tuned.mouse.moveDurationMs, 20);
+  assert.equal(tuned.mouse.slowMode, true);
+  assert.equal(tuned.mouse.slowFactor, 10);
   assert.equal(tuned.mouse.takeoverDistancePx, 2000);
   assert.equal(tuned.mouse.wheelRestMs, 0);
   assert.equal(validateConfig(tuned).ok, true);
@@ -501,8 +562,35 @@ test("mouse pointer settings default safely, validate bounds and coerce legacy c
   assert.throws(() => mergeConfig(base, { mouse: { wheelRestMs: -1 } }), ConfigError);
   assert.throws(() => mergeConfig(base, { mouse: { wheelRestMs: 2001 } }), ConfigError);
   assert.throws(() => mergeConfig(base, { mouse: { moveDurationMs: 180.5 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { slowFactor: 0 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { slowFactor: 11 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { slowFactor: 2.5 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { slowMode: "yes" } as never }), ConfigError);
   assert.throws(() => mergeConfig(base, { mouse: { enabled: "yes" } as never }), ConfigError);
   assert.throws(() => mergeConfig(base, { mouse: { unknown: true } as never }), ConfigError);
+
+  const calibrated = mergeConfig(base, {
+    mouse: {
+      calibration: {
+        enabled: true,
+        scaleX: 1.0125,
+        scaleY: 0.994,
+        offsetX: -12.5,
+        offsetY: 7.25,
+        screenWidth: 1920,
+        screenHeight: 1080,
+      },
+    },
+  });
+  assert.equal(calibrated.mouse.calibration.scaleX, 1.0125);
+  assert.equal(calibrated.mouse.calibration.screenWidth, 1920);
+  assert.equal(validateConfig(calibrated).ok, true);
+  assert.throws(() => mergeConfig(base, { mouse: { calibration: { scaleX: 0.89 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { calibration: { scaleX: 1.11 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { calibration: { offsetX: 121 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { calibration: { offsetY: -121 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { calibration: { screenWidth: 1.5 } } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { calibration: { enabled: "yes" } as never } }), ConfigError);
 });
 
 test("memory settings default safely, validate bounds and coerce legacy configs", () => {

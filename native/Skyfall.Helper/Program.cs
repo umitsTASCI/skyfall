@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows.Automation;
+using Microsoft.Win32;
 
 namespace Skyfall.Helper;
 
@@ -21,11 +22,18 @@ internal sealed class HelperException : Exception
 
 internal static class Program
 {
-    private const string Version = "0.4.0";
+    private const string Version = "0.7.0";
     private const int WH_KEYBOARD_LL = 13;
+    private const int WH_MOUSE_LL = 14;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_SYSKEYDOWN = 0x0104;
     private const int VK_ESCAPE = 0x1B;
+    // Every mouse event Skyfall injects carries this private dwExtraInfo tag.
+    // While the pointer lock is active the low-level mouse hook swallows every
+    // untagged event, so the user's physical mouse cannot fight Skyfall's
+    // pointer; tagged input from this helper still passes through. Keyboard
+    // input (including the Esc x2 kill switch) is never blocked.
+    private const uint SkyfallInputTag = 0x534B5946; // "SKYF"
 
     private static readonly object OutLock = new();
     private static readonly object KillLock = new();
@@ -37,6 +45,10 @@ internal static class Program
     private static bool _hookActive;
     private static IntPtr _hookHandle = IntPtr.Zero;
     private static LowLevelKeyboardProc? _hookDelegate;
+    private static bool _mouseHookActive;
+    private static IntPtr _mouseHookHandle = IntPtr.Zero;
+    private static LowLevelMouseProc? _mouseHookDelegate;
+    private static bool _pointerLocked;
     private static bool _dryRun;
     private static bool _jpegCodecMissing;
     private static bool _noDxgi;
@@ -89,6 +101,12 @@ internal static class Program
             }
         }
 
+        // Consume the process's first ShowWindow call on the console window.
+        // Windows overrides a process's first ShowWindow with the launching
+        // STARTUPINFO show state (SW_HIDE when spawned from a background
+        // client), which would otherwise hide the very window we focus.
+        IntPtr consoleWindow = GetConsoleWindow();
+        if (consoleWindow != IntPtr.Zero) ShowWindow(consoleWindow, SW_HIDE);
         TryEnableDpiAwareness();
         if (!noHook) StartKeyboardHook();
         if (!_dryRun)
@@ -97,9 +115,12 @@ internal static class Program
             // system cursor; reload the user's cursor scheme on every real
             // startup so a hidden cursor can never outlive the helper.
             try { SystemParametersInfoW(SPI_SETCURSORS, 0, IntPtr.Zero, 0); } catch { }
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreSystemCursorsOnExit();
-            AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreSystemCursorsOnExit();
-            Console.CancelKeyPress += (_, _) => RestoreSystemCursorsOnExit();
+            // Same crash-safety for the render volume: if a previous helper
+            // died mid-duck, restore the user's volume before serving commands.
+            SystemAudio.RecoverStaleDuck();
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreProcessStateOnExit();
+            AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreProcessStateOnExit();
+            Console.CancelKeyPress += (_, _) => RestoreProcessStateOnExit();
         }
 
         WriteJson(new
@@ -205,8 +226,8 @@ internal static class Program
             }
         }
         // Normal stdin close (app quit / dispose): always put the user's
-        // system cursors back before the process exits.
-        RestoreSystemCursorsOnExit();
+        // system cursors and render volume back before the process exits.
+        RestoreProcessStateOnExit();
         return 0;
     }
 
@@ -226,13 +247,26 @@ internal static class Program
                     version = Version,
                     dryRun = _dryRun,
                     hookActive = Volatile.Read(ref _hookActive),
+                    mouseHookActive = Volatile.Read(ref _mouseHookActive),
+                    pointerLocked = Volatile.Read(ref _pointerLocked),
                     armed = IsArmed(),
                 };
             case "arm":
                 SetArmed(true);
                 return new { armed = true };
             case "status":
-                return new { armed = IsArmed(), hookActive = Volatile.Read(ref _hookActive), dryRun = _dryRun };
+                return new
+                {
+                    armed = IsArmed(),
+                    hookActive = Volatile.Read(ref _hookActive),
+                    mouseHookActive = Volatile.Read(ref _mouseHookActive),
+                    pointerLocked = Volatile.Read(ref _pointerLocked),
+                    dryRun = _dryRun,
+                };
+            case "pointer_lock":
+                return PointerLock();
+            case "pointer_unlock":
+                return PointerUnlock();
             case "input":
                 return await Task.Run(() => PerformInput(payload));
             case "pointer_state":
@@ -251,6 +285,17 @@ internal static class Program
                 return await Task.Run(() => CursorHide());
             case "cursor_restore":
                 return await Task.Run(() => CursorRestore());
+            case "audio_status":
+                return await Task.Run(() => SystemAudio.Status(_dryRun));
+            case "audio_duck":
+                return await Task.Run(() => SystemAudio.Duck(
+                    OptionalNumber(payload, "factor", 0.25),
+                    (int)OptionalNumber(payload, "fadeMs", 220),
+                    _dryRun));
+            case "audio_restore":
+                return await Task.Run(() => SystemAudio.Restore(
+                    (int)OptionalNumber(payload, "fadeMs", 260),
+                    _dryRun));
             case "capture":
                 return CapturePayload(payload);
             case "bench_capture":
@@ -347,6 +392,7 @@ internal static class Program
     // ---------- Kill switch ----------
 
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+    private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
 
     private static bool IsArmed()
     {
@@ -359,6 +405,9 @@ internal static class Program
         {
             _armed = armed;
             _escapeCount = 0;
+            // A disarmed helper (kill switch tripped) must never keep the
+            // user's mouse locked.
+            if (!armed) Volatile.Write(ref _pointerLocked, false);
         }
     }
 
@@ -376,6 +425,19 @@ internal static class Program
                     return;
                 }
                 Volatile.Write(ref _hookActive, true);
+                // The mouse lock shares this hook thread's message pump. A
+                // failure to install it only disables the pointer lock; the
+                // kill switch stays active.
+                try
+                {
+                    _mouseHookDelegate = MouseHookCallback;
+                    _mouseHookHandle = SetWindowsHookExW(WH_MOUSE_LL, _mouseHookDelegate, GetModuleHandleW(null), 0);
+                    Volatile.Write(ref _mouseHookActive, _mouseHookHandle != IntPtr.Zero);
+                }
+                catch
+                {
+                    Volatile.Write(ref _mouseHookActive, false);
+                }
                 while (GetMessageW(out MSG msg, IntPtr.Zero, 0, 0) > 0)
                 {
                     TranslateMessage(ref msg);
@@ -385,6 +447,7 @@ internal static class Program
             catch
             {
                 Volatile.Write(ref _hookActive, false);
+                Volatile.Write(ref _mouseHookActive, false);
             }
         })
         {
@@ -411,6 +474,9 @@ internal static class Program
                         if (_armed)
                         {
                             _armed = false;
+                            // Release the pointer lock before the host even
+                            // hears about the kill switch.
+                            Volatile.Write(ref _pointerLocked, false);
                             _ = Task.Run(() => WriteEvent("kill_switch"));
                         }
                     }
@@ -423,6 +489,49 @@ internal static class Program
             }
         }
         return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+    }
+
+    private static IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && Volatile.Read(ref _pointerLocked))
+        {
+            MSLLHOOKSTRUCT info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            // Swallow every physical / untagged mouse event (move, buttons,
+            // wheel) while Skyfall owns the pointer. Only Skyfall's own tagged
+            // SendInput events reach the desktop.
+            if (info.dwExtraInfo != (IntPtr)SkyfallInputTag) return (IntPtr)1;
+        }
+        return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+    }
+
+    private static object PointerLock()
+    {
+        if (_dryRun) return new { locked = false, dryRun = true, mouseHookActive = Volatile.Read(ref _mouseHookActive) };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before locking the pointer.");
+        if (!Volatile.Read(ref _mouseHookActive))
+            throw new HelperException("mouse_hook_unavailable", "Mouse lock hook is not active.");
+        lock (KillLock)
+        {
+            if (!_armed)
+                throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before locking the pointer.");
+            Volatile.Write(ref _pointerLocked, true);
+        }
+        return new { locked = true, dryRun = false, mouseHookActive = true };
+    }
+
+    private static object PointerUnlock()
+    {
+        // Unlocking must always succeed — even after the kill switch tripped,
+        // while disarmed, or in dry-run mode — so the user can never be left
+        // with a frozen mouse.
+        Volatile.Write(ref _pointerLocked, false);
+        return new
+        {
+            locked = false,
+            dryRun = _dryRun,
+            mouseHookActive = Volatile.Read(ref _mouseHookActive),
+        };
     }
 
     // ---------- Skyfall Pointer (physical pixel primitives) ----------
@@ -463,6 +572,8 @@ internal static class Program
             primary = primaryRect,
             @virtual = virtualRect,
             buttons = PointerButtonsState(),
+            pointerLocked = Volatile.Read(ref _pointerLocked),
+            mouseHookActive = Volatile.Read(ref _mouseHookActive),
             dryRun = _dryRun,
         };
     }
@@ -647,6 +758,14 @@ internal static class Program
             _systemCursorHidden = false;
             return new { restored = ok, active = false, wasHidden, dryRun = false };
         }
+    }
+
+    private static void RestoreProcessStateOnExit()
+    {
+        // Never leave the user's mouse swallowed if this helper is exiting.
+        Volatile.Write(ref _pointerLocked, false);
+        RestoreSystemCursorsOnExit();
+        SystemAudio.RestoreOnExit();
     }
 
     private static void RestoreSystemCursorsOnExit()
@@ -972,13 +1091,29 @@ internal static class Program
         return new INPUT
         {
             type = INPUT_MOUSE,
-            u = new INPUTUNION { mi = new MOUSEINPUT { dx = ax, dy = ay, dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE } },
+            u = new INPUTUNION
+            {
+                mi = new MOUSEINPUT
+                {
+                    dx = ax,
+                    dy = ay,
+                    dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    dwExtraInfo = (IntPtr)SkyfallInputTag,
+                },
+            },
         };
     }
 
     private static INPUT MouseButton(uint flag)
     {
-        return new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = new MOUSEINPUT { dwFlags = flag } } };
+        return new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new INPUTUNION
+            {
+                mi = new MOUSEINPUT { dwFlags = flag, dwExtraInfo = (IntPtr)SkyfallInputTag },
+            },
+        };
     }
 
     private static INPUT MouseWheel(int delta, bool horizontal = false)
@@ -992,19 +1127,31 @@ internal static class Program
                 {
                     mouseData = unchecked((uint)delta),
                     dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL,
+                    dwExtraInfo = (IntPtr)SkyfallInputTag,
                 },
             },
         };
     }
 
+    private static readonly HashSet<ushort> ExtendedKeys = new()
+    {
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E, 0x90, 0xA3, 0xA5,
+    };
+
     private static INPUT KeyInput(ushort vk, bool down)
     {
+        // Physical scan codes make SendInput work in apps that ignore virtual
+        // keys (games, DirectInput, some Electron/WPF controls). Extended keys
+        // (arrows, navigation, right Alt/Ctrl...) need the E0 flag as well.
+        uint scan = MapVirtualKeyW(vk, 0);
+        uint flags = down ? 0u : KEYEVENTF_KEYUP;
+        if (ExtendedKeys.Contains(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
         return new INPUT
         {
             type = INPUT_KEYBOARD,
             u = new INPUTUNION
             {
-                ki = new KEYBDINPUT { wVk = vk, dwFlags = down ? 0u : KEYEVENTF_KEYUP },
+                ki = new KEYBDINPUT { wVk = vk, wScan = (ushort)(scan & 0xFF), dwFlags = flags },
             },
         };
     }
@@ -1371,15 +1518,120 @@ internal static class Program
 
     private static string WindowHandleHex(IntPtr hwnd) => "0x" + hwnd.ToInt64().ToString("X");
 
+    private static bool IsForegroundWindow(IntPtr target)
+    {
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return false;
+        if (foreground == target) return true;
+        IntPtr fgRoot = GetAncestor(foreground, GA_ROOT);
+        IntPtr targetRoot = GetAncestor(target, GA_ROOT);
+        return fgRoot != IntPtr.Zero && fgRoot == targetRoot;
+    }
+
+    private static bool WaitForForeground(IntPtr target, int timeoutMs)
+    {
+        long deadline = Environment.TickCount64 + timeoutMs;
+        do
+        {
+            if (IsForegroundWindow(target)) return true;
+            Thread.Sleep(15);
+        } while (Environment.TickCount64 < deadline);
+        return IsForegroundWindow(target);
+    }
+
+    // Windows' foreground lock rejects a plain SetForegroundWindow from a
+    // background process, which left the target window behind and sent every
+    // following key/click to the wrong app. Try the layered techniques Windows
+    // itself uses and verify the real foreground changed before reporting it.
+    // SetWindowPos with SWP_SHOWWINDOW is not subject to the STARTUPINFO
+    // first-ShowWindow override, so a target can never be hidden by accident.
+    private static void EnsureVisible(IntPtr target)
+    {
+        SetWindowPos(target, IntPtr.Zero, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    private static bool BringToForeground(IntPtr target)
+    {
+        if (target == IntPtr.Zero || !IsWindow(target)) return false;
+        if (IsForegroundWindow(target))
+        {
+            EnsureVisible(target);
+            return true;
+        }
+
+        // Only restore when minimized: SW_RESTORE on a maximized window would
+        // un-maximize it and shift every coordinate the agent just measured.
+        if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+        EnsureVisible(target);
+
+        SetForegroundWindow(target);
+        if (WaitForForeground(target, 70)) return true;
+
+        uint currentThread = GetCurrentThreadId();
+        IntPtr foreground = GetForegroundWindow();
+        uint ignored;
+        uint foregroundThread = foreground != IntPtr.Zero ? GetWindowThreadProcessId(foreground, out ignored) : 0;
+        uint targetThread = GetWindowThreadProcessId(target, out ignored);
+        bool attachedFg = foregroundThread != 0 && foregroundThread != currentThread &&
+            AttachThreadInput(currentThread, foregroundThread, true);
+        bool attachedTarget = targetThread != 0 && targetThread != currentThread && targetThread != foregroundThread &&
+            AttachThreadInput(currentThread, targetThread, true);
+        try
+        {
+            EnsureVisible(target);
+            BringWindowToTop(target);
+            SetForegroundWindow(target);
+            try { SetFocus(target); } catch { /* different input queue is fine */ }
+        }
+        finally
+        {
+            if (attachedTarget) AttachThreadInput(currentThread, targetThread, false);
+            if (attachedFg) AttachThreadInput(currentThread, foregroundThread, false);
+        }
+        if (WaitForForeground(target, 90)) return true;
+
+        // An Alt tap unlocks SetForegroundWindow on most shells.
+        try
+        {
+            RawSend(new[] { KeyInput(0x12, true), KeyInput(0x12, false) });
+        }
+        catch
+        {
+            // Best effort; the next fallback still runs.
+        }
+        SetForegroundWindow(target);
+        if (WaitForForeground(target, 110)) return true;
+
+        try
+        {
+            EnsureVisible(target);
+            BringWindowToTop(target);
+            SwitchToThisWindow(target, true);
+        }
+        catch
+        {
+            // Best effort.
+        }
+        return WaitForForeground(target, 150);
+    }
+
     private static object FocusWindow(JsonElement payload)
     {
         (IntPtr target, string title) = ResolveWindowTarget(payload, "focus_window");
         if (_dryRun)
             return new { focused = false, dryRun = true, handle = WindowHandleHex(target), title };
-        ShowWindow(target, SW_RESTORE);
-        bool focused = SetForegroundWindow(target);
-        if (!focused) BringWindowToTop(target);
-        return new { focused, handle = WindowHandleHex(target), title };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before focusing windows.");
+        bool focused = BringToForeground(target);
+        IntPtr active = GetForegroundWindow();
+        return new
+        {
+            focused,
+            handle = WindowHandleHex(target),
+            title,
+            activeWindow = active != IntPtr.Zero ? ForegroundTitle(active) : string.Empty,
+        };
     }
 
     private static object WindowControl(JsonElement payload)
@@ -1396,21 +1648,19 @@ internal static class Program
         switch (op)
         {
             case "minimize":
-                performed = ShowWindow(target, SW_MINIMIZE);
+                performed = ShowWindowAsync(target, SW_MINIMIZE);
                 break;
             case "maximize":
-                performed = ShowWindow(target, SW_MAXIMIZE);
+                performed = ShowWindowAsync(target, SW_MAXIMIZE);
                 break;
             case "restore":
-                performed = ShowWindow(target, SW_RESTORE);
+                performed = ShowWindowAsync(target, SW_RESTORE);
                 break;
             case "close":
                 performed = PostMessageW(target, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                 break;
             default:
-                ShowWindow(target, SW_RESTORE);
-                performed = SetForegroundWindow(target);
-                if (!performed) BringWindowToTop(target);
+                performed = BringToForeground(target);
                 break;
         }
         return new { performed = true, requested = performed, dryRun = false, op, handle = WindowHandleHex(target), title };
@@ -1436,6 +1686,431 @@ internal static class Program
         return new { windows, activeWindow = activeTitle, count = windows.Count };
     }
 
+    // ---------- App / URL launch resolution ----------
+
+    private sealed record AppTarget(string Command, string? Arguments = null, string? FallbackCommand = null);
+
+    private static readonly Dictionary<string, string> SiteAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["youtube"] = "https://www.youtube.com",
+        ["youtube music"] = "https://music.youtube.com",
+        ["youtube muzik"] = "https://music.youtube.com",
+        ["google"] = "https://www.google.com",
+        ["gmail"] = "https://mail.google.com",
+        ["google drive"] = "https://drive.google.com",
+        ["drive"] = "https://drive.google.com",
+        ["google docs"] = "https://docs.google.com",
+        ["docs"] = "https://docs.google.com",
+        ["google sheets"] = "https://docs.google.com/spreadsheets",
+        ["sheets"] = "https://docs.google.com/spreadsheets",
+        ["google maps"] = "https://maps.google.com",
+        ["maps"] = "https://maps.google.com",
+        ["harita"] = "https://maps.google.com",
+        ["haritalar"] = "https://maps.google.com",
+        ["google translate"] = "https://translate.google.com",
+        ["translate"] = "https://translate.google.com",
+        ["ceviri"] = "https://translate.google.com",
+        ["gemini"] = "https://gemini.google.com",
+        ["chatgpt"] = "https://chatgpt.com",
+        ["claude"] = "https://claude.ai",
+        ["whatsapp"] = "https://web.whatsapp.com",
+        ["whatsapp web"] = "https://web.whatsapp.com",
+        ["instagram"] = "https://www.instagram.com",
+        ["twitter"] = "https://x.com",
+        ["x"] = "https://x.com",
+        ["facebook"] = "https://www.facebook.com",
+        ["github"] = "https://github.com",
+        ["spotify"] = "https://open.spotify.com",
+        ["netflix"] = "https://www.netflix.com",
+        ["twitch"] = "https://www.twitch.tv",
+        ["reddit"] = "https://www.reddit.com",
+        ["linkedin"] = "https://www.linkedin.com",
+        ["trendyol"] = "https://www.trendyol.com",
+        ["hepsiburada"] = "https://www.hepsiburada.com",
+        ["amazon"] = "https://www.amazon.com.tr",
+        ["yemeksepeti"] = "https://www.yemeksepeti.com",
+        ["getir"] = "https://getir.com",
+        ["tiktok"] = "https://www.tiktok.com",
+        ["pinterest"] = "https://www.pinterest.com",
+        ["discord"] = "https://discord.com/app",
+        ["telegram"] = "https://web.telegram.org",
+        ["eksisozluk"] = "https://eksisozluk.com",
+        ["opencode"] = "https://opencode.ai",
+        ["openchamber"] = "https://openchamber.dev",
+    };
+
+    private static readonly Dictionary<string, AppTarget> KnownApps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["notepad"] = new("notepad.exe"),
+        ["not defteri"] = new("notepad.exe"),
+        ["notepad++"] = new("notepad++.exe"),
+        ["calculator"] = new("calc.exe"),
+        ["calc"] = new("calc.exe"),
+        ["hesap makinesi"] = new("calc.exe"),
+        ["hesap"] = new("calc.exe"),
+        ["paint"] = new("mspaint.exe"),
+        ["boya"] = new("mspaint.exe"),
+        ["cmd"] = new("cmd.exe"),
+        ["command prompt"] = new("cmd.exe"),
+        ["komut istemi"] = new("cmd.exe"),
+        ["komut satiri"] = new("cmd.exe"),
+        ["powershell"] = new("powershell.exe"),
+        ["windows powershell"] = new("powershell.exe"),
+        ["terminal"] = new("wt.exe", null, "powershell.exe"),
+        ["windows terminal"] = new("wt.exe", null, "powershell.exe"),
+        ["explorer"] = new("explorer.exe"),
+        ["file explorer"] = new("explorer.exe"),
+        ["dosya gezgini"] = new("explorer.exe"),
+        ["gezgin"] = new("explorer.exe"),
+        ["settings"] = new("ms-settings:"),
+        ["ayarlar"] = new("ms-settings:"),
+        ["windows ayarlari"] = new("ms-settings:"),
+        ["control panel"] = new("control.exe"),
+        ["control"] = new("control.exe"),
+        ["denetim masasi"] = new("control.exe"),
+        ["task manager"] = new("taskmgr.exe"),
+        ["taskmgr"] = new("taskmgr.exe"),
+        ["gorev yoneticisi"] = new("taskmgr.exe"),
+        ["snipping tool"] = new("snippingtool.exe"),
+        ["snippingtool"] = new("snippingtool.exe"),
+        ["ekran alintisi"] = new("snippingtool.exe"),
+        ["ekran alintisi araci"] = new("snippingtool.exe"),
+        ["registry editor"] = new("regedit.exe"),
+        ["regedit"] = new("regedit.exe"),
+        ["kayit defteri"] = new("regedit.exe"),
+        ["system information"] = new("msinfo32.exe"),
+        ["sistem bilgisi"] = new("msinfo32.exe"),
+        ["device manager"] = new("devmgmt.msc"),
+        ["aygit yoneticisi"] = new("devmgmt.msc"),
+        ["disk management"] = new("diskmgmt.msc"),
+        ["disk yonetimi"] = new("diskmgmt.msc"),
+        ["services"] = new("services.msc"),
+        ["hizmetler"] = new("services.msc"),
+        ["event viewer"] = new("eventvwr.msc"),
+        ["olay goruntuleyici"] = new("eventvwr.msc"),
+        ["character map"] = new("charmap.exe"),
+        ["karakter eslemesi"] = new("charmap.exe"),
+        ["on-screen keyboard"] = new("osk.exe"),
+        ["osk"] = new("osk.exe"),
+        ["ekran klavyesi"] = new("osk.exe"),
+        ["remote desktop"] = new("mstsc.exe"),
+        ["uzak masaustu"] = new("mstsc.exe"),
+        ["chrome"] = new("chrome.exe"),
+        ["google chrome"] = new("chrome.exe"),
+        ["edge"] = new("msedge.exe"),
+        ["microsoft edge"] = new("msedge.exe"),
+        ["firefox"] = new("firefox.exe"),
+        ["brave"] = new("brave.exe"),
+        ["word"] = new("winword.exe"),
+        ["excel"] = new("excel.exe"),
+        ["powerpoint"] = new("powerpnt.exe"),
+        ["outlook"] = new("outlook.exe"),
+        ["camera"] = new("microsoft.windows.camera:"),
+        ["kamera"] = new("microsoft.windows.camera:"),
+        ["photos"] = new("ms-photos:"),
+        ["fotograflar"] = new("ms-photos:"),
+        ["microsoft store"] = new("ms-windows-store:"),
+        ["store"] = new("ms-windows-store:"),
+        ["magaza"] = new("ms-windows-store:"),
+        ["clock"] = new("ms-clock:"),
+        ["alarm"] = new("ms-clock:"),
+        ["saat"] = new("ms-clock:"),
+        ["alarmlar"] = new("ms-clock:"),
+        ["todo"] = new("ms-todo:"),
+        ["yapilacaklar"] = new("ms-todo:"),
+        ["your phone"] = new("ms-yourphone:"),
+        ["telefonum"] = new("ms-yourphone:"),
+    };
+
+    private static readonly HashSet<string> FileLikeExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "pdf", "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "png", "jpg", "jpeg", "gif",
+        "webp", "bmp", "svg", "mp3", "mp4", "wav", "mkv", "avi", "mov", "zip", "rar", "7z",
+        "csv", "json", "xml", "md", "log", "exe", "msi", "lnk", "bat", "cmd", "ps1", "js", "ts",
+        "html", "htm", "css",
+    };
+
+    private static readonly HashSet<string> KnownUriSchemes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "http", "https", "ftp", "ftps", "file", "mailto", "tel", "shell", "ms-settings",
+        "ms-windows-store", "ms-photos", "ms-clock", "ms-calculator", "ms-todo", "ms-yourphone",
+        "ms-callrecording", "microsoft.windows.camera", "steam", "spotify", "whatsapp", "tg",
+    };
+
+    // Folds Turkish diacritics, case and whitespace and strips a trailing
+    // possessive suffix ("youtube'u" -> "youtube") for alias lookups.
+    private static string FoldLookupKey(string raw)
+    {
+        StringBuilder sb = new(raw.Length);
+        foreach (char original in raw.Trim().Trim('"', '\'', '“', '”'))
+        {
+            char lower;
+            switch (original)
+            {
+                case 'İ': case 'I': case 'ı': case 'i': lower = 'i'; break;
+                case 'Ç': case 'ç': lower = 'c'; break;
+                case 'Ğ': case 'ğ': lower = 'g'; break;
+                case 'Ö': case 'ö': lower = 'o'; break;
+                case 'Ş': case 'ş': lower = 's'; break;
+                case 'Ü': case 'ü': lower = 'u'; break;
+                default: lower = char.ToLowerInvariant(original); break;
+            }
+            if (char.IsWhiteSpace(lower))
+            {
+                if (sb.Length > 0 && sb[^1] != ' ') sb.Append(' ');
+            }
+            else if (lower != '\'' && lower != '’')
+            {
+                sb.Append(lower);
+            }
+        }
+        return sb.ToString().Trim();
+    }
+
+    private static bool HasKnownScheme(string value)
+    {
+        int colon = value.IndexOf(':');
+        if (colon <= 0) return false;
+        return KnownUriSchemes.Contains(value[..colon]);
+    }
+
+    private static bool LooksLikeDomain(string value)
+    {
+        if (value.Length == 0 || value.Any(char.IsWhiteSpace)) return false;
+        string candidate = value;
+        int slash = candidate.IndexOf('/');
+        if (slash >= 0) candidate = candidate[..slash];
+        int colon = candidate.IndexOf(':');
+        if (colon >= 0) candidate = candidate[..colon];
+        string[] parts = candidate.Split('.');
+        if (parts.Length < 2) return false;
+        string tld = parts[^1];
+        if (tld.Length < 2 || tld.Length > 24 || !tld.All(char.IsLetter)) return false;
+        if (FileLikeExtensions.Contains(tld)) return false;
+        return parts.All(part => part.Length > 0 && part.All(c => char.IsLetterOrDigit(c) || c == '-'));
+    }
+
+    private static string NormalizeOpenTarget(string target)
+    {
+        string trimmed = target.Trim();
+        string folded = FoldLookupKey(trimmed);
+        if (SiteAliases.TryGetValue(folded, out string? aliasUrl)) return aliasUrl;
+        if (trimmed.StartsWith("//", StringComparison.Ordinal)) return "https:" + trimmed;
+        if (HasKnownScheme(trimmed)) return trimmed;
+        if (trimmed.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) return "https://" + trimmed;
+        if (trimmed.StartsWith("localhost", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("127.0.0.1", StringComparison.Ordinal))
+            return "http://" + trimmed;
+        if (LooksLikeDomain(trimmed)) return "https://" + trimmed;
+        return trimmed;
+    }
+
+    private static bool TryStartCommand(string fileName, string? arguments, out Process? process)
+    {
+        process = null;
+        try
+        {
+            ProcessStartInfo info = new()
+            {
+                FileName = fileName,
+                UseShellExecute = true,
+                WindowStyle = ProcessWindowStyle.Normal,
+            };
+            if (!string.IsNullOrEmpty(arguments)) info.Arguments = arguments;
+            process = Process.Start(info);
+            return true;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static string? FindAppPath(string foldedName)
+    {
+        string[] names = foldedName.EndsWith(".exe", StringComparison.Ordinal)
+            ? new[] { foldedName }
+            : new[] { foldedName + ".exe", foldedName };
+        string[] roots =
+        {
+            @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\",
+            @"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\",
+            @"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\",
+        };
+        foreach (string name in names)
+        {
+            foreach (string root in roots)
+            {
+                try
+                {
+                    string? value = Registry.GetValue(root + name, string.Empty, null) as string;
+                    if (string.IsNullOrWhiteSpace(value)) continue;
+                    string path = value.Trim().Trim('"');
+                    if (File.Exists(path)) return path;
+                }
+                catch
+                {
+                    // Missing key or denied hive: continue searching.
+                }
+            }
+        }
+        return null;
+    }
+
+    private static string? FindOnPath(string name)
+    {
+        string exeName = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe";
+        string pathVariable = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (string rawDir in pathVariable.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                string dir = rawDir.Trim().Trim('"');
+                if (dir.Length == 0) continue;
+                string full = Path.Combine(dir, exeName);
+                if (File.Exists(full)) return full;
+                string exact = Path.Combine(dir, name);
+                if (File.Exists(exact)) return exact;
+            }
+            catch
+            {
+                // Invalid PATH entry.
+            }
+        }
+        string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        foreach (string sub in new[] { "System32", "SysWOW64", "" })
+        {
+            try
+            {
+                string full = sub.Length == 0
+                    ? Path.Combine(windowsDir, exeName)
+                    : Path.Combine(windowsDir, sub, exeName);
+                if (File.Exists(full)) return full;
+            }
+            catch
+            {
+                // Ignore.
+            }
+        }
+        return null;
+    }
+
+    private static string? FindStartMenuShortcut(string foldedName)
+    {
+        if (foldedName.Length == 0) return null;
+        string[] roots =
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu),
+            Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
+        };
+        string? partial = null;
+        foreach (string root in roots)
+        {
+            if (string.IsNullOrEmpty(root)) continue;
+            string programs = Path.Combine(root, "Programs");
+            if (!Directory.Exists(programs)) continue;
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(programs, "*", SearchOption.AllDirectories))
+                {
+                    string extension = Path.GetExtension(file).ToLowerInvariant();
+                    if (extension != ".lnk" && extension != ".url" && extension != ".appref-ms") continue;
+                    string baseName = FoldLookupKey(Path.GetFileNameWithoutExtension(file));
+                    if (baseName == foldedName) return file;
+                    if (partial == null && baseName.StartsWith(foldedName + " ", StringComparison.Ordinal))
+                        partial = file;
+                    else if (partial == null && foldedName.Length >= 4 &&
+                        baseName.Contains(foldedName, StringComparison.Ordinal))
+                        partial = file;
+                }
+            }
+            catch
+            {
+                // Unreadable Start Menu entry: continue with other roots.
+            }
+        }
+        return partial;
+    }
+
+    private static HashSet<long> SnapshotTopLevelWindows()
+    {
+        HashSet<long> handles = new();
+        EnumWindows((hWnd, _) =>
+        {
+            handles.Add(hWnd.ToInt64());
+            return true;
+        }, IntPtr.Zero);
+        return handles;
+    }
+
+    private static IntPtr FindNewTopLevelWindow(HashSet<long> before, int preferredPid)
+    {
+        IntPtr preferred = IntPtr.Zero;
+        IntPtr any = IntPtr.Zero;
+        uint ownPid = (uint)Environment.ProcessId;
+        EnumWindows((hWnd, _) =>
+        {
+            if (before.Contains(hWnd.ToInt64())) return true;
+            if (!IsWindowVisible(hWnd)) return true;
+            long exStyle = GetWindowLongPtrW(hWnd, GWL_EXSTYLE).ToInt64();
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+            string title = ForegroundTitle(hWnd);
+            if (string.IsNullOrWhiteSpace(title)) return true;
+            uint ignored;
+            GetWindowThreadProcessId(hWnd, out ignored);
+            uint pid = ignored;
+            if (pid == ownPid) return true;
+            if (preferredPid > 0 && pid == (uint)preferredPid)
+            {
+                preferred = hWnd;
+                return false;
+            }
+            if (any == IntPtr.Zero) any = hWnd;
+            return true;
+        }, IntPtr.Zero);
+        return preferred != IntPtr.Zero ? preferred : any;
+    }
+
+    // Windows' foreground lock can also keep a freshly launched app behind the
+    // current window. Wait briefly for a new top-level window (or a foreground
+    // change made by the shell) and raise it so keyboard input reaches it.
+    private static bool ActivateLaunchedWindow(
+        Process? process,
+        HashSet<long> windowsBefore,
+        IntPtr foregroundBefore,
+        int timeoutMs = 1400)
+    {
+        int pid = 0;
+        try { pid = process?.Id ?? 0; } catch { /* exited */ }
+        uint ownPid = (uint)Environment.ProcessId;
+        long deadline = Environment.TickCount64 + timeoutMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            IntPtr foreground = GetForegroundWindow();
+            if (foreground != IntPtr.Zero && foreground != foregroundBefore)
+            {
+                uint ignored;
+                GetWindowThreadProcessId(foreground, out ignored);
+                if (ignored != ownPid) return true;
+            }
+            IntPtr candidate = FindNewTopLevelWindow(windowsBefore, pid);
+            if (candidate != IntPtr.Zero && BringToForeground(candidate)) return true;
+            Thread.Sleep(45);
+        }
+        return GetForegroundWindow() != IntPtr.Zero && GetForegroundWindow() != foregroundBefore;
+    }
+
+    private static Process? StartUrlOrThrow(string url)
+    {
+        if (!TryStartCommand(url, null, out Process? process))
+            throw new HelperException("open_failed", $"Hedef açılamadı: {url}");
+        return process;
+    }
+
     private static object OpenTarget(JsonElement payload)
     {
         string target = RequiredString(payload, "target").Trim();
@@ -1444,28 +2119,175 @@ internal static class Program
         if (_dryRun) return new { opened = false, dryRun = true };
         if (!IsArmed())
             throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before opening targets.");
-        Process? process = Process.Start(new ProcessStartInfo
+
+        string resolved = NormalizeOpenTarget(target);
+        bool isUrl = HasKnownScheme(resolved) ||
+            resolved.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            resolved.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            LooksLikeDomain(resolved);
+        string folded = FoldLookupKey(target);
+
+        // The planner also uses `open` for apps; route those through the same
+        // friendly-name resolver as launch_app instead of shell-searching.
+        if (!isUrl && !File.Exists(target) && KnownApps.TryGetValue(folded, out AppTarget? app))
+            return LaunchResolvedApp(app, folded, target);
+
+        HashSet<long> before = SnapshotTopLevelWindows();
+        IntPtr foregroundBefore = GetForegroundWindow();
+        IntPtr consoleBefore = IntPtr.Zero;
+        Process? process;
+        if (isUrl)
         {
-            FileName = target,
-            UseShellExecute = true,
-        });
-        return new { opened = process != null, pid = process?.Id };
+            process = StartUrlOrThrow(resolved);
+        }
+        else if (!TryStartCommand(resolved, null, out process))
+        {
+            LaunchAppByName(folded, target, out process, out string resolvedApp);
+            resolved = resolvedApp;
+        }
+        bool focused = ActivateLaunchedWindow(process, before, foregroundBefore, isUrl ? 900 : 1400);
+        return new
+        {
+            opened = true,
+            pid = process?.Id,
+            resolved,
+            focused,
+        };
+    }
+
+    private static void LaunchAppByName(
+        string folded,
+        string rawName,
+        out Process? process,
+        out string resolved)
+    {
+        // 1) Site aliases and domains/URLs open a browser tab.
+        if (SiteAliases.TryGetValue(folded, out string? siteUrl))
+        {
+            resolved = siteUrl;
+            process = StartUrlOrThrow(siteUrl);
+            return;
+        }
+        string normalized = NormalizeOpenTarget(rawName);
+        if (HasKnownScheme(normalized) || LooksLikeDomain(normalized) ||
+            normalized.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            resolved = normalized;
+            process = StartUrlOrThrow(normalized);
+            return;
+        }
+
+        // 2) Built-in friendly app names, with a fallback command for apps
+        //    that do not exist on this Windows build (e.g. wt.exe on Win10).
+        if (KnownApps.TryGetValue(folded, out AppTarget? known))
+        {
+            if (TryStartCommand(known.Command, known.Arguments, out process))
+            {
+                resolved = known.Command;
+                return;
+            }
+            if (known.FallbackCommand != null && TryStartCommand(known.FallbackCommand, null, out process))
+            {
+                resolved = known.FallbackCommand;
+                return;
+            }
+        }
+
+        // 3) An existing file or path (expanding %VARS%).
+        string expanded = Environment.ExpandEnvironmentVariables(rawName.Trim().Trim('"'));
+        if (File.Exists(expanded) && TryStartCommand(expanded, null, out process))
+        {
+            resolved = expanded;
+            return;
+        }
+
+        // 4) App Paths registry registrations.
+        string? appPath = FindAppPath(folded);
+        if (appPath != null && TryStartCommand(appPath, null, out process))
+        {
+            resolved = appPath;
+            return;
+        }
+
+        // 5) Start Menu shortcuts, exact name first then prefix/contains.
+        string? shortcut = FindStartMenuShortcut(folded);
+        if (shortcut != null && TryStartCommand(shortcut, null, out process))
+        {
+            resolved = shortcut;
+            return;
+        }
+
+        // 6) Executables on PATH / Windows system directories.
+        string? onPath = FindOnPath(rawName.Trim());
+        if (onPath != null && TryStartCommand(onPath, null, out process))
+        {
+            resolved = onPath;
+            return;
+        }
+
+        // 7) Shell fallback (file associations, protocols, store aliases).
+        if (TryStartCommand(rawName, null, out process) ||
+            (!rawName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+             TryStartCommand(rawName + ".exe", null, out process)))
+        {
+            resolved = rawName;
+            return;
+        }
+
+        throw new HelperException("app_not_found", $"Uygulama bulunamadı: {rawName}");
+    }
+
+    private static object LaunchResolvedApp(AppTarget app, string folded, string rawName)
+    {
+        HashSet<long> before = SnapshotTopLevelWindows();
+        IntPtr foregroundBefore = GetForegroundWindow();
+        Process? process = null;
+        string resolved = app.Command;
+        if (!TryStartCommand(app.Command, app.Arguments, out process))
+        {
+            if (app.FallbackCommand == null || !TryStartCommand(app.FallbackCommand, null, out process))
+            {
+                LaunchAppByName(folded, rawName, out process, out resolved);
+            }
+            else
+            {
+                resolved = app.FallbackCommand;
+            }
+        }
+        bool focused = ActivateLaunchedWindow(process, before, foregroundBefore);
+        return new
+        {
+            launched = true,
+            pid = process?.Id,
+            resolved,
+            focused,
+        };
     }
 
     private static object LaunchApp(JsonElement payload)
     {
-        string name = RequiredString(payload, "name").Trim();
+        string name = RequiredString(payload, "name").Trim().Trim('"', '\'');
         if (name.Length == 0 || name.Any(char.IsControl))
             throw new HelperException("invalid_action", "launch_app name is invalid.");
         if (_dryRun) return new { launched = false, dryRun = true };
         if (!IsArmed())
             throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before launching apps.");
-        Process? process = Process.Start(new ProcessStartInfo
+
+        HashSet<long> before = SnapshotTopLevelWindows();
+        IntPtr foregroundBefore = GetForegroundWindow();
+        string folded = FoldLookupKey(name);
+        Process? process = null;
+        string resolved;
+        LaunchAppByName(folded, name, out process, out resolved);
+        bool focused = ActivateLaunchedWindow(process, before, foregroundBefore);
+        return new
         {
-            FileName = name,
-            UseShellExecute = true,
-        });
-        return new { launched = process != null, pid = process?.Id };
+            launched = true,
+            pid = process?.Id,
+            resolved,
+            focused,
+        };
     }
 
     // ---------- Clipboard commands ----------
@@ -2154,12 +2976,21 @@ internal static class Program
     private const int VK_LBUTTON = 0x01;
     private const int VK_RBUTTON = 0x02;
     private const int VK_MBUTTON = 0x04;
+    private const int SW_HIDE = 0;
+    private const int SW_SHOW = 5;
     private const int SW_MINIMIZE = 6;
     private const int SW_MAXIMIZE = 3;
     private const int SW_RESTORE = 9;
     private const int WM_CLOSE = 0x0010;
     private const int GWL_EXSTYLE = -20;
     private const long WS_EX_TOOLWINDOW = 0x00000080L;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint GA_ROOT = 2;
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOZORDER = 0x0004;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_SHOWWINDOW = 0x0040;
     private const uint INPUT_MOUSE = 0;
     private const uint INPUT_KEYBOARD = 1;
     private const uint MOUSEEVENTF_MOVE = 0x0001;
@@ -2177,6 +3008,16 @@ internal static class Program
     private const uint SRCCOPY = 0x00CC0020;
     private const uint CAPTUREBLT = 0x40000000;
     private const int HALFTONE = 4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MSLLHOOKSTRUCT
+    {
+        public POINT pt;
+        public uint mouseData;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MOUSEINPUT
@@ -2344,6 +3185,9 @@ internal static class Program
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetWindowsHookExW(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetWindowsHookExW(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
     [DllImport("user32.dll")]
     private static extern bool UnhookWindowsHookEx(IntPtr hhk);
 
@@ -2395,6 +3239,27 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern bool BringWindowToTop(IntPtr hWnd);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetFocus(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
@@ -2436,6 +3301,15 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetConsoleWindow();
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();

@@ -10,6 +10,16 @@ import {
   type PointerClient,
 } from "../src/native/pointer.ts";
 import { NativeExecutor } from "../src/native/executor.ts";
+import {
+  applyPointerCorrection,
+  calibrationErrorPx,
+  fitPointerCorrection,
+  pickNextCalibrationTarget,
+  pickRandomCalibrationTarget,
+  pixelToNormalized,
+  summarizeCalibrationErrors,
+  type PointerCorrection,
+} from "../src/native/calibration.ts";
 import type { HelperInput, NativeHelperClient } from "../src/native/helper-client.ts";
 import type { PointerRect } from "../src/native/helper-client.ts";
 
@@ -128,6 +138,127 @@ test("pointer math clamps normalized coordinates and lands on the target", () =>
   }
 });
 
+test("calibration fits an inverse affine correction and only applies on its display", () => {
+  // Synthetic raw pointer bias: actual = 1.02 * input + 12 (x), 0.98 * input - 8 (y).
+  const inputs = [150, 350, 500, 650, 850];
+  const samples = inputs.map((value) => ({
+    input: { x: value, y: value },
+    actual: { x: 1.02 * value + 12, y: 0.98 * value - 8 },
+  }));
+  const fitted = fitPointerCorrection(samples, 1920, 1080);
+  assert.equal(fitted.screenWidth, 1920);
+  assert.equal(fitted.screenHeight, 1080);
+  assert.ok(Math.abs(fitted.scaleX - 1 / 1.02) < 0.001);
+  assert.ok(Math.abs(fitted.offsetX - -12 / 1.02) < 0.05);
+  assert.ok(Math.abs(fitted.scaleY - 1 / 0.98) < 0.001);
+  assert.ok(Math.abs(fitted.offsetY - 8 / 0.98) < 0.05);
+
+  const rect = { x: 0, y: 0, width: 1920, height: 1080 };
+  const target = { x: 500, y: 500 };
+  const corrected = applyPointerCorrection(target, rect, fitted);
+  assert.ok(Math.abs(1.02 * corrected.x + 12 - target.x) < 0.1);
+  assert.ok(Math.abs(0.98 * corrected.y - 8 - target.y) < 0.1);
+
+  // The correction is ignored on a different resolution or when disabled.
+  const other = { x: 0, y: 0, width: 2560, height: 1440 };
+  assert.deepEqual(applyPointerCorrection(target, other, fitted), target);
+  assert.deepEqual(
+    applyPointerCorrection(target, rect, { ...fitted, enabled: false }),
+    target,
+  );
+
+  // Flat samples fall back to a pure offset; wild slopes are clamped.
+  const offsetOnly = fitPointerCorrection(
+    [
+      { input: { x: 500, y: 500 }, actual: { x: 510, y: 490 } },
+      { input: { x: 500, y: 500 }, actual: { x: 510, y: 490 } },
+    ],
+    1920,
+    1080,
+  );
+  assert.equal(offsetOnly.scaleX, 1);
+  assert.equal(offsetOnly.scaleY, 1);
+  assert.equal(offsetOnly.offsetX, -10);
+  assert.equal(offsetOnly.offsetY, 10);
+});
+
+test("calibration targets land uniformly inside the board and jump to a new spot", () => {
+  // First draw: top-left corner of the usable area; second: bottom-right.
+  const first = pickRandomCalibrationTarget(536, 224, 30, () => 0);
+  assert.deepEqual(first, { x: 30, y: 30 });
+  let draw = 0;
+  const cornerDraws = [1, 1];
+  const second = pickNextCalibrationTarget(
+    536,
+    224,
+    30,
+    first,
+    72,
+    () => cornerDraws[draw++] ?? 0,
+  );
+  assert.deepEqual(second, { x: 506, y: 194 });
+  assert.ok(Math.hypot(second.x - first.x, second.y - first.y) >= 72);
+
+  // Out-of-range random values clamp into the margin; tiny boards center.
+  assert.deepEqual(pickRandomCalibrationTarget(536, 224, 30, () => -3), { x: 30, y: 30 });
+  assert.deepEqual(pickRandomCalibrationTarget(536, 224, 30, () => 9), { x: 506, y: 194 });
+  assert.deepEqual(pickRandomCalibrationTarget(40, 40, 30, () => 0.5), { x: 20, y: 20 });
+
+  // A draw too close to the previous spot is redrawn until the dot jumps.
+  const sequence = [0.5, 0.5, 1, 1];
+  let index = 0;
+  const jump = pickNextCalibrationTarget(
+    536,
+    224,
+    30,
+    { x: 268, y: 112 },
+    72,
+    () => sequence[index++] ?? 0,
+  );
+  assert.deepEqual(jump, { x: 506, y: 194 });
+
+  // Boards too small for the requested jump still advance after the last draw.
+  const small = pickNextCalibrationTarget(60, 60, 28, { x: 2, y: 2 }, 500, () => 0.5);
+  assert.deepEqual(small, { x: 30, y: 30 });
+});
+
+test("calibration geometry helpers convert pixels and summarize hit error", () => {
+  const rect = { x: 0, y: 0, width: 1920, height: 1080 };
+  const normalized = pixelToNormalized({ x: 960, y: 540 }, rect);
+  assert.ok(Math.abs(normalized.x - 500.26) < 0.02);
+  assert.ok(Math.abs(normalized.y - 500.46) < 0.02);
+  const back = normalizedToPixel(normalized, rect);
+  assert.ok(Math.abs(back.x - 960) <= 1);
+  assert.ok(Math.abs(back.y - 540) <= 1);
+
+  const error = calibrationErrorPx({ x: 500, y: 500 }, { x: 510, y: 500 }, rect);
+  assert.ok(error > 19 && error < 19.5);
+  const summary = summarizeCalibrationErrors(
+    [
+      { target: { x: 500, y: 500 }, actual: { x: 500, y: 500 } },
+      { target: { x: 500, y: 500 }, actual: { x: 505.21, y: 500 } },
+    ],
+    rect,
+  );
+  assert.ok(summary.meanPx > 4.5 && summary.meanPx < 5.5);
+  assert.ok(summary.maxPx > 9.5 && summary.maxPx < 10.5);
+
+  // Out-of-range correction values are clamped before use.
+  const clamped: PointerCorrection = {
+    enabled: true,
+    scaleX: 9,
+    scaleY: -9,
+    offsetX: 999,
+    offsetY: -999,
+    screenWidth: 1920,
+    screenHeight: 1080,
+  };
+  assert.deepEqual(applyPointerCorrection({ x: 1000, y: 0 }, rect, clamped), {
+    x: 1000,
+    y: 0,
+  });
+});
+
 test("SkyfallPointer moves smoothly to the mapped physical pixel", async () => {
   const client = new FakePointerClient();
   const { pointer, sleeps } = makePointer(client);
@@ -148,6 +279,58 @@ test("SkyfallPointer can skip the eased trajectory when smoothing is disabled", 
   assert.equal(moves.length, 1);
   assert.deepEqual(moves[0]!.payload, { x: 960, y: 540 });
   assert.equal(sleeps.length, 0);
+});
+
+test("SkyfallPointer slow mouse stretches moves, click settle and wheel rest", async () => {
+  const client = new FakePointerClient();
+  const { pointer, sleeps } = makePointer(client, {
+    slowMode: true,
+    slowFactor: 3,
+    wheelRestMs: 100,
+  });
+  await pointer.click({ x: 500, y: 500 });
+  const moves = client.calls.filter((call) => call.cmd === "pointer_move_px");
+  // 45 eased steps to the target (540 ms / 12 ms) plus one restore move.
+  assert.equal(moves.length, 46);
+  assert.deepEqual(moves[44]!.payload, { x: 960, y: 540 });
+  assert.equal(sleeps.filter((ms) => ms === 12).length, 44);
+  assert.ok(sleeps.includes(180), "slow click settles before pressing");
+  const settleIndex = sleeps.indexOf(180);
+  assert.ok(settleIndex >= 44, "settle happens after the approach");
+  assert.equal(client.cursor.x, 50);
+  await pointer.wheel("down", 1);
+  assert.ok(sleeps.includes(300), "wheel rest is stretched by slowFactor");
+
+  // With slow mode off, slowFactor has no effect and click timing is unchanged.
+  const fast = new FakePointerClient();
+  const fastRun = makePointer(fast, { slowFactor: 3 });
+  await fastRun.pointer.click({ x: 500, y: 500 });
+  assert.equal(fastRun.sleeps.filter((ms) => ms === 12).length, 14);
+  assert.ok(!fastRun.sleeps.includes(180));
+  assert.equal(fastRun.sleeps.filter((ms) => ms === 100).length, 0);
+  await fastRun.pointer.wheel("down", 1);
+  assert.ok(fastRun.sleeps.includes(100));
+});
+
+test("SkyfallPointer applies calibration and returns the click landing pixel", async () => {
+  const client = new FakePointerClient();
+  const { pointer } = makePointer(client, {
+    smoothMove: false,
+    calibration: {
+      enabled: true,
+      scaleX: 1.05,
+      scaleY: 0.95,
+      offsetX: -10,
+      offsetY: 10,
+      screenWidth: 1920,
+      screenHeight: 1080,
+    },
+  });
+  const landing = await pointer.click({ x: 500, y: 500 });
+  // x: 500 * 1.05 - 10 = 515 -> round(515 * 1919 / 1000) = 988
+  // y: 500 * 0.95 + 10 = 485 -> round(485 * 1079 / 1000) = 523
+  assert.deepEqual(landing, { x: 988, y: 523 });
+  assert.equal(client.cursor.x, 50, "cursor restored after click");
 });
 
 test("SkyfallPointer click borrows the cursor and restores it afterwards", async () => {
@@ -224,6 +407,74 @@ test("SkyfallPointer does not fight the user by restoring the cursor after takeo
   const moves = client.calls.filter((call) => call.cmd === "pointer_move_px");
   // No synthetic move back to the borrowed origin (50,40) after takeover.
   assert.ok(!moves.some((call) => call.payload?.x === 50 && call.payload?.y === 40));
+});
+
+test("SkyfallPointer skips user-drag guards and clicks while the mouse lock is held", async () => {
+  const client = new FakePointerClient();
+  client.pressingState = { left: true, right: false, middle: false, any: true };
+  let locked = true;
+  const { pointer } = makePointer(client, {
+    smoothMove: false,
+    restoreCursor: false,
+    isUserInputLocked: () => locked,
+  });
+
+  // A held physical button would normally yield; while the helper swallows
+  // user input the pointer still performs the click and keeps the restoration.
+  const landed = await pointer.click({ x: 500, y: 500 });
+  assert.deepEqual(landed, { x: 960, y: 540 });
+  assert.equal(client.calls.filter((call) => call.cmd === "pointer_button" && call.payload?.op === "click").length, 1);
+
+  // Without the lock the exact same state stays a user takeover.
+  locked = false;
+  await assert.rejects(
+    () => pointer.click({ x: 500, y: 500 }),
+    (error: unknown) => error instanceof PointerError && error.code === "user_takeover",
+  );
+});
+
+test("SkyfallPointer reports pointer_failed for a mismatch while locked and still restores the cursor", async () => {
+  {
+    const client = new FakePointerClient();
+    client.drift = { dx: 260, dy: 0 };
+    client.driftOnCall = 2;
+    const { pointer } = makePointer(client, { isUserInputLocked: () => true });
+    await assert.rejects(
+      () => pointer.moveTo({ x: 500, y: 500 }),
+      (error: unknown) => error instanceof PointerError && error.code === "pointer_failed",
+    );
+  }
+  {
+    const client = new FakePointerClient();
+    client.drift = { dx: 260, dy: 0 };
+    client.driftOnCall = 2;
+    const { pointer } = makePointer(client, { isUserInputLocked: () => true });
+    await assert.rejects(
+      () => pointer.click({ x: 500, y: 500 }),
+      (error: unknown) => error instanceof PointerError && error.code === "pointer_failed",
+    );
+    const moves = client.calls.filter((call) => call.cmd === "pointer_move_px");
+    // pointer_failed is not a user takeover, so the borrowed cursor goes back.
+    assert.deepEqual(moves.at(-1)?.payload, { x: 50, y: 40 });
+  }
+});
+
+test("calibration fit regularizes noisy near-identity samples to a pure offset", () => {
+  const inputs = [150, 350, 500, 650, 850];
+  const xDiffs = [4, -1, 3, -2, 1]; // mean +1, noisy spurious slope
+  const yDiffs = [-1, 3, -3, 2, -1]; // mean 0, noisy spurious slope
+  const samples = inputs.map((value, index) => ({
+    input: { x: value, y: value },
+    actual: { x: value + xDiffs[index]!, y: value + yDiffs[index]! },
+  }));
+  const fitted = fitPointerCorrection(samples, 1920, 1080);
+  // Small jitter around identity must not be mistaken for an axis scale.
+  assert.equal(fitted.scaleX, 1);
+  assert.equal(fitted.scaleY, 1);
+  assert.equal(fitted.offsetX, -1);
+  assert.equal(fitted.offsetY, 0);
+  assert.equal(fitted.screenWidth, 1920);
+  assert.equal(fitted.screenHeight, 1080);
 });
 
 test("SkyfallPointer drag presses, moves while pressed and always releases", async () => {

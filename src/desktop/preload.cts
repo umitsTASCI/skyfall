@@ -3,6 +3,8 @@ import type {
   AddProviderInput,
   AgentEventView,
   CatalogRefreshResult,
+  CalibrationClickResult,
+  CalibrationLockResult,
   ConfigFileExportResult,
   ConfigFileImportResult,
   ConfigUpdateResult,
@@ -55,6 +57,10 @@ const api: SkyfallBridge = {
   clearVoiceKey: () =>
     invoke("skyfall:voice-clear-key") as Promise<ConfigUpdateResult>,
   copyText: (text: string) => invoke("skyfall:copy-text", text) as Promise<boolean>,
+  calibrateClick: (point: { x: number; y: number }) =>
+    invoke("skyfall:calibration-click", point) as Promise<CalibrationClickResult>,
+  setCalibrationLock: (active: boolean) =>
+    invoke("skyfall:calibration-lock", active) as Promise<CalibrationLockResult>,
   run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
   cancel: () => invoke("skyfall:cancel") as Promise<void>,
   startListening: () => invoke("skyfall:voice-listen") as Promise<VoiceActionResult>,

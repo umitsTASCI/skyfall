@@ -428,6 +428,81 @@ test("audio: TTS playback suppresses mic triggers unless barge-in needs louder s
   }
 });
 
+test("audio: cloud mic stream is gated while Skyfall speaks and reopens on barge-in or playback end", async () => {
+  const { stream } = fakeStream();
+  const restore = installBrowserFakes(async () => stream);
+  try {
+    FakeAudioContext.instances = [];
+    const chunks: string[] = [];
+    const recorder = makeRecorder();
+    recorder.callbacks.onAudioChunk = (pcm) => chunks.push(pcm);
+    const engine = new VoiceAudioEngine(recorder.callbacks);
+    await engine.start({
+      ...TEST_SETTINGS,
+      streamAudio: true,
+      bargeIn: true,
+      silenceMs: 500,
+    });
+    const ctx = FakeAudioContext.instances.at(-1)!;
+    // Quiet idle microphone audio streams normally.
+    feedChunk(ctx, 0.001);
+    assert.equal(chunks.length, 1);
+    assert.equal(engine.isPlaybackActive, false);
+
+    // The instant a reply chunk is scheduled, mic frames stop reaching the cloud
+    // even before the host echoes ttsSpeaking back to the renderer.
+    engine.setPlaybackActive(true);
+    assert.equal(engine.isPlaybackActive, true);
+    for (let i = 0; i < 4; i++) feedChunk(ctx, 0.001);
+    assert.equal(chunks.length, 1);
+    engine.setTtsSpeaking(true);
+    for (let i = 0; i < 3; i++) feedChunk(ctx, 0.002);
+    assert.equal(chunks.length, 1);
+
+    // Loud sustained user speech triggers the local barge-in VAD; from that
+    // moment the utterance streams again so Gemini hears the interruption.
+    feedChunk(ctx, 0.16);
+    assert.equal(engine.isSpeaking, true);
+    assert.equal(recorder.events.at(-1), "speech_start");
+    feedChunk(ctx, 0.16);
+    assert.equal(chunks.length, 2);
+
+    // When playback stops and TTS flag clears, streaming continues mid-utterance.
+    engine.setPlaybackActive(false);
+    engine.setTtsSpeaking(false);
+    feedChunk(ctx, 0.16);
+    assert.equal(chunks.length, 3);
+    engine.stop();
+    assert.equal(engine.isPlaybackActive, false);
+
+    // bargeIn off: the gate never lifts during playback, so the server cannot
+    // be interrupted by echo or PC audio; streaming resumes only after playback.
+    const chunksOff: string[] = [];
+    const quietRecorder = makeRecorder();
+    quietRecorder.callbacks.onAudioChunk = (pcm) => chunksOff.push(pcm);
+    const quiet = new VoiceAudioEngine(quietRecorder.callbacks);
+    await quiet.start({
+      ...TEST_SETTINGS,
+      streamAudio: true,
+      bargeIn: false,
+      silenceMs: 500,
+    });
+    const quietCtx = FakeAudioContext.instances.at(-1)!;
+    quiet.setPlaybackActive(true);
+    quiet.setTtsSpeaking(true);
+    for (let i = 0; i < 4; i++) feedChunk(quietCtx, 0.6);
+    assert.equal(chunksOff.length, 0);
+    assert.equal(quiet.isSpeaking, false);
+    quiet.setPlaybackActive(false);
+    quiet.setTtsSpeaking(false);
+    feedChunk(quietCtx, 0.02);
+    assert.equal(chunksOff.length, 1);
+    quiet.stop();
+  } finally {
+    restore();
+  }
+});
+
 test("audio: setMuted keeps the mic graph alive and drops all outgoing audio until unmuted", async () => {
   const { stream, track } = fakeStream();
   const restore = installBrowserFakes(async () => stream);

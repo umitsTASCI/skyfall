@@ -4,6 +4,10 @@ import type {
   PointerRect,
   PointerStateResult,
 } from "./helper-client.ts";
+import {
+  applyPointerCorrection,
+  type PointerCorrection,
+} from "./calibration.ts";
 
 // Skyfall Pointer: a TS orchestration layer over the helper's physical-pixel
 // pointer primitives. It borrows the real OS pointer for clicks and restores
@@ -34,11 +38,20 @@ export interface PointerClient {
 export interface SkyfallPointerOptions {
   smoothMove?: boolean;
   moveDurationMs?: number;
+  slowMode?: boolean;
+  slowFactor?: number;
+  calibration?: PointerCorrection | null;
   restoreCursor?: boolean;
   guardUserDrag?: boolean;
   takeoverDistancePx?: number;
   wheelRestMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * True while the helper holds the OS mouse lock. Physical mouse input is
+   * then swallowed by the helper, so Skyfall's own input checks stay out of
+   * the way and a missed target is a hard pointer failure, not a user yield.
+   */
+  isUserInputLocked?: () => boolean;
 }
 
 export interface PointerPoint {
@@ -59,14 +72,20 @@ interface PointerMoveResult {
   y: number;
 }
 
-const DEFAULT_OPTIONS: Required<Omit<SkyfallPointerOptions, "sleep">> = {
+const DEFAULT_OPTIONS: Required<
+  Omit<SkyfallPointerOptions, "sleep" | "calibration" | "isUserInputLocked">
+> = {
   smoothMove: true,
   moveDurationMs: 180,
+  slowMode: false,
+  slowFactor: 3,
   restoreCursor: true,
   guardUserDrag: true,
   takeoverDistancePx: 200,
   wheelRestMs: 100,
 };
+
+const MAX_MOVE_DURATION_MS = 10000;
 
 const UNAVAILABLE_HELPER_CODES = new Set([
   "unknown_command",
@@ -125,14 +144,23 @@ function distance(a: PointerPoint, b: PointerPoint): number {
 
 export class SkyfallPointer {
   private readonly client: PointerClient;
-  private readonly options: Required<Omit<SkyfallPointerOptions, "sleep">>;
+  private readonly options: Required<
+    Omit<SkyfallPointerOptions, "sleep" | "calibration" | "isUserInputLocked">
+  > & {
+    calibration: PointerCorrection | null;
+  };
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly isUserInputLocked: () => boolean;
 
   constructor(client: PointerClient, options: SkyfallPointerOptions = {}) {
     this.client = client;
+    this.isUserInputLocked = options.isUserInputLocked ?? (() => false);
     this.options = {
       smoothMove: options.smoothMove ?? DEFAULT_OPTIONS.smoothMove,
       moveDurationMs: Math.max(20, Math.min(3000, options.moveDurationMs ?? DEFAULT_OPTIONS.moveDurationMs)),
+      slowMode: options.slowMode ?? DEFAULT_OPTIONS.slowMode,
+      slowFactor: Math.max(1, Math.min(10, options.slowFactor ?? DEFAULT_OPTIONS.slowFactor)),
+      calibration: options.calibration ?? null,
       restoreCursor: options.restoreCursor ?? DEFAULT_OPTIONS.restoreCursor,
       guardUserDrag: options.guardUserDrag ?? DEFAULT_OPTIONS.guardUserDrag,
       takeoverDistancePx: Math.max(
@@ -180,14 +208,18 @@ export class SkyfallPointer {
   async moveTo(point: PointerPoint, options: MoveOptions = {}): Promise<PointerPoint> {
     const initial = await this.state();
     this.assertState(initial);
-    const target = normalizedToPixel(point, initial.primary);
+    const target = normalizedToPixel(
+      applyPointerCorrection(point, initial.primary, this.options.calibration),
+      initial.primary,
+    );
     const signal = options.signal;
     if (signal?.aborted) throw new PointerError("pointer_cancelled", "Pointer action cancelled.");
 
-    const duration =
+    const requested =
       options.durationMs !== undefined
-        ? Math.max(0, Math.min(10000, options.durationMs))
+        ? Math.max(0, Math.min(MAX_MOVE_DURATION_MS, options.durationMs))
         : this.options.moveDurationMs;
+    const duration = this.stretched(requested);
     const canSmooth = this.options.smoothMove && duration > 0 && initial.dryRun !== true;
     const distanceToTarget = distance(initial, target);
 
@@ -198,13 +230,14 @@ export class SkyfallPointer {
     }
 
     if (!options.allowPressed) await this.assertNotUserDragging(initial);
-    const steps = Math.max(4, Math.min(48, Math.round(duration / 12)));
+    const maxSteps = this.options.slowMode ? 96 : 48;
+    const steps = Math.max(4, Math.min(maxSteps, Math.round(duration / 12)));
     const points = trajectoryPoints({ x: initial.x, y: initial.y }, target, steps);
     const stepDelay = Math.max(1, Math.round(duration / steps));
     let last: PointerPoint = { x: initial.x, y: initial.y };
     for (let index = 0; index < points.length; index++) {
       if (signal?.aborted) throw new PointerError("pointer_cancelled", "Pointer action cancelled.");
-      if (!options.allowPressed && this.options.guardUserDrag && index > 0 && index % 4 === 0) {
+      if (!options.allowPressed && this.options.guardUserDrag && !this.inputLocked() && index > 0 && index % 4 === 0) {
         const buttons = await this.pressing();
         if (buttons.any) {
           throw new PointerError("user_takeover", "User input detected; Skyfall yielded the pointer.");
@@ -215,7 +248,13 @@ export class SkyfallPointer {
       const actual = { x: moved.x, y: moved.y };
       // If the real cursor did not end up where we put it (another input
       // device or the user moved it), hand control back instead of fighting.
+      // While the helper holds the OS mouse lock no user input can do that, so
+      // a mismatch is a real pointer failure and must not be mistaken for a
+      // user takeover.
       if (distance(actual, wanted) > this.options.takeoverDistancePx) {
+        if (this.inputLocked()) {
+          throw new PointerError("pointer_failed", "Pointer did not follow the locked target.");
+        }
         throw new PointerError("user_takeover", "User moved the pointer; Skyfall yielded control.");
       }
       last = actual;
@@ -224,11 +263,13 @@ export class SkyfallPointer {
     return last;
   }
 
+  // Performs the click and returns the physical pixel the pointer actually
+  // reached before pressing, even when the borrowed cursor is restored after.
   async click(
     point: PointerPoint,
     button: PointerButtonName = "left",
     count = 1,
-  ): Promise<void> {
+  ): Promise<PointerPoint> {
     const clicks = count === 2 ? 2 : 1;
     const borrow = this.options.restoreCursor;
     let origin: PointerStateResult | null = null;
@@ -238,9 +279,15 @@ export class SkyfallPointer {
       await this.assertNotUserDragging(origin);
     }
     let restore = borrow;
+    let landing: PointerPoint = { x: point.x, y: point.y };
     try {
-      await this.moveTo(point);
-      if (this.options.guardUserDrag) {
+      landing = await this.moveTo(point);
+      if (this.options.slowMode) {
+        // Slow mode: let the pointer settle on the target before pressing so
+        // hover states and hit-testing catch up with the eased approach.
+        await this.sleep(Math.min(600, Math.round(60 * this.options.slowFactor)));
+      }
+      if (this.options.guardUserDrag && !this.inputLocked()) {
         const buttons = await this.pressing();
         if (buttons.any) {
           throw new PointerError("user_takeover", "User input detected; Skyfall yielded the pointer.");
@@ -248,13 +295,13 @@ export class SkyfallPointer {
       }
       for (let index = 0; index < clicks; index++) {
         if (index > 0) {
-          if (this.options.guardUserDrag) {
+          if (this.options.guardUserDrag && !this.inputLocked()) {
             const buttons = await this.pressing();
             if (buttons.any) {
               throw new PointerError("user_takeover", "User input detected; Skyfall yielded the pointer.");
             }
           }
-          await this.sleep(45);
+          await this.sleep(this.stretched(45));
         }
         await this.call("pointer_button", { button, op: "click" }, 3000);
       }
@@ -264,6 +311,7 @@ export class SkyfallPointer {
     } finally {
       if (restore && origin) await this.restoreOrigin(origin);
     }
+    return landing;
   }
 
   async doubleClick(point: PointerPoint, button: PointerButtonName = "left"): Promise<void> {
@@ -275,7 +323,7 @@ export class SkyfallPointer {
     this.assertState(initial);
     await this.assertNotUserDragging(initial);
     await this.moveTo(from, { durationMs: Math.min(this.options.moveDurationMs, 160) });
-    if (this.options.guardUserDrag) {
+    if (this.options.guardUserDrag && !this.inputLocked()) {
       const buttons = await this.pressing();
       if (buttons.any) {
         throw new PointerError("user_takeover", "User input detected; Skyfall yielded the pointer.");
@@ -323,11 +371,26 @@ export class SkyfallPointer {
   async wheel(direction: "up" | "down" | "left" | "right", amount: number): Promise<void> {
     const count = Math.max(1, Math.min(10000, Math.round(amount)));
     await this.call("pointer_wheel", { direction, amount: count }, 3000);
-    if (this.options.wheelRestMs > 0) await this.sleep(this.options.wheelRestMs);
+    if (this.options.wheelRestMs > 0) await this.sleep(this.stretched(this.options.wheelRestMs));
+  }
+
+  // Slow mouse stretches durations by slowFactor; with slow mode off the
+  // requested duration passes through untouched.
+  private stretched(ms: number): number {
+    if (!this.options.slowMode) return ms;
+    return Math.min(MAX_MOVE_DURATION_MS, Math.round(ms * this.options.slowFactor));
+  }
+
+  private inputLocked(): boolean {
+    try {
+      return this.isUserInputLocked() === true;
+    } catch {
+      return false;
+    }
   }
 
   private async assertNotUserDragging(state: PointerStateResult): Promise<void> {
-    if (!this.options.guardUserDrag) return;
+    if (!this.options.guardUserDrag || this.inputLocked()) return;
     if (state.buttons?.any === true) {
       throw new PointerError("user_takeover", "User is using the mouse; Skyfall yielded the pointer.");
     }
@@ -339,7 +402,7 @@ export class SkyfallPointer {
 
   private async restoreOrigin(origin: PointerStateResult): Promise<void> {
     try {
-      if (this.options.guardUserDrag) {
+      if (this.options.guardUserDrag && !this.inputLocked()) {
         const buttons = await this.pressing();
         if (buttons.any) return;
       }

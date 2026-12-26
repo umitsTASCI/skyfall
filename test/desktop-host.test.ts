@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createDefaultConfig, mergeConfig } from "../src/config/schema.ts";
+import { applyPointerCorrection, pixelToNormalized } from "../src/native/calibration.ts";
+import { normalizedToPixel } from "../src/native/pointer.ts";
 import { FileSecretVault, type SecretVault, type VaultCipher } from "../src/config/vault.ts";
 import {
   AgentHost,
@@ -71,6 +73,20 @@ interface FakeHelperOptions {
   cursor?: FakeCursorOptions;
   /** Report a dry-run helper in ping (never hides the OS cursor). */
   dryRun?: boolean;
+  /** Physical pointer primitives for SkyfallPointer / calibration tests. */
+  pointer?: FakePointerOptions;
+  /** Expose helper-side OS mouse lock methods (real 0.7.0 helper). */
+  pointerLock?: boolean;
+  /** Make pointerLock() reject with this helper error code. */
+  pointerLockError?: string | (() => string | undefined);
+}
+
+interface FakePointerOptions {
+  primary?: { x: number; y: number; width: number; height: number };
+  dryRun?: boolean;
+  buttonsAny?: boolean;
+  /** Report that the OS refused to bring the requested window to foreground. */
+  focusRefused?: boolean;
 }
 
 function fakeHelper(options: FakeHelperOptions = {}): {
@@ -88,8 +104,22 @@ function fakeHelper(options: FakeHelperOptions = {}): {
   cursorRestoreCalls: () => number;
   cursorHidden: () => boolean;
   pressingCalls: () => number;
+  focusCalls: () => number;
+  pointerMoves: () => Array<{ x: number; y: number }>;
+  pointerClicks: () => Array<{ button: string; op: string }>;
+  lockCalls: () => number;
+  unlockCalls: () => number;
+  lockEvents: () => string[];
 } {
   const listeners = new Set<(event: HelperEvent) => void>();
+  const pointerPrimary = options.pointer?.primary ?? { x: 0, y: 0, width: 1920, height: 1080 };
+  const pointerMoves: Array<{ x: number; y: number }> = [];
+  const pointerClicks: Array<{ button: string; op: string }> = [];
+  let focusCalls = 0;
+  let lockCalls = 0;
+  let unlockCalls = 0;
+  const lockEvents: string[] = [];
+  let pointerPos = { x: 40, y: 50 };
   let armed = true;
   let armCalls = 0;
   let inputCalls = 0;
@@ -134,6 +164,99 @@ function fakeHelper(options: FakeHelperOptions = {}): {
       inputCalls++;
       inputs.push(action);
     },
+    ...(options.pointer
+      ? {
+          request: async (cmd: string, payload?: Record<string, unknown>): Promise<unknown> => {
+      if (cmd === "pointer_state") {
+        return {
+          x: pointerPos.x,
+          y: pointerPos.y,
+          primary: pointerPrimary,
+          virtual: pointerPrimary,
+          buttons: {
+            left: false,
+            right: false,
+            middle: false,
+            any: options.pointer?.buttonsAny === true,
+          },
+          dryRun: options.pointer?.dryRun === true,
+        };
+      }
+      if (cmd === "focus_window") {
+        focusCalls++;
+        const focused = options.pointer?.focusRefused !== true;
+        return {
+          focused,
+          handle: typeof payload?.id === "string" ? payload.id : "",
+          title: "Skyfall",
+          activeWindow: focused ? "Skyfall" : "Other",
+        };
+      }
+      if (cmd === "pointer_pressing") {
+        const any = options.pointer?.buttonsAny === true;
+        return { left: any, right: false, middle: false, any };
+      }
+      if (cmd === "pointer_move_px") {
+        const x = typeof payload?.x === "number" ? payload.x : pointerPos.x;
+        const y = typeof payload?.y === "number" ? payload.y : pointerPos.y;
+        pointerPos = { x, y };
+        pointerMoves.push({ x, y });
+        return {
+          moved: true,
+          x,
+          y,
+          requestedX: x,
+          requestedY: y,
+          dryRun: options.pointer?.dryRun === true,
+        };
+      }
+      if (cmd === "pointer_button") {
+        const button = typeof payload?.button === "string" ? payload.button : "left";
+        const op = typeof payload?.op === "string" ? payload.op : "click";
+        if (op === "click") pointerClicks.push({ button, op });
+        return {
+          performed: true,
+          button,
+          op,
+          dryRun: options.pointer?.dryRun === true,
+          buttons: { left: false, right: false, middle: false, any: false },
+        };
+      }
+      if (cmd === "pointer_release_all") {
+        return {
+          released: [],
+          emitted: false,
+          buttons: { left: false, right: false, middle: false, any: false },
+        };
+      }
+      throw Object.assign(new Error(`Unknown fake helper command: ${cmd}`), {
+        code: "unknown_command",
+      });
+    },
+        }
+      : {}),
+    ...(options.pointerLock
+      ? {
+          pointerLock: async () => {
+            lockCalls++;
+            const code =
+              typeof options.pointerLockError === "function"
+                ? options.pointerLockError()
+                : options.pointerLockError;
+            if (code) {
+              lockEvents.push("lock-failed");
+              throw Object.assign(new Error(`pointer_lock failed (${code})`), { code });
+            }
+            lockEvents.push("lock");
+            return { locked: true, dryRun: false, mouseHookActive: true };
+          },
+          pointerUnlock: async () => {
+            unlockCalls++;
+            lockEvents.push("unlock");
+            return { locked: false, dryRun: false, mouseHookActive: true };
+          },
+        }
+      : {}),
     probeSecureField: async () => {
       probeCalls++;
       return {
@@ -234,6 +357,12 @@ function fakeHelper(options: FakeHelperOptions = {}): {
     cursorRestoreCalls: () => cursorRestoreCalls,
     cursorHidden: () => cursorHidden,
     pressingCalls: () => pressingCalls,
+    focusCalls: () => focusCalls,
+    pointerMoves: () => pointerMoves,
+    pointerClicks: () => pointerClicks,
+    lockCalls: () => lockCalls,
+    unlockCalls: () => unlockCalls,
+    lockEvents: () => lockEvents,
   };
 }
 
@@ -3009,4 +3138,772 @@ test("host: live voice summary, config updates, manual whisper install and dispo
   });
   assert.equal((await host.installWhisper()).ok, false);
   assert.deepEqual(await host.listTtsVoices(), []);
+});
+
+test("host: calibrateClick refuses missing, dry-run, invalid, outside-display and busy states", async () => {
+  {
+    const host = new AgentHost({ configPath: testConfigPath(), helper: null });
+    const result = await host.calibrateClick({ x: 100, y: 100 });
+    assert.equal(result.ok, false);
+    assert.equal(result.ok === false && result.code, "helper_not_running");
+    host.dispose();
+  }
+  {
+    const fake = fakeHelper({ pointer: {} });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    const beforeStart = await host.calibrateClick({ x: 100, y: 100 });
+    assert.equal(beforeStart.ok, false);
+    assert.equal(beforeStart.ok === false && beforeStart.code, "helper_not_running");
+    await host.start();
+    for (const bad of [
+      { x: "100", y: 100 },
+      { x: Number.NaN, y: 100 },
+      { x: 100, y: Number.POSITIVE_INFINITY },
+      null,
+      undefined,
+      "100,100",
+    ]) {
+      const result = await host.calibrateClick(bad);
+      assert.equal(result.ok, false, JSON.stringify(bad));
+      assert.equal(result.ok === false && result.code, "invalid_target", JSON.stringify(bad));
+    }
+    const outsideRight = await host.calibrateClick({ x: 1920, y: 100 });
+    assert.equal(outsideRight.ok, false);
+    assert.equal(outsideRight.ok === false && outsideRight.code, "outside_display");
+    const outsideTop = await host.calibrateClick({ x: 100, y: -1 });
+    assert.equal(outsideTop.ok, false);
+    assert.equal(outsideTop.ok === false && outsideTop.code, "outside_display");
+    assert.deepEqual(fake.pointerMoves(), []);
+    assert.deepEqual(fake.pointerClicks(), []);
+    host.dispose();
+  }
+  {
+    const fake = fakeHelper({ dryRun: true, pointer: {} });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    await host.start();
+    const result = await host.calibrateClick({ x: 100, y: 100 });
+    assert.equal(result.ok, false);
+    assert.equal(result.ok === false && result.code, "dry_run");
+    assert.deepEqual(fake.pointerMoves(), []);
+    assert.deepEqual(fake.pointerClicks(), []);
+    host.dispose();
+  }
+  {
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const fake = fakeHelper({ pointer: {}, cursor: { pressing: () => false } });
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: fake.helper,
+      providerFactory: (input) => ({
+        id: input.id,
+        model: input.profile.model,
+        supportsVision: input.profile.vision,
+        async *stream() {
+          await turnGate;
+          yield '{"action":"done"}\n';
+        },
+      }),
+    });
+    await host.start();
+    host.updateConfig({
+      agent: { mode: "drive" },
+      privacy: { providerConsent: { "opencode-zen": true } },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+    assert.deepEqual(host.run("bekle"), { accepted: true });
+    await waitFor(() => host.getState().agent.running === true);
+    const result = await host.calibrateClick({ x: 100, y: 100 });
+    assert.equal(result.ok, false);
+    assert.equal(result.ok === false && result.code, "busy");
+    assert.deepEqual(fake.pointerClicks(), []);
+    releaseTurn();
+    await waitFor(() => host.getState().agent.running === false);
+    host.dispose();
+  }
+});
+
+test("host: calibrateClick applies the saved correction and reports the real landing pixel", async () => {
+  const primary = { x: 0, y: 0, width: 1920, height: 1080 };
+  const fake = fakeHelper({ pointer: { primary } });
+  const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+  await host.start();
+  const correction = {
+    enabled: true,
+    scaleX: 1.02,
+    scaleY: 0.99,
+    offsetX: 6,
+    offsetY: -4,
+    screenWidth: 1920,
+    screenHeight: 1080,
+  };
+  const updated = host.updateConfig({
+    mouse: {
+      smoothMove: false,
+      restoreCursor: false,
+      guardUserDrag: false,
+      calibration: correction,
+    },
+  });
+  assert.equal(updated.ok, true);
+  const result = await host.calibrateClick({ x: 1200.4, y: 700.6 });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const expected = { x: 1200, y: 701 };
+  const target = pixelToNormalized(expected, primary);
+  const expectedInput = applyPointerCorrection(target, primary, correction);
+  const expectedLanding = normalizedToPixel(expectedInput, primary);
+  assert.deepEqual(result.expected, expected);
+  assert.deepEqual(result.primary, primary);
+  assert.ok(Math.abs(result.target.x - target.x) < 1e-9);
+  assert.ok(Math.abs(result.target.y - target.y) < 1e-9);
+  assert.ok(Math.abs(result.input.x - expectedInput.x) < 1e-9);
+  assert.ok(Math.abs(result.input.y - expectedInput.y) < 1e-9);
+  assert.notDeepEqual(result.input, result.target);
+  assert.deepEqual(result.cursor, expectedLanding);
+  assert.deepEqual(fake.pointerMoves().at(-1), expectedLanding);
+  assert.deepEqual(fake.pointerClicks(), [{ button: "left", op: "click" }]);
+  host.dispose();
+});
+
+test("host: calibrateClick requires the helper to confirm the Skyfall window is foreground", async () => {
+  const primary = { x: 0, y: 0, width: 1920, height: 1080 };
+  {
+    const fake = fakeHelper({ pointer: { primary, focusRefused: true } });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    await host.start();
+    host.updateConfig({ mouse: { smoothMove: false, restoreCursor: false, guardUserDrag: false } });
+    const refused = await host.calibrateClick({ x: 1000, y: 600, windowHandle: "0x1A2B" });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.ok === false && refused.code, "not_focused");
+    assert.equal(fake.focusCalls(), 1);
+    assert.deepEqual(fake.pointerMoves(), []);
+    assert.deepEqual(fake.pointerClicks(), []);
+    host.dispose();
+  }
+  {
+    const fake = fakeHelper({ pointer: { primary } });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    await host.start();
+    host.updateConfig({ mouse: { smoothMove: false, restoreCursor: false, guardUserDrag: false } });
+    const ok = await host.calibrateClick({ x: 1000, y: 600, windowHandle: "0x1A2B" });
+    assert.equal(ok.ok, true);
+    assert.equal(fake.focusCalls(), 1);
+    assert.deepEqual(fake.pointerClicks(), [{ button: "left", op: "click" }]);
+    // A malformed handle is never forwarded to the helper.
+    const noFocus = await host.calibrateClick({ x: 1000, y: 600, windowHandle: "not-a-handle" });
+    assert.equal(noFocus.ok, true);
+    assert.equal(fake.focusCalls(), 1);
+    host.dispose();
+  }
+});
+
+test("host: calibrateClick ignores a saved correction measured on another resolution", async () => {
+  const primary = { x: 0, y: 0, width: 1920, height: 1080 };
+  const fake = fakeHelper({ pointer: { primary } });
+  const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+  await host.start();
+  const updated = host.updateConfig({
+    mouse: {
+      smoothMove: false,
+      restoreCursor: false,
+      guardUserDrag: false,
+      calibration: {
+        enabled: true,
+        scaleX: 1.05,
+        scaleY: 1.05,
+        offsetX: 20,
+        offsetY: -20,
+        screenWidth: 1280,
+        screenHeight: 720,
+      },
+    },
+  });
+  assert.equal(updated.ok, true);
+  const result = await host.calibrateClick({ x: 960, y: 540 });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.input, result.target);
+  assert.deepEqual(result.cursor, { x: 960, y: 540 });
+  host.dispose();
+});
+
+test("host: real-mode runs hold the helper mouse lock and release it on finish", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  let lockAtStreamStart = 0;
+  let lockedAtStreamStart = false;
+  let hostRef: AgentHost | null = null;
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream() {
+        lockAtStreamStart = fake.lockCalls();
+        lockedAtStreamStart = hostRef!.getState().helper.pointerLocked === true;
+        yield '{"action":"done","message":"ok"}\n';
+      },
+    }),
+  });
+  hostRef = host;
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  assert.equal(host.getState().helper.pointerLocked, false);
+
+  assert.deepEqual(host.run("test"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  // The lock was already active before the session requested its first model output.
+  assert.equal(lockAtStreamStart, 1);
+  assert.equal(lockedAtStreamStart, true);
+  await waitFor(() => fake.unlockCalls() === 1 && host.getState().agent.running === false);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  assert.deepEqual(fake.lockEvents(), ["lock", "unlock"]);
+  host.dispose();
+});
+
+test("host: mouse lock is skipped for dry-run modes, dry-run helpers and legacy helpers", async () => {
+  const runOnce = async (mode: "dry_run" | "guide" | "drive", helperOptions: FakeHelperOptions) => {
+    const fake = fakeHelper({ pointer: {}, ...helperOptions });
+    const events: AgentEventView[] = [];
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: fake.helper,
+      emit: (channel, payload) => {
+        if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+      },
+      providerFactory: scriptedFactory('{"action":"done","message":"ok"}\n'),
+    });
+    await host.start();
+    host.updateConfig({
+      agent: { mode },
+      privacy: { providerConsent: { "opencode-zen": true } },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+    assert.deepEqual(host.run("test"), { accepted: true });
+    await waitFor(() => events.some((event) => event.type === "finished"));
+    const finished = events.find((event) => event.type === "finished");
+    assert.ok(finished && finished.type === "finished");
+    assert.equal(finished.status, "done");
+    await waitFor(() => host.getState().agent.running === false);
+    const outcome = {
+      lockCalls: fake.lockCalls(),
+      unlockCalls: fake.unlockCalls(),
+      lockEvents: fake.lockEvents(),
+      pointerLocked: host.getState().helper.pointerLocked,
+    };
+    host.dispose();
+    return outcome;
+  };
+  const cases: Array<["dry_run" | "guide" | "drive", FakeHelperOptions]> = [
+    ["dry_run", { pointerLock: true }],
+    ["guide", { pointerLock: true }],
+    ["drive", { pointerLock: true, dryRun: true }],
+    ["drive", {}],
+  ];
+  for (const [mode, helperOptions] of cases) {
+    const outcome = await runOnce(mode, helperOptions);
+    const label = `${mode} ${JSON.stringify(helperOptions)}`;
+    assert.equal(outcome.lockCalls, 0, label);
+    assert.equal(outcome.unlockCalls, 0, label);
+    assert.deepEqual(outcome.lockEvents, [], label);
+    assert.notEqual(outcome.pointerLocked, true, label);
+  }
+});
+
+test("host: eligible runs fail without starting when the helper mouse lock is refused", async () => {
+  const fake = fakeHelper({
+    pointer: {},
+    pointerLock: true,
+    pointerLockError: "mouse_hook_unavailable",
+  });
+  const events: AgentEventView[] = [];
+  let providerReached = false;
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream() {
+        providerReached = true;
+        yield '{"action":"done","message":"ok"}\n';
+      },
+    }),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("test"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "failed");
+  assert.equal(finished.executed, 0);
+  assert.match(finished.error ?? "", /Fare kilidi etkinleştirilemedi/);
+  assert.equal(providerReached, false);
+  await waitFor(() => host.getState().agent.running === false);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  assert.deepEqual(fake.lockEvents(), ["lock-failed"]);
+  assert.equal(fake.unlockCalls(), 0);
+  host.dispose();
+});
+
+test("host: approval wait hands the mouse back and re-acquires the lock before continuing", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"launch_app","name":"notepad"}\n{"action":"done","message":"ok"}\n'),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("open notepad"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "approval_request"));
+  await waitFor(() => fake.unlockCalls() === 1);
+  assert.deepEqual(fake.lockEvents(), ["lock", "unlock"]);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  assert.equal(host.getState().agent.running, true);
+  const request = events.find((event) => event.type === "approval_request");
+  assert.ok(request && request.type === "approval_request");
+
+  host.approve(request.requestId, true);
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  const resolved = events.find((event) => event.type === "approval_resolved");
+  assert.ok(resolved && resolved.type === "approval_resolved");
+  assert.equal(resolved.approved, true);
+  assert.equal(resolved.reason, "user");
+  await waitFor(() => fake.unlockCalls() === 2 && host.getState().agent.running === false);
+  assert.deepEqual(fake.lockEvents(), ["lock", "unlock", "lock", "unlock"]);
+  assert.equal(fake.lockCalls(), 2);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  host.dispose();
+});
+
+test("host: cancelling a run during an approval wait leaves the mouse unlocked", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"launch_app","name":"notepad"}\n{"action":"done","message":"ok"}\n'),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("open notepad"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "approval_request"));
+  await waitFor(() => fake.unlockCalls() === 1);
+  host.cancel();
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "aborted");
+  await waitFor(() => host.getState().agent.running === false);
+  const resolved = events.find((event) => event.type === "approval_resolved");
+  assert.ok(resolved && resolved.type === "approval_resolved");
+  assert.equal(resolved.approved, false);
+  assert.equal(resolved.reason, "cancelled");
+  // No re-lock after cancel and no second unlock request.
+  assert.deepEqual(fake.lockEvents(), ["lock", "unlock"]);
+  assert.equal(fake.lockCalls(), 1);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  host.dispose();
+});
+
+test("host: approval is denied instead of running unlocked when the lock cannot be restored", async () => {
+  let lockError: string | undefined;
+  const fake = fakeHelper({
+    pointer: {},
+    pointerLock: true,
+    pointerLockError: () => lockError,
+  });
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"launch_app","name":"notepad"}\n{"action":"done","message":"ok"}\n'),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("open notepad"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "approval_request"));
+  await waitFor(() => fake.unlockCalls() === 1);
+  const request = events.find((event) => event.type === "approval_request");
+  assert.ok(request && request.type === "approval_request");
+
+  lockError = "mouse_hook_unavailable";
+  host.approve(request.requestId, true);
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "blocked");
+  assert.equal(finished.executed, 0);
+  const resolved = events.find((event) => event.type === "approval_resolved");
+  assert.ok(resolved && resolved.type === "approval_resolved");
+  assert.equal(resolved.approved, false);
+  assert.deepEqual(fake.lockEvents(), ["lock", "unlock", "lock-failed"]);
+  await waitFor(() => host.getState().agent.running === false);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  host.dispose();
+});
+
+test("host: cancelling an active run unlocks the mouse immediately", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream(prompt) {
+        yield '{"action":"wait","ms":5}\n';
+        await new Promise<void>((resolve) => {
+          if (prompt.signal?.aborted) resolve();
+          else prompt.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    }),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("wait forever"), { accepted: true });
+  await waitFor(() => fake.lockCalls() === 1 && host.getState().agent.running === true);
+  assert.equal(host.getState().helper.pointerLocked, true);
+  host.cancel();
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "aborted");
+  await waitFor(() => fake.unlockCalls() === 1 && host.getState().agent.running === false);
+  assert.deepEqual(fake.lockEvents(), ["lock", "unlock"]);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  host.dispose();
+});
+
+test("host: kill switch releases the mouse lock, disarms, and can be re-armed", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  const killEvents: unknown[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+      if (channel === "skyfall:kill-switch") killEvents.push(payload);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream(prompt) {
+        yield '{"action":"wait","ms":5}\n';
+        await new Promise<void>((resolve) => {
+          if (prompt.signal?.aborted) resolve();
+          else prompt.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    }),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("wait forever"), { accepted: true });
+  await waitFor(() => fake.lockCalls() === 1 && host.getState().agent.running === true);
+  assert.equal(host.getState().helper.pointerLocked, true);
+  fake.fire({ type: "kill_switch", ts: 123456 });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "aborted");
+  assert.deepEqual(killEvents, [{ ts: 123456 }]);
+  await waitFor(() => fake.unlockCalls() === 1 && host.getState().agent.running === false);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  assert.equal(host.getState().killSwitch.armed, false);
+  assert.equal(fake.lockEvents().at(-1), "unlock");
+
+  const rearmed = await host.armHelper();
+  assert.equal(rearmed.ok, true);
+  assert.equal(host.getState().killSwitch.armed, true);
+  host.dispose();
+});
+
+test("host: helper exit clears the host mouse-lock state", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+  await host.start();
+  const locked = await host.setCalibrationInputLock(true);
+  assert.deepEqual(locked, { ok: true, locked: true });
+  assert.equal(host.getState().helper.pointerLocked, true);
+
+  fake.fire({ type: "exit", code: 1 });
+  assert.equal(host.getState().helper.running, false);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  const released = await host.setCalibrationInputLock(false);
+  assert.deepEqual(released, { ok: true, locked: false });
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+  host.dispose();
+});
+
+test("host: calibration input lock refuses missing, dry-run, disarmed and busy states", async () => {
+  {
+    const host = new AgentHost({ configPath: testConfigPath(), helper: null });
+    await host.start();
+    assert.deepEqual(await host.setCalibrationInputLock(true), {
+      ok: false,
+      locked: false,
+      message: "Yerel yardımcı çalışmıyor.",
+    });
+    host.dispose();
+  }
+  {
+    const fake = fakeHelper({ pointer: {}, pointerLock: true });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    assert.deepEqual(await host.setCalibrationInputLock(true), {
+      ok: false,
+      locked: false,
+      message: "Yerel yardımcı çalışmıyor.",
+    });
+    await host.start();
+    assert.equal(fake.lockCalls(), 0);
+    host.dispose();
+  }
+  {
+    const fake = fakeHelper({ pointer: {}, pointerLock: true, dryRun: true });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    await host.start();
+    const refused = await host.setCalibrationInputLock(true);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.locked, false);
+    assert.match(refused.message ?? "", /dry-run/);
+    assert.equal(fake.lockCalls(), 0);
+    host.dispose();
+  }
+  {
+    // Legacy helper without mouse lock methods keeps its old unlocked behavior.
+    const fake = fakeHelper({ pointer: {} });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    await host.start();
+    assert.deepEqual(await host.setCalibrationInputLock(true), { ok: true, locked: false });
+    assert.deepEqual(await host.setCalibrationInputLock(false), { ok: true, locked: false });
+    assert.equal(fake.lockCalls(), 0);
+    host.dispose();
+  }
+  {
+    const fake = fakeHelper({ pointer: {}, pointerLock: true });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    await host.start();
+    fake.fire({ type: "kill_switch", ts: 42 });
+    const refused = await host.setCalibrationInputLock(true);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.locked, false);
+    assert.match(refused.message ?? "", /Acil durdurma/);
+    assert.equal(fake.lockCalls(), 0);
+    assert.equal((await host.armHelper()).ok, true);
+    assert.deepEqual(await host.setCalibrationInputLock(true), { ok: true, locked: true });
+    assert.deepEqual(fake.lockEvents(), ["lock"]);
+    assert.deepEqual(await host.setCalibrationInputLock(false), { ok: true, locked: false });
+    assert.deepEqual(fake.lockEvents(), ["lock", "unlock"]);
+    assert.equal(host.getState().helper.pointerLocked, false);
+    host.dispose();
+  }
+  {
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const fake = fakeHelper({ pointer: {}, pointerLock: true });
+    const events: AgentEventView[] = [];
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: fake.helper,
+      emit: (channel, payload) => {
+        if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+      },
+      providerFactory: (input) => ({
+        id: input.id,
+        model: input.profile.model,
+        supportsVision: input.profile.vision,
+        async *stream() {
+          await turnGate;
+          yield '{"action":"done","message":"ok"}\n';
+        },
+      }),
+    });
+    await host.start();
+    host.updateConfig({
+      agent: { mode: "drive" },
+      privacy: { providerConsent: { "opencode-zen": true } },
+    });
+    await host.setApiKey("opencode-zen", "sk-test-key");
+    events.length = 0;
+    assert.deepEqual(host.run("bekle"), { accepted: true });
+    await waitFor(() => fake.lockCalls() === 1 && host.getState().agent.running === true);
+    const refused = await host.setCalibrationInputLock(true);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.locked, false);
+    assert.match(refused.message ?? "", /görev sürüyor/);
+    assert.equal(host.getState().helper.pointerLocked, true);
+    releaseTurn();
+    await waitFor(() => events.some((event) => event.type === "finished"));
+    await waitFor(() => fake.unlockCalls() === 1 && host.getState().agent.running === false);
+    assert.equal(host.getState().helper.pointerLocked, false);
+    host.dispose();
+  }
+});
+
+test("host: calibration lock holds the mouse for the whole calibration and blocks tasks", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"done","message":"ok"}\n'),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    mouse: { smoothMove: false, restoreCursor: false, guardUserDrag: false },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(await host.setCalibrationInputLock(true), { ok: true, locked: true });
+  assert.equal(host.getState().helper.pointerLocked, true);
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+  const busyRun = host.run("test");
+  assert.equal(busyRun.accepted, false);
+  assert.equal(busyRun.accepted === false && busyRun.code, "busy");
+
+  // Calibration clicks reuse the already-held lock and never toggle it.
+  const click = await host.calibrateClick({ x: 100, y: 100, windowHandle: "0x1A2B" });
+  assert.equal(click.ok, true);
+  assert.equal(fake.lockCalls(), 1);
+  assert.equal(fake.unlockCalls(), 0);
+  assert.equal(host.getState().helper.pointerLocked, true);
+  assert.equal(fake.pointerClicks().length, 1);
+
+  assert.deepEqual(await host.setCalibrationInputLock(false), { ok: true, locked: false });
+  await waitFor(() => fake.unlockCalls() === 1);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  assert.deepEqual(fake.lockEvents(), ["lock", "unlock"]);
+
+  // After calibration the task can start and takes its own run lock.
+  assert.deepEqual(host.run("test"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  await waitFor(
+    () => fake.lockCalls() === 2 && fake.unlockCalls() === 2 && host.getState().agent.running === false,
+  );
+  assert.deepEqual(fake.lockEvents(), ["lock", "unlock", "lock", "unlock"]);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  host.dispose();
+});
+
+test("host: standalone calibration clicks lock transiently and fail closed if the lock is refused", async () => {
+  {
+    const fake = fakeHelper({ pointer: {}, pointerLock: true });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    await host.start();
+    host.updateConfig({ mouse: { smoothMove: false, restoreCursor: false, guardUserDrag: false } });
+    const result = await host.calibrateClick({ x: 100, y: 100, windowHandle: "0x1A2B" });
+    assert.equal(result.ok, true);
+    await waitFor(() => fake.unlockCalls() === 1);
+    assert.deepEqual(fake.lockEvents(), ["lock", "unlock"]);
+    assert.equal(host.getState().helper.pointerLocked, false);
+    assert.equal(fake.pointerClicks().length, 1);
+    host.dispose();
+  }
+  {
+    const fake = fakeHelper({
+      pointer: {},
+      pointerLock: true,
+      pointerLockError: "mouse_hook_unavailable",
+    });
+    const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+    await host.start();
+    host.updateConfig({ mouse: { smoothMove: false, restoreCursor: false, guardUserDrag: false } });
+    const result = await host.calibrateClick({ x: 100, y: 100, windowHandle: "0x1A2B" });
+    assert.equal(result.ok, false);
+    assert.equal(result.ok === false && result.code, "pointer_lock_unavailable");
+    assert.deepEqual(fake.pointerMoves(), []);
+    assert.deepEqual(fake.pointerClicks(), []);
+    assert.equal(fake.focusCalls(), 0);
+    assert.equal(fake.unlockCalls(), 0);
+    assert.deepEqual(fake.lockEvents(), ["lock-failed"]);
+    assert.equal(host.getState().helper.pointerLocked, false);
+    host.dispose();
+  }
 });

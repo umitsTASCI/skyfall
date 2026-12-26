@@ -141,6 +141,55 @@ test("planReflex parses typing, scroll, hotkeys, keys, focus and launch payloads
   assert.equal(planReflex("", state), null);
 });
 
+test("planReflex opens known websites, URLs and domains without calling the planner", () => {
+  const state = world();
+  for (const phrase of [
+    "youtube aç",
+    "YouTube'u aç",
+    "youtube'u açar mısın",
+    "youtube açsana",
+    "youtube açabilir misin",
+    "youtube'u başlat",
+    "youtube sitesini aç",
+    "youtube'a git",
+    "youtube'a gir",
+    "open youtube",
+    "go to youtube",
+  ]) {
+    assert.deepEqual(
+      planReflex(phrase, state)?.actions,
+      [{ action: "open", target: "https://www.youtube.com" }],
+      phrase,
+    );
+    assert.equal(planReflex(phrase, state)?.rule, "open", phrase);
+  }
+  assert.deepEqual(planReflex("youtube müzik aç", state)?.actions, [
+    { action: "open", target: "https://music.youtube.com" },
+  ]);
+  assert.deepEqual(planReflex("aç https://example.com/yol", state)?.actions, [
+    { action: "open", target: "https://example.com/yol" },
+  ]);
+  assert.deepEqual(planReflex("example.com sitesini aç", state)?.actions, [
+    { action: "open", target: "https://example.com" },
+  ]);
+  assert.deepEqual(planReflex("example.com'a git", state)?.actions, [
+    { action: "open", target: "https://example.com" },
+  ]);
+  // Known desktop apps still launch by name; the original spelling is kept.
+  assert.deepEqual(planReflex("not defteri aç", state)?.actions, [
+    { action: "launch_app", name: "not defteri" },
+  ]);
+  assert.deepEqual(planReflex("Hesap Makinesi'ni açar mısın", state)?.actions, [
+    { action: "launch_app", name: "Hesap Makinesi" },
+  ]);
+  // Unknown "X aç" phrasing must fall through to the planner, not guess.
+  assert.equal(planReflex("masayı aç", state), null);
+  assert.equal(planReflex("kapıyı açar mısın", state), null);
+  assert.equal(planReflex("içeri gir", state), null);
+  assert.equal(planReflex("youtube aç ve video oynat", state), null);
+  assert.equal(planReflex("aç notepad ve yaz merhaba", state), null);
+});
+
 test("reflex session executes without calling the provider and emits reflex event", async () => {
   const provider = new FailingProvider();
   const executor = new DryRunExecutor();

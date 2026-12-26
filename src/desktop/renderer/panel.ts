@@ -35,6 +35,7 @@ const moreButton = byId<HTMLButtonElement>("panel-more");
 const sheet = byId<HTMLDivElement>("panel-sheet");
 const menuProvider = byId<HTMLButtonElement>("panel-menu-provider");
 const menuVoice = byId<HTMLButtonElement>("panel-menu-voice");
+const menuAuthority = byId<HTMLButtonElement>("panel-menu-authority");
 const menuVoiceValue = byId<HTMLSpanElement>("panel-menu-voice-value");
 const replyModeValue = byId<HTMLSpanElement>("panel-reply-mode-value");
 const menuHotkey = byId<HTMLSpanElement>("panel-menu-hotkey");
@@ -58,6 +59,7 @@ const panelVoice = byId<HTMLDivElement>("panel-voice");
 const panelVoicePhase = byId<HTMLSpanElement>("panel-voice-phase");
 const panelVoicePartial = byId<HTMLSpanElement>("panel-voice-partial");
 const panelVoiceWhisper = byId<HTMLSpanElement>("panel-voice-whisper");
+const panelVoiceDuck = byId<HTMLSpanElement>("panel-voice-duck");
 const panelVoiceBar = byId<HTMLProgressElement>("panel-voice-bar");
 const panelVoiceStop = byId<HTMLButtonElement>("panel-voice-stop");
 
@@ -312,6 +314,15 @@ function render(): void {
       panelVoiceBar.value = Math.max(0, Math.min(100, voice.whisper.percent));
     }
   }
+  // Smart PC audio ducking badge: small, monochrome, and only while a duck is
+  // actually holding the Windows render volume down.
+  const duck = voice.duck;
+  const duckShown = live.active && duck.enabled && duck.ducked;
+  panelVoiceDuck.hidden = !duckShown;
+  panelVoiceDuck.textContent = duckShown
+    ? `PC sesi kısıldı · %${Math.round(duck.volume * 100)}`
+    : "";
+  document.documentElement.dataset.voiceDuck = duckShown ? "on" : "off";
 
   // Written assistant reply (always shown alongside optional spoken voice).
   const reply = liveReplyText.trim();
@@ -641,6 +652,7 @@ function wireEvents(): void {
   moreButton.addEventListener("click", () => setSheetOpen(!sheetOpen));
   menuProvider.addEventListener("click", () => openMain("provider"));
   menuVoice.addEventListener("click", () => openMain("voice"));
+  menuAuthority.addEventListener("click", () => openMain("authority"));
   settingsButton.addEventListener("click", () => openMain("general"));
   blockerAction.addEventListener("click", () => openMain("provider"));
   hideButton.addEventListener("click", () => {

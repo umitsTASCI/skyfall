@@ -189,6 +189,11 @@ export class VoiceAudioEngine {
   private startToken = 0;
   private muted = false;
   private ttsSpeaking = false;
+  // True from the moment a Gemini reply chunk is scheduled until playback has
+  // really drained. While set (or ttsSpeaking), mic audio is not streamed to
+  // the cloud, so the server cannot mistake Skyfall's own voice or loud PC
+  // audio for a user interruption. Local VAD keeps running for barge-in.
+  private playbackActive = false;
   private noiseFloor = 0.004;
   private speaking = false;
   private aboveCount = 0;
@@ -321,6 +326,7 @@ export class VoiceAudioEngine {
       this.sink = sink;
       this.active = true;
       this.ttsSpeaking = false;
+      this.playbackActive = false;
       this.resetVad(true);
       if (this.settings.effects) playVoiceCue("listen", true);
       this.emitLevel(0, 0, false);
@@ -391,6 +397,20 @@ export class VoiceAudioEngine {
     if (next) this.aboveCount = 0;
   }
 
+  // Synchronous gate driven by the renderer the instant a Gemini audio chunk
+  // is scheduled (and cleared when the player stops), so mic frames never
+  // slip to the server during the opening milliseconds of a spoken reply.
+  setPlaybackActive(active: boolean): void {
+    const next = active === true;
+    if (this.playbackActive === next) return;
+    this.playbackActive = next;
+    if (next) this.aboveCount = 0;
+  }
+
+  get isPlaybackActive(): boolean {
+    return this.playbackActive;
+  }
+
   private cleanup(): void {
     const track = this.stream?.getAudioTracks()[0];
     if (track && this.trackEndedHandler) {
@@ -440,6 +460,7 @@ export class VoiceAudioEngine {
     this.active = false;
     this.muted = false;
     this.ttsSpeaking = false;
+    this.playbackActive = false;
     this.resetVad(true);
   }
 
@@ -485,9 +506,16 @@ export class VoiceAudioEngine {
     const rms = Math.sqrt(sumSquares / Math.max(1, chunk.length));
     const inputRate = this.ctx.sampleRate;
 
-    // Cloud Live streaming: forward every chunk (~43 ms at 48 kHz) as raw
+    // Cloud Live streaming: forward every chunk (~21 ms at 48 kHz) as raw
     // 16 kHz mono PCM16 so Gemini's server VAD hears the continuous mic.
-    if (this.settings.streamAudio && this.callbacks.onAudioChunk) {
+    // While Skyfall is speaking (cloud playback or local SAPI) the stream is
+    // gated so the server VAD cannot "hear" the reply echo or loud PC audio and
+    // interrupt the model itself. A sustained local barge-in (only possible
+    // with bargeIn on) re-opens the stream at once so the user's interrupt is
+    // understood without waiting for the stop round-trip.
+    const bargeStreaming = this.speaking && this.settings.bargeIn;
+    const micGated = (this.ttsSpeaking || this.playbackActive) && !bargeStreaming;
+    if (this.settings.streamAudio && this.callbacks.onAudioChunk && !micGated) {
       try {
         const pcm = encodePcm16Base64([chunk], inputRate);
         if (pcm) this.callbacks.onAudioChunk(pcm);

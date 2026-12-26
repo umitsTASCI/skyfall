@@ -37,6 +37,8 @@ export interface HelperSummary {
   dryRun?: boolean;
   hookActive?: boolean;
   armed?: boolean;
+  /** True while the helper's low-level mouse hook swallows user mouse input. */
+  pointerLocked?: boolean;
   pid?: number;
   version?: string;
   lastError?: string;
@@ -126,6 +128,21 @@ export interface WhisperSummary {
   error?: string;
 }
 
+// Smart PC audio ducking indicator exposed to the settings window/panel.
+export interface VoiceDuckSummary {
+  enabled: boolean;
+  available: boolean;
+  active: boolean;
+  ducked: boolean;
+  pcAudio: boolean;
+  peak: number;
+  volume: number;
+  muted: boolean;
+  holders: { speech: boolean; turn: boolean; mask: boolean };
+  reason: "off" | "speaking" | "listening" | "pc_audio" | "restoring" | "idle";
+  error?: string;
+}
+
 export interface VoiceSummary {
   enabled: boolean;
   listening: boolean;
@@ -145,6 +162,7 @@ export interface VoiceSummary {
   whisper: WhisperSummary;
   stt: VoiceEngineSummary;
   tts: VoiceEngineSummary;
+  duck: VoiceDuckSummary;
 }
 
 export type VoiceEvent =
@@ -323,6 +341,26 @@ export type AgentEventView =
     }
   | { type: "voice"; event: VoiceEvent; at: number };
 
+export type CalibrationLockResult = {
+  ok: boolean;
+  locked: boolean;
+  message?: string;
+};
+
+export type CalibrationClickResult =
+  | {
+      ok: true;
+      expected: { x: number; y: number };
+      target: { x: number; y: number };
+      input: { x: number; y: number };
+      cursor: { x: number; y: number };
+      primary: { x: number; y: number; width: number; height: number };
+      // Physical-pixel rectangle of the main window's content area, used to
+      // convert DOM pointer coordinates into physical pixels for scoring.
+      viewport: { left: number; top: number; width: number; height: number };
+    }
+  | { ok: false; code: string; message: string };
+
 export interface OverlayCursorState {
   active: boolean;
 }
@@ -346,6 +384,8 @@ export interface SkyfallBridge {
   setVoiceKey(key: string): Promise<ConfigUpdateResult>;
   clearVoiceKey(): Promise<ConfigUpdateResult>;
   copyText(text: string): Promise<boolean>;
+  calibrateClick(point: { x: number; y: number }): Promise<CalibrationClickResult>;
+  setCalibrationLock(active: boolean): Promise<CalibrationLockResult>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;
   startListening(): Promise<VoiceActionResult>;

@@ -12,6 +12,18 @@ import {
 import { VoiceAudioEngine, type VoiceAudioSettings } from "./audio.ts";
 import { LivePcmPlayer } from "./playback.ts";
 import { installCursorLayer } from "./cursor-layer.ts";
+import {
+  DEFAULT_POINTER_CORRECTION,
+  calibrationErrorPx,
+  fitPointerCorrection,
+  pickNextCalibrationTarget,
+  pixelToNormalized,
+  summarizeCalibrationErrors,
+  type CalibrationSample,
+  type NormalizedPoint,
+  type PointerCorrection,
+} from "../../native/calibration.ts";
+import type { PointerRect } from "../../native/helper-client.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -133,6 +145,34 @@ const paletteRunButton = byId<HTMLButtonElement>("palette-run");
 const paletteSettingsButton = byId<HTMLButtonElement>("palette-settings");
 const paletteCloseButton = byId<HTMLButtonElement>("palette-close");
 const paletteList = byId<HTMLDivElement>("palette-list");
+const calibrationButton = byId<HTMLButtonElement>("calibration-button");
+const calibrationBackdrop = byId<HTMLDivElement>("calibration-backdrop");
+const calibrationDialog = byId<HTMLElement>("calibration-dialog");
+const calibrationClose = byId<HTMLButtonElement>("calibration-close");
+const calibrationCloseBtn = byId<HTMLButtonElement>("calibration-close-btn");
+const calibrationInfo = byId<HTMLDivElement>("calibration-info");
+const calibrationBoard = byId<HTMLDivElement>("calibration-board");
+const calibrationResult = byId<HTMLDivElement>("calibration-result");
+const calibrationReset = byId<HTMLButtonElement>("calibration-reset");
+const calibrationStart = byId<HTMLButtonElement>("calibration-start");
+const calibrationDot = byId<HTMLDivElement>("calibration-dot");
+const authorityButton = byId<HTMLButtonElement>("authority-button");
+const authorityBackdrop = byId<HTMLDivElement>("authority-backdrop");
+const authorityDialog = byId<HTMLElement>("authority-dialog");
+const authorityClose = byId<HTMLButtonElement>("authority-close");
+const authorityCloseBtn = byId<HTMLButtonElement>("authority-close-btn");
+const authoritySummary = byId<HTMLDivElement>("authority-summary");
+const authorityNoticeBox = byId<HTMLDivElement>("authority-notice");
+const authorityBody = byId<HTMLDivElement>("authority-body");
+const authoritySettings = byId<HTMLButtonElement>("authority-settings");
+const authorityCalibration = byId<HTMLButtonElement>("authority-calibration");
+
+const CALIBRATION_TARGET_HITS = 10;
+const CALIBRATION_MAX_CLICKS = 15;
+const CALIBRATION_DOT_RADIUS_PX = 20;
+const CALIBRATION_DOT_EDGE_MARGIN_PX = 30;
+const CALIBRATION_DOT_MIN_JUMP_PX = 72;
+const CALIBRATION_ACCURATE_MEAN_PX = 2.5;
 
 const MODES: AgentMode[] = ["dry_run", "guide", "background", "drive", "live"];
 
@@ -273,6 +313,23 @@ let memoryEditing: { kind: "fact" | "preference"; index: number } | null = null;
 let sessionSignature = "";
 let geminiKeyNotice: { text: string; tone: "ok" | "error" } | null = null;
 let geminiKeyBusy = false;
+let calibrationBusy = false;
+let calibrationNotice: { text: string; tone: "ok" | "error" } | null = null;
+let calibrationAttempt = 0;
+let calibrationHits = 0;
+let calibrationTarget: { x: number; y: number } | null = null;
+let calibrationDotHidden = true;
+let calibrationReport: {
+  meanPx: number;
+  maxPx: number;
+  hits: number;
+  clicks: number;
+  rows: Array<{ index: number; errorPx: number | null; hit: boolean }>;
+  savedCorrection: PointerCorrection;
+  accurate: boolean;
+} | null = null;
+let authorityNotice: { text: string; tone: "ok" | "error" } | null = null;
+let authoritySignatureCache = "";
 
 const ONBOARDING_STEPS = [
   {
@@ -1059,6 +1116,9 @@ function ensureLivePcmPlayer(): LivePcmPlayer {
   if (livePcmPlayer) return livePcmPlayer;
   livePcmPlayer = new LivePcmPlayer({
     onStateChange: (playing) => {
+      // Keep the mic→cloud stream gated for exactly as long as a reply chunk
+      // is scheduled, so the server VAD never hears Skyfall's own voice.
+      voiceAudioEngine?.setPlaybackActive(playing);
       skyfall.sendVoiceCaptureEvent({ type: "playback", playing });
     },
   });
@@ -1069,13 +1129,18 @@ function handleLiveAudioEvent(event: import("../bridge.ts").LiveAudioEvent): voi
   const player = ensureLivePcmPlayer();
   switch (event.kind) {
     case "audio":
-      player.enqueue(event.data, event.mimeType);
+      // Gate synchronously on the audio message itself; the player's state
+      // callback and the host's tts flag arrive a round-trip later.
+      if (player.enqueue(event.data, event.mimeType)) {
+        voiceAudioEngine?.setPlaybackActive(true);
+      }
       return;
     case "flush":
       player.flush();
       return;
     case "stop":
       player.stop();
+      voiceAudioEngine?.setPlaybackActive(false);
       return;
   }
 }
@@ -1111,6 +1176,7 @@ function handleVoiceCaptureCommand(command: VoiceCaptureCommand): void {
     case "stop":
       engine.stop();
       livePcmPlayer?.stop();
+      engine.setPlaybackActive(false);
       return;
     case "tts":
       engine.setTtsSpeaking(command.speaking);
@@ -1299,6 +1365,7 @@ function renderRail(): void {
 
 function openStatusSheet(): void {
   if (!statusSheet.hidden) return;
+  if (!authorityBackdrop.hidden) closeAuthority();
   if (!settingsDrawer.hidden) closeSettings();
   closePalette();
   statusBackdrop.hidden = false;
@@ -1383,6 +1450,8 @@ function renderAll(): void {
   renderRail();
   renderKillBanner();
   renderSettingsTab(false);
+  renderCalibration();
+  renderAuthority();
   renderOnboarding(false);
   renderPaletteIfVisible();
 }
@@ -1950,6 +2019,8 @@ function clearIntegrationView(): void {
 
 function openSettings(tab?: string): void {
   if (tab) activeTab = tab;
+  if (!calibrationBackdrop.hidden && !calibrationBusy) closeCalibration();
+  if (!authorityBackdrop.hidden) closeAuthority();
   closeStatusSheet();
   closePalette();
   if (settingsDrawer.hidden) {
@@ -1970,6 +2041,1426 @@ function closeSettings(): void {
   clearIntegrationView();
   clearSettingsSearch();
   configTransferNotice = null;
+}
+
+/* ---------- Pointer calibration ---------- */
+
+function signedFixed(value: number, digits: number): string {
+  const text = value.toFixed(digits);
+  return value >= 0 ? `+${text}` : text;
+}
+
+function hasSavedCorrection(): boolean {
+  const cal = state?.config.mouse.calibration;
+  if (!cal || cal.screenWidth <= 0 || cal.screenHeight <= 0) return false;
+  return (
+    Math.abs(cal.scaleX - 1) > 0.0005 ||
+    Math.abs(cal.scaleY - 1) > 0.0005 ||
+    Math.abs(cal.offsetX) >= 0.05 ||
+    Math.abs(cal.offsetY) >= 0.05
+  );
+}
+
+function calibrationSummaryLabel(): string {
+  const cal = state?.config.mouse.calibration;
+  if (!cal || cal.screenWidth <= 0 || cal.screenHeight <= 0) {
+    return "Henüz kalibrasyon yok — varsayılan eşleme kullanılıyor.";
+  }
+  const text = `X ×${cal.scaleX.toFixed(3)} (${signedFixed(cal.offsetX, 1)}), Y ×${cal.scaleY.toFixed(3)} (${signedFixed(cal.offsetY, 1)}) · ${cal.screenWidth}×${cal.screenHeight}`;
+  return cal.enabled
+    ? `Kayıtlı düzeltme: ${text}`
+    : `Düzeltme kapalı (kayıtlı: ${text})`;
+}
+
+function calibrationHelperBlocker(): string | null {
+  if (!state) return "Durum yükleniyor…";
+  if (!state.helper.running) return "Yerel yardımcı çalışmıyor; önce yardımcıyı başlatın.";
+  if (state.helper.dryRun === true) {
+    return "Yardımcı dry-run modunda; kalibrasyon gerçek tıklama gerektirir.";
+  }
+  if (!state.killSwitch.armed) {
+    return "Acil durdurma devrede; önce Esc ×2 korumasını yeniden etkinleştirin.";
+  }
+  if (state.agent.running) return "Bir görev sürüyor; görev bitince kalibre edin.";
+  return null;
+}
+
+function placeCalibrationTarget(target: { x: number; y: number }): void {
+  calibrationTarget = target;
+  calibrationDot.style.setProperty("--calibration-dot-x", `${target.x.toFixed(1)}px`);
+  calibrationDot.style.setProperty("--calibration-dot-y", `${target.y.toFixed(1)}px`);
+}
+
+// Next target on the visible board: uniformly random inside the edge margin,
+// and at least CALIBRATION_DOT_MIN_JUMP_PX away from the previous spot when
+// the board has room, so every replacement dot visibly appears somewhere new.
+function nextCalibrationTarget(): { x: number; y: number } | null {
+  const rect = calibrationBoard.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  return pickNextCalibrationTarget(
+    rect.width,
+    rect.height,
+    CALIBRATION_DOT_EDGE_MARGIN_PX,
+    calibrationTarget,
+    CALIBRATION_DOT_MIN_JUMP_PX,
+  );
+}
+
+function placePreviewCalibrationDot(): void {
+  const next = nextCalibrationTarget();
+  if (!next) {
+    calibrationDotHidden = true;
+    return;
+  }
+  placeCalibrationTarget(next);
+  calibrationDotHidden = false;
+}
+
+function renderCalibration(): void {
+  if (calibrationBackdrop.hidden) return;
+  calibrationInfo.replaceChildren();
+  const blocker = calibrationHelperBlocker();
+  const status =
+    blocker ??
+    (calibrationBusy
+      ? `Test sürüyor — ${calibrationHits} / ${CALIBRATION_TARGET_HITS} isabet, ${calibrationAttempt} / ${CALIBRATION_MAX_CLICKS} tıklama. Fare kilitli; Esc ×2 durdurur.`
+      : `Hazır — ${CALIBRATION_MAX_CLICKS} tıklama içinde ${CALIBRATION_TARGET_HITS} rastgele noktaya isabet gerekir. Test sırasında fare kilitlenir; Esc ×2 durdurur.`);
+  const info: Array<[string, string]> = [
+    ["Durum", status],
+    ["Kayıtlı düzeltme", calibrationSummaryLabel()],
+    [
+      "Pencere",
+      `${Math.round(window.innerWidth)}×${Math.round(window.innerHeight)} CSS px · ana pencere önde olmalı`,
+    ],
+  ];
+  for (const [key, value] of info) {
+    const row = h("div", "calibration-info-row");
+    row.append(h("span", "calibration-info-key", key), h("span", "calibration-info-value", value));
+    calibrationInfo.append(row);
+  }
+
+  const dotGone = calibrationDotHidden || calibrationTarget === null;
+  calibrationDot.classList.toggle("calibration-dot-gone", dotGone);
+  calibrationDot.classList.toggle("calibration-dot-current", calibrationBusy && !dotGone);
+
+  calibrationResult.replaceChildren();
+  if (calibrationBusy) {
+    const head = h("div", "calibration-result-head");
+    head.append(
+      badge("TEST SÜRÜYOR", "info"),
+      h(
+        "span",
+        "calibration-result-text",
+        `İsabet ${calibrationHits} / ${CALIBRATION_TARGET_HITS} · Tıklama ${calibrationAttempt} / ${CALIBRATION_MAX_CLICKS}`,
+      ),
+    );
+    calibrationResult.append(
+      head,
+      h(
+        "p",
+        "calibration-result-text",
+        "Skyfall imleci rastgele çıkan hedefe taşıyıp gerçek tıklama yapıyor; tıklanan nokta kaybolur, anında rastgele yeni bir yerde yenisi çıkar. Test sırasında fare kilitli; kullanıcı müdahale edemez. Esc ×2 testi durdurur ve fareyi serbest bırakır.",
+      ),
+    );
+  } else if (calibrationNotice) {
+    const head = h("div", "calibration-result-head");
+    head.append(
+      badge(
+        calibrationNotice.tone === "ok" ? "TAMAM" : "KALİBRASYON OLMADI",
+        calibrationNotice.tone === "ok" ? "mint" : "danger",
+      ),
+    );
+    calibrationResult.append(
+      head,
+      h("p", "calibration-result-text", calibrationNotice.text),
+    );
+  } else if (calibrationReport) {
+    const report = calibrationReport;
+    const head = h("div", "calibration-result-head");
+    head.append(
+      report.accurate
+        ? badge("İSABETLİ", "mint")
+        : badge("DÜZELTME KAYDEDİLDİ", "info"),
+      h(
+        "span",
+        "calibration-result-text",
+        `${report.hits} / ${report.clicks} isabet · Ortalama sapma ${report.meanPx.toFixed(1)} px · en büyük ${report.maxPx.toFixed(1)} px`,
+      ),
+    );
+    calibrationResult.append(head);
+    const explanation = report.accurate
+      ? "Sistem zaten isabetli görünüyor. Ölçülen küçük sapma yine de kaydedildi; sonraki tıklamalar bu düzeltmeyi kullanır."
+      : `Düzeltme kaydedildi: X ×${report.savedCorrection.scaleX.toFixed(3)} (${signedFixed(report.savedCorrection.offsetX, 1)}), Y ×${report.savedCorrection.scaleY.toFixed(3)} (${signedFixed(report.savedCorrection.offsetY, 1)}). Sonraki tıklamalar bu düzeltmeyle yapılacak.`;
+    calibrationResult.append(h("p", "calibration-result-text", explanation));
+    const rows = h("div", "calibration-result-rows");
+    for (const row of report.rows) {
+      const line = h("div", "calibration-result-row");
+      line.append(h("span", "calibration-result-label", `${row.index + 1}. tıklama`));
+      if (row.hit) {
+        line.append(
+          h(
+            "span",
+            "calibration-result-value calibration-result-value-hit",
+            `${(row.errorPx ?? 0).toFixed(1)} px · isabet`,
+          ),
+        );
+      } else {
+        line.append(
+          h(
+            "span",
+            "calibration-result-value calibration-result-value-miss",
+            row.errorPx === null
+              ? "tıklama pencereye ulaşmadı"
+              : `${row.errorPx.toFixed(1)} px · ıskaladı`,
+          ),
+        );
+      }
+      rows.append(line);
+    }
+    calibrationResult.append(rows);
+  } else {
+    calibrationResult.append(
+      h(
+        "p",
+        "calibration-result-text",
+        `Testi başlatın. Rastgele çıkan noktaya gerçek tıklama yapılır; tıklanan nokta kaybolur ve anında rastgele yeni bir yerde yenisi çıkar. ${CALIBRATION_MAX_CLICKS} tıklama içinde ${CALIBRATION_TARGET_HITS} isabet gerekir; fare test boyunca kilitlenir (Esc ×2 durdurur). İsabetler ölçülüp koordinat düzeltmesi otomatik kaydedilir.`,
+      ),
+    );
+  }
+
+  calibrationStart.disabled = calibrationBusy;
+  calibrationStart.textContent = calibrationBusy ? "Test sürüyor…" : "Testi başlat";
+  calibrationReset.disabled = calibrationBusy || !hasSavedCorrection();
+  calibrationClose.disabled = calibrationBusy;
+  calibrationCloseBtn.disabled = calibrationBusy;
+}
+
+function openCalibration(): void {
+  if (calibrationBusy) return;
+  if (!authorityBackdrop.hidden) closeAuthority();
+  if (!settingsDrawer.hidden) closeSettings();
+  closeStatusSheet();
+  closePalette();
+  calibrationNotice = null;
+  calibrationReport = null;
+  calibrationAttempt = 0;
+  calibrationHits = 0;
+  calibrationTarget = null;
+  calibrationDotHidden = true;
+  calibrationBackdrop.hidden = false;
+  placePreviewCalibrationDot();
+  renderCalibration();
+}
+
+function closeCalibration(): void {
+  if (calibrationBusy) return;
+  calibrationBackdrop.hidden = true;
+}
+
+async function resetCalibration(): Promise<void> {
+  if (calibrationBusy) return;
+  const result = await skyfall.updateConfig({
+    mouse: { calibration: { ...DEFAULT_POINTER_CORRECTION } },
+  });
+  if (result.ok) {
+    applyState(result.state);
+    calibrationReport = null;
+    calibrationNotice = { text: "Kalibrasyon düzeltmesi sıfırlandı; varsayılan eşleme kullanılıyor.", tone: "ok" };
+    if (calibrationBackdrop.hidden) setSaveStatus("Kalibrasyon sıfırlandı.", "ok");
+  } else {
+    calibrationNotice = { text: result.errors[0] ?? "Kalibrasyon sıfırlanamadı.", tone: "error" };
+    if (calibrationBackdrop.hidden) setSaveStatus(calibrationNotice.text, "error");
+  }
+  if (!calibrationBackdrop.hidden) renderCalibration();
+}
+
+function captureNextPointerDown(timeoutMs: number): {
+  promise: Promise<PointerEvent | null>;
+  cancel: () => void;
+} {
+  let settled = false;
+  let handler: ((event: PointerEvent) => void) | null = null;
+  let timer = 0;
+  let resolvePromise: (event: PointerEvent | null) => void = () => {};
+  const cleanup = () => {
+    if (handler) window.removeEventListener("pointerdown", handler, true);
+    handler = null;
+    if (timer) window.clearTimeout(timer);
+    timer = 0;
+  };
+  const finish = (event: PointerEvent | null) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    resolvePromise(event);
+  };
+  const promise = new Promise<PointerEvent | null>((resolve) => {
+    resolvePromise = resolve;
+    handler = (event: PointerEvent) => finish(event);
+    window.addEventListener("pointerdown", handler, true);
+    timer = window.setTimeout(() => finish(null), timeoutMs);
+  });
+  return {
+    promise,
+    cancel: () => finish(null),
+  };
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+async function runCalibrationTest(): Promise<void> {
+  if (calibrationBusy) return;
+  const blocker = calibrationHelperBlocker();
+  if (blocker) {
+    calibrationNotice = { text: blocker, tone: "error" };
+    calibrationReport = null;
+    renderCalibration();
+    return;
+  }
+  calibrationBusy = true;
+  calibrationNotice = null;
+  calibrationReport = null;
+  calibrationAttempt = 0;
+  calibrationHits = 0;
+  calibrationDotHidden = true;
+  const samples: CalibrationSample[] = [];
+  const comparisons: Array<{ target: NormalizedPoint; actual: NormalizedPoint }> = [];
+  const rows: Array<{ index: number; errorPx: number | null; hit: boolean }> = [];
+  let primary: PointerRect | null = null;
+  let calibrationLockRequested = false;
+  renderCalibration();
+  try {
+    // Hold the helper's mouse lock for the whole calibration run so physical
+    // mouse input cannot knock the pointer off the random targets. Esc x2.
+    calibrationLockRequested = true;
+    const lock = await skyfall.setCalibrationLock(true);
+    if (!lock.ok) {
+      throw new Error(lock.message ?? "Fare kilidi etkinleştirilemedi; kalibrasyon başlatılmadı.");
+    }
+    while (
+      calibrationHits < CALIBRATION_TARGET_HITS &&
+      calibrationAttempt < CALIBRATION_MAX_CLICKS
+    ) {
+      const target = nextCalibrationTarget();
+      if (!target) throw new Error("Kalibrasyon tahtası bulunamadı.");
+      placeCalibrationTarget(target);
+      calibrationDotHidden = false;
+      renderCalibration();
+      // Let the fresh dot paint before the real pointer starts moving.
+      await waitMs(calibrationAttempt === 0 ? 260 : 180);
+      const rect = calibrationDot.getBoundingClientRect();
+      const fx = Math.max(
+        0,
+        Math.min(1, (rect.left + rect.width / 2) / Math.max(1, window.innerWidth)),
+      );
+      const fy = Math.max(
+        0,
+        Math.min(1, (rect.top + rect.height / 2) / Math.max(1, window.innerHeight)),
+      );
+      const clickIndex = calibrationAttempt;
+      const capture = captureNextPointerDown(12000);
+      let result: import("../bridge.ts").CalibrationClickResult;
+      try {
+        result = await skyfall.calibrateClick({ x: fx, y: fy });
+      } catch (error) {
+        capture.cancel();
+        throw error;
+      }
+      if (!result.ok) {
+        capture.cancel();
+        throw new Error(result.message);
+      }
+      // The synthetic click lands while the host call is in flight; give the
+      // renderer event loop a moment to deliver pointerdown before scoring.
+      await waitMs(100);
+      capture.cancel();
+      const event = await capture.promise;
+      let hit = false;
+      let errorPx: number | null = null;
+      if (event) {
+        if (!primary) primary = result.primary;
+        const landingPhysical = {
+          x: result.viewport.left + (event.clientX / Math.max(1, window.innerWidth)) * result.viewport.width,
+          y: result.viewport.top + (event.clientY / Math.max(1, window.innerHeight)) * result.viewport.height,
+        };
+        const actual = pixelToNormalized(landingPhysical, result.primary);
+        const scoredTarget = pixelToNormalized(result.expected, result.primary);
+        errorPx = calibrationErrorPx(scoredTarget, actual, result.primary);
+        hit = errorPx <= CALIBRATION_DOT_RADIUS_PX;
+        samples.push({ input: result.input, actual });
+        comparisons.push({ target: scoredTarget, actual });
+      }
+      rows.push({
+        index: clickIndex,
+        errorPx: errorPx === null ? null : Math.round(errorPx * 10) / 10,
+        hit,
+      });
+      calibrationAttempt += 1;
+      if (hit) calibrationHits += 1;
+      // The clicked dot disappears at once; the loop places the next dot at a
+      // new random spot after a short gap.
+      calibrationDotHidden = true;
+      renderCalibration();
+      await waitMs(120);
+    }
+    if (calibrationHits < CALIBRATION_TARGET_HITS) {
+      throw new Error(
+        `${CALIBRATION_MAX_CLICKS} tıklamada ${CALIBRATION_TARGET_HITS} isabet gerekliyken ${calibrationHits} isabet oldu; kalibrasyon kaydedilmedi. Tekrar deneyin.`,
+      );
+    }
+    if (!primary || samples.length < 3) {
+      throw new Error(
+        "Yeterli tıklama ölçülemedi; kalibrasyon kaydedilmedi. Ana pencereyi öne getirip tekrar deneyin.",
+      );
+    }
+    const correction = fitPointerCorrection(samples, primary.width, primary.height);
+    const summary = summarizeCalibrationErrors(comparisons, primary);
+    const saved = await skyfall.updateConfig({ mouse: { calibration: correction } });
+    if (!saved.ok) throw new Error(saved.errors[0] ?? "Kalibrasyon kaydedilemedi.");
+    applyState(saved.state);
+    calibrationReport = {
+      meanPx: summary.meanPx,
+      maxPx: summary.maxPx,
+      hits: calibrationHits,
+      clicks: calibrationAttempt,
+      rows,
+      savedCorrection: correction,
+      accurate:
+        summary.meanPx <= CALIBRATION_ACCURATE_MEAN_PX && rows.every((row) => row.hit),
+    };
+  } catch (error) {
+    calibrationDotHidden = true;
+    calibrationNotice = {
+      text: error instanceof Error ? error.message : "Kalibrasyon başarısız oldu.",
+      tone: "error",
+    };
+  } finally {
+    if (calibrationLockRequested) {
+      try {
+        await skyfall.setCalibrationLock(false);
+      } catch {
+        // The helper also drops the lock on its exit path.
+      }
+    }
+    calibrationBusy = false;
+    placePreviewCalibrationDot();
+    renderCalibration();
+  }
+}
+
+function appendCalibrationControls(panel: HTMLElement): void {
+  const group = h("section", "settings-group");
+  group.dataset.groupTitle = "FARE KALİBRASYONU";
+  group.append(h("div", "settings-group-title", "FARE KALİBRASYONU"));
+  const row = h("div", "field");
+  const info = h("div", "field-info");
+  info.append(
+    h("span", "field-label", "Tıklama doğruluğu"),
+    h(
+      "span",
+      "field-help",
+      `${calibrationSummaryLabel()} Rastgele noktalı test, 15 tıklama içinde 10 isabet ister; tıklamaların hedefe göre sapmasını ölçer ve koordinat düzeltmesini kaydeder.`,
+    ),
+  );
+  const control = h("div", "field-control calibration-settings-actions");
+  const open = h("button", "btn btn-sm", "Kalibrasyonu aç");
+  open.type = "button";
+  open.addEventListener("click", () => openCalibration());
+  const reset = h("button", "btn btn-ghost btn-sm", "Sıfırla");
+  reset.type = "button";
+  reset.disabled = !hasSavedCorrection();
+  reset.addEventListener("click", () => {
+    void resetCalibration();
+  });
+  control.append(open, reset);
+  row.append(info, control);
+  group.append(row);
+  panel.append(group);
+}
+
+/* ---------- Authority center (Tüm yetkiler) ---------- */
+
+type AuthorityDecision = "allow" | "ask" | "deny";
+type AuthorityTone = "mint" | "amber" | "danger" | "muted" | "info";
+
+const AUTHORITY_DECISION_LABELS: Record<AuthorityDecision, string> = {
+  allow: "İzin ver",
+  ask: "Onay iste",
+  deny: "Engelle",
+};
+
+const AUTHORITY_KIND_LABELS: Record<ActionKind, string> = {
+  look: "Ekranı ve hedefleri oku",
+  move: "İşaretçiyi taşı",
+  click: "Sol tıkla",
+  double_click: "Çift tıkla",
+  right_click: "Sağ tıkla",
+  middle_click: "Orta tıkla",
+  drag: "Sürükle",
+  scroll: "Kaydır",
+  type: "Metin yaz",
+  press: "Tuşa bas",
+  hotkey: "Kısayol tuşla",
+  wait: "Bekle",
+  focus_window: "Pencereyi öne getir",
+  window: "Pencereyi yönet",
+  launch_app: "Uygulama başlat",
+  open: "Bağlantı / uygulama aç",
+  clipboard_read: "Panoyu oku",
+  clipboard_write: "Panoya yaz",
+  invoke: "Arayüz öğesini çalıştır",
+  set_value: "Arayüz öğesine değer yaz",
+  list_windows: "Pencereleri listele",
+  say: "Sesli yanıt oluştur",
+  done: "Görevi bitir",
+};
+
+const AUTHORITY_RULE_GROUPS: Array<{ title: string; kinds: ActionKind[] }> = [
+  {
+    title: "FARE VE İŞARETÇİ",
+    kinds: ["move", "click", "double_click", "right_click", "middle_click", "drag", "scroll"],
+  },
+  { title: "KLAVYE", kinds: ["type", "press", "hotkey"] },
+  {
+    title: "UYGULAMALAR, PENCERELER, PANO VE ARAYÜZ",
+    kinds: [
+      "launch_app",
+      "open",
+      "focus_window",
+      "window",
+      "list_windows",
+      "clipboard_read",
+      "clipboard_write",
+      "invoke",
+      "set_value",
+    ],
+  },
+  { title: "EKRAN", kinds: ["look"] },
+  { title: "DİĞER EYLEMLER", kinds: ["wait", "say", "done"] },
+];
+
+const AUTHORITY_DUCK_REASONS: Record<HostState["voice"]["duck"]["reason"], string> = {
+  off: "kapalı",
+  speaking: "Skyfall konuşuyor",
+  listening: "mikrofon dinliyor / görev sürüyor",
+  pc_audio: "PC sesi algılandı",
+  restoring: "önceki ses düzeyine dönülüyor",
+  idle: "beklemede",
+};
+
+function authorityEffectiveRule(kind: ActionKind): AuthorityDecision {
+  const override = state?.config.safety.rules[kind];
+  if (override === "allow" || override === "ask" || override === "deny") return override;
+  return DEFAULT_RULES[kind];
+}
+
+function authorityRuleHelp(kind: ActionKind): string {
+  const base = `Varsayılan: ${AUTHORITY_DECISION_LABELS[DEFAULT_RULES[kind]]}`;
+  if (kind === "hotkey") return `${base} · Yıkıcı kısayollar her zaman onay ister; şifre alanında her zaman engellenir.`;
+  if (kind === "window") return `${base} · Pencere kapatma her zaman onay ister.`;
+  if (
+    kind === "type" ||
+    kind === "press" ||
+    kind === "set_value" ||
+    kind === "clipboard_read" ||
+    kind === "clipboard_write"
+  ) {
+    return `${base} · Şifre alanı odaktayken her zaman engellenir.`;
+  }
+  return base;
+}
+
+function authorityGroup(title: string, note: string | null, rows: HTMLElement[]): HTMLElement {
+  const group = h("section", "authority-group");
+  const head = h("div", "authority-group-head");
+  head.append(h("h4", "authority-group-title", title));
+  if (note) head.append(h("p", "authority-group-note", note));
+  group.append(head, ...rows);
+  return group;
+}
+
+function authorityStatusBadge(text: string, tone: AuthorityTone, detail?: string): HTMLElement {
+  const wrap = h("div", "authority-state");
+  wrap.append(badge(text, tone));
+  if (detail) wrap.append(h("span", "authority-state-text", detail));
+  return wrap;
+}
+
+function authorityInfoRow(
+  label: string,
+  help: string,
+  status: string | HTMLElement,
+): HTMLElement {
+  const row = h("div", "authority-row");
+  const info = h("div", "authority-row-info");
+  info.append(h("span", "authority-row-label", label), h("span", "authority-row-help", help));
+  const control = h("div", "authority-row-control");
+  if (typeof status === "string") {
+    const stateWrap = h("div", "authority-state");
+    stateWrap.append(h("span", "authority-state-text", status));
+    control.append(stateWrap);
+  } else {
+    control.append(status);
+  }
+  row.append(info, control);
+  return row;
+}
+
+function authoritySwitchButton(
+  label: string,
+  checked: boolean,
+  ariaLabel: string,
+  title: string,
+  onToggle: (next: boolean) => void,
+  disabled = false,
+  key?: string,
+): HTMLButtonElement {
+  const button = h("button", "authority-switch", label);
+  button.type = "button";
+  button.setAttribute("role", "switch");
+  button.setAttribute("aria-checked", String(checked));
+  button.setAttribute("aria-label", ariaLabel);
+  button.title = title;
+  button.disabled = disabled;
+  if (key) button.dataset.authorityKey = key;
+  button.addEventListener("click", () => {
+    if (!disabled) onToggle(!checked);
+  });
+  return button;
+}
+
+function authorityToggleRow(
+  label: string,
+  help: string,
+  checked: boolean,
+  key: string,
+  onToggle: (next: boolean) => void,
+): HTMLElement {
+  const row = h("div", "authority-row");
+  const info = h("div", "authority-row-info");
+  info.append(h("span", "authority-row-label", label), h("span", "authority-row-help", help));
+  const control = h("div", "authority-row-control authority-switches");
+  control.append(
+    authoritySwitchButton(
+      checked ? "Açık" : "Kapalı",
+      checked,
+      label,
+      `${label}: ${checked ? "açık" : "kapalı"}`,
+      onToggle,
+      false,
+      key,
+    ),
+  );
+  row.append(info, control);
+  return row;
+}
+
+function authorityRuleRow(kind: ActionKind): HTMLElement {
+  const label = AUTHORITY_KIND_LABELS[kind];
+  const row = h("div", "authority-row");
+  const info = h("div", "authority-row-info");
+  info.append(h("span", "authority-row-label", label), h("span", "authority-row-help", authorityRuleHelp(kind)));
+  const seg = h("div", "authority-seg");
+  seg.setAttribute("role", "group");
+  seg.setAttribute("aria-label", `${label} kuralı`);
+  const current = authorityEffectiveRule(kind);
+  for (const decision of ["allow", "ask", "deny"] as const) {
+    const button = h("button", "authority-choice", AUTHORITY_DECISION_LABELS[decision]);
+    button.type = "button";
+    button.dataset.decision = decision;
+    button.dataset.authorityKey = `rule:${kind}:${decision}`;
+    button.setAttribute("aria-pressed", String(current === decision));
+    button.setAttribute("aria-label", `${label}: ${AUTHORITY_DECISION_LABELS[decision]}`);
+    button.addEventListener("click", () => {
+      if (authorityEffectiveRule(kind) === decision) return;
+      void applyAuthorityPatch(
+        buildPatch(`safety.rules.${kind}`, decision),
+        `${label}: ${AUTHORITY_DECISION_LABELS[decision]} olarak kaydedildi.`,
+      );
+    });
+    seg.append(button);
+  }
+  row.append(info, seg);
+  return row;
+}
+
+function authorityProviderRow(s: HostState, provider: HostState["providers"][number]): HTMLElement {
+  const row = h("div", "authority-row authority-provider-row");
+  const info = h("div", "authority-row-info");
+  info.append(
+    h(
+      "span",
+      "authority-row-label",
+      `${provider.name} (${provider.id})${provider.active ? " · etkin" : ""}`,
+    ),
+  );
+  const frameConsent = s.config.providers.profiles[provider.id]?.consentToSendFrames === true;
+  const blocker = provider.blockers[0]?.message;
+  const helpText = provider.local
+    ? "Yerel uç nokta; bulut izni gerekmez."
+    : blocker
+      ? blocker
+      : provider.framesAllowed
+        ? "Metin isteği ve ekran kareleri bu sağlayıcıya gönderilebilir."
+        : "Metin izni açık; ekran kareleri için kare izni ve bulut paylaşımı da gerekir.";
+  info.append(h("span", "authority-row-help", helpText));
+  const control = h("div", "authority-row-control authority-switches");
+  if (provider.local) {
+    control.append(badge("YEREL", "mint"));
+  } else {
+    const textConsent = s.config.privacy.providerConsent[provider.id] === true;
+    control.append(
+      authoritySwitchButton(
+        "Metin",
+        textConsent,
+        `${provider.name} metin izni`,
+        `${provider.name} metin izni: ${textConsent ? "açık" : "kapalı"}`,
+        (next) => {
+          void applyAuthorityPatch(
+            { privacy: { providerConsent: { [provider.id]: next } } },
+            `${provider.name}: metin izni ${next ? "açıldı" : "kapatıldı"}.`,
+          );
+        },
+        false,
+        `provider:${provider.id}:text`,
+      ),
+      authoritySwitchButton(
+        "Kare",
+        frameConsent,
+        `${provider.name} kare izni`,
+        provider.vision
+          ? `${provider.name} ekran karesi izni: ${frameConsent ? "açık" : "kapalı"}`
+          : `${provider.name} görüntü kabul etmiyor`,
+        (next) => {
+          void applyAuthorityPatch(
+            { providers: { profiles: { [provider.id]: { consentToSendFrames: next } } } },
+            `${provider.name}: ekran karesi izni ${next ? "açıldı" : "kapatıldı"}.`,
+          );
+        },
+        !provider.vision,
+        `provider:${provider.id}:frames`,
+      ),
+    );
+  }
+  row.append(info, control);
+  return row;
+}
+
+function authorityHelperStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
+  if (!s.helper.running) {
+    return {
+      text: "KAPALI",
+      tone: "danger",
+      detail: s.helper.lastError ?? "Yerel yardımcı çalışmıyor; gerçek tıklama ve tuş girdisi yok.",
+    };
+  }
+  if (s.helper.dryRun === true) {
+    return {
+      text: "DRY-RUN",
+      tone: "amber",
+      detail: "Yardımcı gerçek girdi uygulamıyor; yalnızca plan ve yerel algı çalışır.",
+    };
+  }
+  if (s.helper.armed === false) {
+    return {
+      text: "DEVRE DIŞI",
+      tone: "amber",
+      detail: "Acil durdurma sonrası yardımcı yeniden etkinleştirilmedi; girdi uygulanmaz.",
+    };
+  }
+  return {
+    text: "ETKİN",
+    tone: "mint",
+    detail: `Yerel yardımcı çalışıyor${s.helper.version ? ` · sürüm ${s.helper.version}` : ""}.`,
+  };
+}
+
+function authorityPerceptionStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
+  const p = s.perception;
+  if (p.captureError) return { text: "HATA", tone: "danger", detail: p.captureError };
+  if (p.active) {
+    return {
+      text: "AKTİF",
+      tone: "mint",
+      detail: `${Math.round(p.achievedFps)}/${Math.round(p.targetFps)} FPS · ${p.frames} kare · ${p.targets} hedef · yerel, buluta gönderilmez`,
+    };
+  }
+  return { text: "PASİF", tone: "muted", detail: "Ekran algısı etkin değil." };
+}
+
+function authorityDuckStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
+  const d = s.voice.duck;
+  const percent = Math.round(d.volume * 100);
+  const reason = AUTHORITY_DUCK_REASONS[d.reason] ?? d.reason;
+  if (!d.available) {
+    return {
+      text: "KULLANILAMIYOR",
+      tone: "muted",
+      detail: d.error ?? "Yerel yardımcı sistem sesi denetimini sunmuyor.",
+    };
+  }
+  if (!d.enabled) {
+    return { text: "KAPALI", tone: "muted", detail: "Kısma kapalı; PC sesi izlenmiyor." };
+  }
+  if (d.ducked) {
+    return {
+      text: "KISILDI",
+      tone: "info",
+      detail: `PC sesi %${percent}${d.muted ? " (sistem sessiz)" : ""} · neden: ${reason}. Skyfall sesi asla açmaz; elle değiştirirseniz ona uyar.`,
+    };
+  }
+  if (d.active) {
+    return { text: "İZLENİYOR", tone: "mint", detail: `PC sesi %${percent} · neden: ${reason}.` };
+  }
+  return { text: "BEKLEMEDE", tone: "muted", detail: `PC sesi %${percent} · neden: ${reason}.` };
+}
+
+function authorityMicStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
+  const v = s.voice;
+  const hotkey = `${v.hotkey} · ${v.hotkeyRegistered ? "kısayol kayıtlı" : `kısayol kayıtlı değil${v.hotkeyError ? ` (${v.hotkeyError})` : ""}`}`;
+  if (!v.enabled) {
+    return { text: "KAPALI", tone: "muted", detail: `Ses özelliği kapalı · ${hotkey}` };
+  }
+  if (v.live.active) {
+    return {
+      text: "CANLI",
+      tone: v.live.muted ? "amber" : "mint",
+      detail: `Canlı oturum${v.live.muted ? " · mikrofon sessize alındı" : ""} · ${hotkey}`,
+    };
+  }
+  if (v.listening) return { text: "DİNLİYOR", tone: "info", detail: `Mikrofon açık · ${hotkey}` };
+  if (v.speaking) return { text: "KONUŞUYOR", tone: "info", detail: `Yanıt seslendiriliyor · ${hotkey}` };
+  return { text: "HAZIR", tone: "muted", detail: `Mikrofon kapalı; kısayol veya düğmeyle açılır · ${hotkey}` };
+}
+
+function authorityGeminiStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
+  const g = s.voice.gemini;
+  const permitted = g.permitted;
+  const key = g.keyConfigured ? "anahtar hazır" : "anahtar yok";
+  if (!permitted) {
+    return {
+      text: "İZİNSİZ",
+      tone: "muted",
+      detail: `${g.model} · ${key} · bulut ses paylaşımı veya Google/Gemini ses izni kapalı.`,
+    };
+  }
+  if (!g.keyConfigured) {
+    return {
+      text: "İZİNLİ",
+      tone: "amber",
+      detail: `${g.model} · izin açık ama ${key}; Ayarlar → Ses bölümünden ekleyin.`,
+    };
+  }
+  return {
+    text: g.active ? "ETKİN" : "HAZIR",
+    tone: "mint",
+    detail: `${g.model} · ${key}${g.error ? ` · ${g.error}` : ""}`,
+  };
+}
+
+function authorityIntegrationStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
+  const info = s.integrations;
+  const where = `${info.host}:${info.port}`;
+  const parts = [
+    `MCP ${info.mcpEnabled ? "açık" : "kapalı"}`,
+    `CLI ${info.cliEnabled ? "açık" : "kapalı"}`,
+    `token ${info.tokenAvailable ? "hazır" : "yok"}`,
+  ];
+  if (info.error) {
+    return { text: "HATA", tone: "danger", detail: `${info.error} · ${where} · ${parts.join(" · ")}` };
+  }
+  if (info.running) {
+    return { text: "ÇALIŞIYOR", tone: "mint", detail: `${where} · ${parts.join(" · ")}` };
+  }
+  if (info.mcpEnabled || info.cliEnabled) {
+    return { text: "BAŞLATILIYOR", tone: "amber", detail: `${where} · ${parts.join(" · ")}` };
+  }
+  return { text: "KAPALI", tone: "muted", detail: "Yerel köprü kapalı; dış erişim yok." };
+}
+
+function authoritySummaryBadges(s: HostState): HTMLSpanElement[] {
+  const mode = s.config.agent.mode;
+  const modeTone: AuthorityTone =
+    mode === "live" ? "mint" : mode === "drive" || mode === "background" ? "info" : "muted";
+  const helper = authorityHelperStatus(s);
+  const helperTone: AuthorityTone = !s.helper.running
+    ? "danger"
+    : s.helper.dryRun === true
+      ? "amber"
+      : s.helper.armed === false
+        ? "amber"
+        : "mint";
+  const helperLabel = !s.helper.running
+    ? "Yardımcı: kapalı"
+    : s.helper.dryRun === true
+      ? "Yardımcı: dry-run"
+      : s.helper.armed === false
+        ? "Yardımcı: devre dışı"
+        : "Yardımcı: etkin";
+  const badges: HTMLSpanElement[] = [
+    badge(`Mod: ${MODE_INFO[mode].label}`, modeTone),
+    badge(helperLabel, helperTone),
+    badge(
+      s.killSwitch.armed ? "Acil durdurma: etkin" : "Acil durdurma: devrede",
+      s.killSwitch.armed ? "mint" : "danger",
+    ),
+  ];
+  if (s.agent.running) badges.push(badge("Görev sürüyor", "info"));
+  const anyFrames = s.providers.some((provider) => provider.framesAllowed);
+  if (s.config.privacy.localOnly) {
+    badges.push(badge("Yalnızca yerel mod", "mint"));
+  } else if (anyFrames || s.voice.gemini.permitted) {
+    badges.push(badge("Bulut paylaşımı açık", "amber"));
+  } else {
+    badges.push(badge("Bulut paylaşımı kapalı", "muted"));
+  }
+  return badges;
+}
+
+function authoritySignatureOf(s: HostState): string {
+  const d = s.voice.duck;
+  return JSON.stringify({
+    cfg: [
+      s.config.agent.mode,
+      s.config.mouse,
+      s.config.voice.enabled,
+      s.config.voice.duck,
+      s.config.voice.hotkey,
+      s.config.voice.liveMode,
+      s.config.privacy.localOnly,
+      s.config.privacy.shareFramesWithCloud,
+      s.config.privacy.shareAudioWithCloud,
+      s.config.privacy.providerConsent,
+      s.config.privacy.storeTypedText,
+      s.config.privacy.storeScreenshots,
+      s.config.safety.rules,
+      s.config.safety.killSwitch,
+      s.config.memory.enabled,
+      s.config.integrations,
+    ],
+    helper: [s.helper.running, s.helper.dryRun, s.helper.armed, s.helper.version, s.helper.lastError],
+    kill: [s.killSwitch.armed, s.killSwitch.lastTriggeredAt],
+    agent: s.agent.running,
+    voice: [
+      s.voice.enabled,
+      s.voice.listening,
+      s.voice.speaking,
+      s.voice.live.active,
+      s.voice.live.muted,
+      s.voice.live.phase,
+      s.voice.hotkeyRegistered,
+      s.voice.hotkeyError,
+      s.voice.gemini.permitted,
+      s.voice.gemini.keyConfigured,
+      s.voice.gemini.model,
+      s.voice.gemini.active,
+      s.voice.gemini.error,
+    ],
+    duck: [
+      d.enabled,
+      d.available,
+      d.active,
+      d.ducked,
+      d.pcAudio,
+      d.muted,
+      Math.round(d.volume * 100),
+      d.reason,
+      d.error,
+    ],
+    perception: [
+      s.perception.active,
+      s.perception.frames,
+      Math.round(s.perception.achievedFps),
+      Math.round(s.perception.targetFps),
+      s.perception.targets,
+      s.perception.captureError,
+    ],
+    integrations: [
+      s.integrations.running,
+      s.integrations.error,
+      s.integrations.port,
+      s.integrations.host,
+      s.integrations.tokenAvailable,
+      s.integrations.mcpEnabled,
+      s.integrations.cliEnabled,
+    ],
+    providers: s.providers.map((provider) => [
+      provider.id,
+      provider.name,
+      provider.local,
+      provider.vision,
+      provider.active,
+      provider.framesAllowed,
+      provider.blockers.map((item) => item.message),
+      s.config.providers.profiles[provider.id]?.consentToSendFrames === true,
+      s.config.privacy.providerConsent[provider.id] === true,
+    ]),
+    memory: [
+      s.memory.enabled,
+      s.memory.persistent,
+      s.memory.facts.length,
+      s.memory.preferences.length,
+      s.memory.error,
+    ],
+    vault: [s.vault.persistent, s.vault.error],
+    notice: authorityNotice,
+  });
+}
+
+async function applyAuthorityPatch(patch: unknown, okText: string): Promise<void> {
+  if (!state) return;
+  authorityNotice = null;
+  const result = await skyfall.updateConfig(patch);
+  if (!result.ok) {
+    authorityNotice = { text: result.errors[0] ?? "Yetki güncellenemedi.", tone: "error" };
+    renderAuthority(true);
+    return;
+  }
+  authorityNotice = { text: okText, tone: "ok" };
+  applyState(result.state);
+  renderAuthority(true);
+}
+
+function renderAuthority(force = false): void {
+  if (authorityBackdrop.hidden) {
+    authoritySignatureCache = "";
+    return;
+  }
+  const s = state;
+  if (!s) {
+    authoritySummary.replaceChildren();
+    authorityNoticeBox.hidden = true;
+    authorityBody.replaceChildren(h("p", "authority-group-note", "Durum yükleniyor…"));
+    authoritySignatureCache = "";
+    return;
+  }
+  const signature = authoritySignatureOf(s);
+  if (!force && signature === authoritySignatureCache) return;
+  authoritySignatureCache = signature;
+
+  if (authorityNotice) {
+    authorityNoticeBox.hidden = false;
+    authorityNoticeBox.textContent = authorityNotice.text;
+    authorityNoticeBox.className =
+      authorityNotice.tone === "ok"
+        ? "authority-notice authority-notice-ok"
+        : "authority-notice authority-notice-error";
+  } else {
+    authorityNoticeBox.hidden = true;
+    authorityNoticeBox.textContent = "";
+    authorityNoticeBox.className = "authority-notice";
+  }
+
+  const scrollTop = authorityBody.scrollTop;
+  const activeEl = document.activeElement;
+  const focusedKey =
+    activeEl instanceof HTMLElement && authorityBody.contains(activeEl)
+      ? (activeEl.dataset.authorityKey ?? null)
+      : null;
+
+  authoritySummary.replaceChildren(...authoritySummaryBadges(s));
+
+  const ruleGroup = (title: string, kindList: ActionKind[]): HTMLElement =>
+    authorityGroup(title, null, kindList.map((kind) => authorityRuleRow(kind)));
+
+  const groups: HTMLElement[] = [];
+
+  // 1. Mouse and pointer
+  const mouseRows: HTMLElement[] = [
+    authorityToggleRow(
+      "Fare denetimi",
+      "Kapatılırsa işaretçi hareketi, tıklama, sürükleme ve kaydırma yapılamaz.",
+      s.config.mouse.enabled,
+      "toggle:mouse.enabled",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("mouse.enabled", next),
+          `Fare denetimi ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    ...AUTHORITY_RULE_GROUPS[0]!.kinds.map((kind) => authorityRuleRow(kind)),
+    authorityInfoRow(
+      "Kalibrasyon",
+      "Rastgele noktalı tıklama testi, 15 tıklama içinde 10 isabet ister; tıklamaların gerçekte nereye indiğini ölçer ve yalnızca bu ekran çözünürlüğünde geçerli bir düzeltme kaydeder.",
+      calibrationSummaryLabel(),
+    ),
+    authorityInfoRow(
+      "Yavaş fare",
+      "Açıkken işaretçi hareketi ve tıklama öncesi oturma süresi yavaşlatılır; tıklama doğruluğu değişmez.",
+      s.config.mouse.slowMode
+        ? `Açık · ×${s.config.mouse.slowFactor} yavaş hareket`
+        : "Kapalı · normal hız",
+    ),
+  ];
+  groups.push(
+    authorityGroup(
+      "FARE VE İŞARETÇİ",
+      "Her eylem türü için yerel kural geçerlidir. 'Engelle' seçilen eylem model ne isterse istesin çalışmaz.",
+      mouseRows,
+    ),
+  );
+
+  // 2. Keyboard
+  const keyboardRows: HTMLElement[] = [
+    ...AUTHORITY_RULE_GROUPS[1]!.kinds.map((kind) => authorityRuleRow(kind)),
+    authorityInfoRow(
+      "Şifre alanı kilidi",
+      "Şifre alanı odaktayken yazma, tuş, kısayol, pano ve değer atama her zaman engellenir; bu kilit config'ten kapatılamaz.",
+      authorityStatusBadge("KİLİTLİ", "mint", "blockSecureFields = true"),
+    ),
+    authorityInfoRow(
+      "Yıkıcı kısayollar",
+      "Kural 'İzin ver' olsa bile her zaman onay istenir.",
+      "Alt+F4 · Ctrl+Alt+Del · Ctrl+Shift+Esc · Win+L",
+    ),
+  ];
+  groups.push(
+    authorityGroup("KLAVYE", "Klavye girdisi gerçek yardımcı üzerinden gönderilir; dry-run modunda uygulanmaz.", keyboardRows),
+  );
+
+  // 3. Apps, windows, clipboard, UIA
+  const appRows: HTMLElement[] = AUTHORITY_RULE_GROUPS[2]!.kinds.map((kind) => authorityRuleRow(kind));
+  groups.push(
+    authorityGroup(
+      "UYGULAMALAR, PENCERELER, PANO VE ARAYÜZ",
+      "Pencere kapatma her zaman onay ister. UIA invoke/set_value erişilebilirlik ağacı üzerinden tıklama ve değer yazma yetkisidir; şifre alanlarında engellenir.",
+      appRows,
+    ),
+  );
+
+  // 4. Screen, perception and cloud sharing
+  const activeProvider = s.providers.find((provider) => provider.active);
+  const shareRows: HTMLElement[] = [
+    ...AUTHORITY_RULE_GROUPS[3]!.kinds.map((kind) => authorityRuleRow(kind)),
+    (() => {
+      const status = authorityPerceptionStatus(s);
+      return authorityInfoRow(
+        "Yerel ekran algısı",
+        "Ekran kareleri ve arayüz öğeleri bu bilgisayarda işlenir. Kareler buluta ancak aşağıdaki izinlerle gider.",
+        authorityStatusBadge(status.text, status.tone, status.detail),
+      );
+    })(),
+    authorityToggleRow(
+      "Yalnızca yerel mod",
+      "Açıkken hiçbir bulut sağlayıcıya istek, ekran karesi veya mikrofon sesi gönderilmez; yalnızca 127.0.0.1 / localhost profilleri çalışır.",
+      s.config.privacy.localOnly,
+      "toggle:privacy.localOnly",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("privacy.localOnly", next),
+          `Yalnızca yerel mod ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    authorityToggleRow(
+      "Bulutla ekran karesi paylaş",
+      "Küresel anahtar. Kare gönderimi için ayrıca sağlayıcının metin izni, kare izni ve yerel modun kapalı olması gerekir.",
+      s.config.privacy.shareFramesWithCloud,
+      "toggle:privacy.shareFramesWithCloud",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("privacy.shareFramesWithCloud", next),
+          `Bulutla ekran karesi paylaşımı ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    authorityToggleRow(
+      "Bulutla mikrofon sesi paylaş",
+      "Gemini Live bulut sesi için ortak anahtar. Ayrıca Google/Gemini ses izni ve Gemini API anahtarı gerekir; varsayılan kapalıdır.",
+      s.config.privacy.shareAudioWithCloud,
+      "toggle:privacy.shareAudioWithCloud",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("privacy.shareAudioWithCloud", next),
+          `Bulutla mikrofon sesi paylaşımı ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    (() => {
+      const status = authorityGeminiStatus(s);
+      return authorityInfoRow(
+        "Gemini Live sesi",
+        "Bulut sesi yalnızca yerel mod kapalıyken, bulut ses paylaşımı ve Google/Gemini ses izni açıkken ve anahtar varken kullanılabilir.",
+        authorityStatusBadge(status.text, status.tone, status.detail),
+      );
+    })(),
+    (() => {
+      if (!activeProvider) {
+        return authorityInfoRow(
+          "Etkin sağlayıcı",
+          "Sağlayıcı seçilmedi.",
+          authorityStatusBadge("YOK", "muted", "Ayarlar → Sağlayıcı & Model bölümünden seçin."),
+        );
+      }
+      const frameDetail = activeProvider.framesAllowed ? "kareler izinli" : "kareler engelli";
+      const blocker = activeProvider.blockers[0]?.message;
+      return authorityInfoRow(
+        "Etkin sağlayıcı",
+        blocker ?? "Kare izni; sağlayıcı izni, küresel kare anahtarı ve yerel modun kapalı olmasıyla birlikte değerlendirilir.",
+        authorityStatusBadge(
+          activeProvider.framesAllowed ? "İZİNLİ" : "ENGELLİ",
+          activeProvider.framesAllowed ? "mint" : activeProvider.local ? "muted" : "amber",
+          `${activeProvider.name} — ${activeProvider.model} · ${frameDetail}`,
+        ),
+      );
+    })(),
+  ];
+  groups.push(
+    authorityGroup(
+      "EKRAN, ALGI VE BULUT PAYLAŞIMI",
+      "Yerel algı 45–60 FPS hedefiyle bu bilgisayarda çalışır. Bulut paylaşımı varsayılan kapalıdır ve her sağlayıcı için ayrı izin ister.",
+      shareRows,
+    ),
+  );
+
+  // 5. Provider permissions
+  const providerRows: HTMLElement[] = s.providers.map((provider) => authorityProviderRow(s, provider));
+  if (providerRows.length === 0) {
+    providerRows.push(h("p", "authority-group-note", "Tanımlı sağlayıcı yok."));
+  }
+  groups.push(
+    authorityGroup(
+      "SAĞLAYICI İZİNLERİ",
+      "Bulut sağlayıcıları için metin izni ve ekran karesi izni ayrı ayrı verilir. Yerel sağlayıcılar bulut izni gerektirmez.",
+      providerRows,
+    ),
+  );
+
+  // 6. Microphone, voice and ducking
+  const micStatus = authorityMicStatus(s);
+  const duckStatus = authorityDuckStatus(s);
+  const duck = s.config.voice.duck;
+  const voiceRows: HTMLElement[] = [
+    authorityToggleRow(
+      "Mikrofon ve sesli komutlar",
+      "Kapatılırsa Skyfall mikrofonu açmaz; sesli komut, dikte ve canlı ses oturumu çalışmaz.",
+      s.config.voice.enabled,
+      "toggle:voice.enabled",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("voice.enabled", next),
+          `Mikrofon ve sesli komutlar ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    authorityInfoRow(
+      "Mikrofon durumu",
+      "Mikrofon yalnızca siz kısayolu veya düğmeyi kullandığınızda açılır; kayıt diske yazılmaz.",
+      authorityStatusBadge(micStatus.text, micStatus.tone, micStatus.detail),
+    ),
+    authorityToggleRow(
+      "Akıllı PC sesi kısma",
+      "Skyfall konuşurken veya mikrofonla dinlerken PC çıkış sesi kısılır; asla sesi açmaz, elle değiştirirseniz ona uyar ve durunca önceki ses düzeyini aynen geri yükler.",
+      duck.enabled,
+      "toggle:voice.duck.enabled",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("voice.duck.enabled", next),
+          `Akıllı PC sesi kısma ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    authorityInfoRow(
+      "PC sesi (canlı)",
+      "Kısma yalnızca gerçekten çalan ses varken devreye girer; sistem sessizken veya ses kısıkken dokunmaz.",
+      authorityStatusBadge(duckStatus.text, duckStatus.tone, duckStatus.detail),
+    ),
+    authorityInfoRow(
+      "Kısma ayarı",
+      "Ayrıntılı kısma düzeyi, eşik ve süreler Ayarlar → Ses bölümünden değiştirilir.",
+      `Hedef: %${duck.level} kısma · eşik: %${duck.threshold} · geri yükleme: ${duck.restoreDelayMs} ms · bekleme: ${duck.cooldownMs} ms${duck.enabled ? "" : " · şu an kapalı"}`,
+    ),
+  ];
+  groups.push(
+    authorityGroup(
+      "MİKROFON, SES VE AKILLI PC SESİ KISMA",
+      "Ses işleme yerel önceliklidir; bulut sesi yalnızca yukarıdaki izinler açıkken kullanılır.",
+      voiceRows,
+    ),
+  );
+
+  // 7. Memory and local data
+  const memoryBadge = s.memory.error
+    ? authorityStatusBadge("HATA", "danger", s.memory.error)
+    : authorityStatusBadge(
+        s.memory.enabled ? "AÇIK" : "KAPALI",
+        s.memory.enabled ? "mint" : "muted",
+        `${s.memory.facts.length} bilgi · ${s.memory.preferences.length} tercih · ${s.memory.persistent ? "şifreli dosyada" : "yalnız oturum belleğinde"}`,
+      );
+  const memoryRows: HTMLElement[] = [
+    authorityToggleRow(
+      "Sürekli hafıza",
+      "Öğretilen bilgiler ve tercihler bu bilgisayarda şifreli yerel hafızada saklanır; sağlayıcılara yalnızca göreve ilgili bağlam eklenir.",
+      s.config.memory.enabled,
+      "toggle:memory.enabled",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("memory.enabled", next),
+          `Sürekli hafıza ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    authorityInfoRow(
+      "Hafıza içeriği",
+      "Hafızayı düzenlemek, silmek veya sıfırlamak için kenar çubuğundaki Hafıza düğmesini kullanın.",
+      memoryBadge,
+    ),
+    authorityInfoRow(
+      "Yerel kasa",
+      "API anahtarları Windows DPAPI ile şifrelenmiş yerel kasada tutulur; düz metin yedek yoktur.",
+      s.vault.persistent
+        ? authorityStatusBadge("ETKİN", "mint", "DPAPI kasası bu oturumda kullanılabilir.")
+        : authorityStatusBadge(
+            "KULLANILAMIYOR",
+            "danger",
+            s.vault.error ?? "Kasa yok; API anahtarları yalnızca oturum belleğinde tutulur.",
+          ),
+    ),
+    authorityToggleRow(
+      "Yazılan metni sakla",
+      "Kapalıyken görev kaydında yazılan metin yalnızca karakter sayısıyla görünür.",
+      s.config.privacy.storeTypedText,
+      "toggle:privacy.storeTypedText",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("privacy.storeTypedText", next),
+          `Yazılan metni saklama ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    authorityToggleRow(
+      "Ekran görüntülerini sakla",
+      "Kapalıyken kareler yalnızca RAM'deki halka tamponda tutulur, diske yazılmaz.",
+      s.config.privacy.storeScreenshots,
+      "toggle:privacy.storeScreenshots",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("privacy.storeScreenshots", next),
+          `Ekran görüntülerini saklama ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+  ];
+  groups.push(
+    authorityGroup(
+      "HAFIZA VE YEREL VERİ",
+      "Telemetri ve çökme raporları kilitli olarak kapalıdır; hiçbir kullanım verisi gönderilmez.",
+      memoryRows,
+    ),
+  );
+
+  // 8. Local integrations
+  const integrationStatus = authorityIntegrationStatus(s);
+  const webhooks = s.config.integrations.webhooks;
+  const integrationRows: HTMLElement[] = [
+    authorityToggleRow(
+      "Yerel MCP köprüsü",
+      "Yalnızca 127.0.0.1 üzerinde dinler. Her istek bearer token ister; onay istemleri bu uçtan yanıtlanamaz.",
+      s.config.integrations.mcp.enabled,
+      "toggle:integrations.mcp.enabled",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("integrations.mcp.enabled", next),
+          `Yerel MCP köprüsü ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    authorityToggleRow(
+      "Yerel CLI köprüsü",
+      "Yerel komut satırı köprüsü (/v1/status, /v1/run, /v1/cancel); yalnızca 127.0.0.1 ve bearer token ile çalışır.",
+      s.config.integrations.cli.enabled,
+      "toggle:integrations.cli.enabled",
+      (next) => {
+        void applyAuthorityPatch(
+          buildPatch("integrations.cli.enabled", next),
+          `Yerel CLI köprüsü ${next ? "açıldı" : "kapatıldı"}.`,
+        );
+      },
+    ),
+    authorityInfoRow(
+      "Yerel köprü durumu",
+      "Köprü kapalıyken dışarıdan Skyfall'a istek gönderilemez.",
+      authorityStatusBadge(integrationStatus.text, integrationStatus.tone, integrationStatus.detail),
+    ),
+    authorityInfoRow(
+      "Giden webhook adresleri",
+      "Webhook yapılandırması Ayarlar → Entegrasyonlar bölümünde yönetilir; adresler ağ izin listesine tabidir.",
+      `${webhooks.enabled ? "Açık" : "Kapalı"} · ${webhooks.endpoints.length} adres`,
+    ),
+  ];
+  groups.push(
+    authorityGroup(
+      "YEREL ENTEGRASYONLAR (MCP / CLI)",
+      "Yerel köprü kapalı gelir; açıldığında yalnızca loopback arayüzünde dinler ve bearer token doğrular.",
+      integrationRows,
+    ),
+  );
+
+  // 9. Remaining control actions
+  groups.push(ruleGroup("DİĞER EYLEMLER", AUTHORITY_RULE_GROUPS[4]!.kinds));
+
+  // 10. Kill switch and helper
+  const helperStatus = authorityHelperStatus(s);
+  const killDetail = s.killSwitch.armed
+    ? `Esc ×${s.config.safety.killSwitch.presses} · ${s.config.safety.killSwitch.windowMs} ms içinde · her uygulamada çalışır.`
+    : `Son tetiklenme: ${s.killSwitch.lastTriggeredAt !== undefined ? timeLabel(s.killSwitch.lastTriggeredAt) : "bilinmiyor"} · girdi kesildi; yardımcı yeniden etkinleştirilene kadar tıklama/yazma yok.`;
+  const safetyRows: HTMLElement[] = [
+    authorityInfoRow(
+      "Acil durdurma",
+      "İki kez Esc tüm eylemleri keser, basılı tuşları bırakır ve yardımcıyı devre dışı bırakır. Sonrasında kalibrasyon dahil gerçek girdi için yardımcı yeniden etkinleştirilmelidir.",
+      authorityStatusBadge(
+        s.killSwitch.armed ? "ETKİN" : "DEVREDE",
+        s.killSwitch.armed ? "mint" : "danger",
+        killDetail,
+      ),
+    ),
+    authorityInfoRow(
+      "Yerel yardımcı",
+      "Gerçek tıklama, klavye, pencere ve ses denetimi bu yardımcı üzerinden yapılır; dry-run modunda girdi uygulamaz.",
+      authorityStatusBadge(helperStatus.text, helperStatus.tone, helperStatus.detail),
+    ),
+  ];
+  groups.push(
+    authorityGroup(
+      "ACİL DURDURMA VE YARDIMCI",
+      "Güvenlik katmanı model çıktısından önce çalışır; model kuralları değiştiremez.",
+      safetyRows,
+    ),
+  );
+
+  // Append groups into a fragment to avoid reflow on each append.
+  const fragment = document.createDocumentFragment();
+  for (const group of groups) fragment.append(group);
+  authorityBody.replaceChildren(fragment);
+  authorityBody.scrollTop = scrollTop;
+  if (focusedKey) {
+    const next = authorityBody.querySelector<HTMLElement>(
+      `[data-authority-key="${CSS.escape(focusedKey)}"]`,
+    );
+    next?.focus({ preventScroll: true });
+  }
+}
+
+function openAuthority(): void {
+  if (calibrationBusy) return;
+  if (!calibrationBackdrop.hidden) closeCalibration();
+  if (!settingsDrawer.hidden) closeSettings();
+  closeStatusSheet();
+  closePalette();
+  authorityNotice = null;
+  authoritySignatureCache = "";
+  authorityBackdrop.hidden = false;
+  renderAuthority(true);
+}
+
+function closeAuthority(): void {
+  if (authorityBackdrop.hidden) return;
+  authorityBackdrop.hidden = true;
+  authorityNotice = null;
+  authoritySignatureCache = "";
 }
 
 function canShowLevel(level: ConfigLevel): boolean {
@@ -3733,6 +5224,35 @@ function buildVoiceTab(panel: HTMLElement): void {
         ? whisperProgress.text.replace("Yerel Whisper ", "")
         : "kurulu değil (ilk canlı oturumda otomatik kurulur)";
   const mb = (bytes: number) => (Math.max(0, bytes) / 1048576).toFixed(1);
+  const duckInfo = voice.duck;
+  const duckPercent = Math.round(duckInfo.volume * 100);
+  const duckReasonText =
+    duckInfo.reason === "speaking"
+      ? "Skyfall konuşuyor"
+      : duckInfo.reason === "pc_audio"
+        ? "PC sesi duymayı engelliyor"
+        : duckInfo.reason === "listening"
+          ? "komut işleniyor"
+          : duckInfo.reason === "restoring"
+            ? "geri açılıyor"
+            : "";
+  const duckStatus = !duckInfo.enabled
+    ? "kapalı"
+    : duckInfo.ducked
+      ? `PC sesi kısıldı · %${duckPercent}${duckReasonText ? ` · ${duckReasonText}` : ""}`
+      : duckInfo.error
+        ? `kısılamadı · ${duckInfo.error}`
+        : duckInfo.active
+          ? duckInfo.available
+            ? duckInfo.reason === "pc_audio"
+              ? "kısma hazırlanıyor…"
+              : duckReasonText
+                ? `kısma sırası bekliyor · ${duckReasonText}`
+                : "kısma sırası bekliyor"
+            : "yardımcı hazır değil"
+          : duckInfo.available
+            ? "izleniyor"
+            : "yardımcı hazır değil";
 
   addIntro(
     panel,
@@ -3754,6 +5274,7 @@ function buildVoiceTab(panel: HTMLElement): void {
     fInfo("Yerel Whisper", whisperStatus),
     fInfo("Konuşma tanıma motoru", sttStatus),
     fInfo("Seslendirme motoru", voice.speaking ? `${ttsStatus} · konuşuyor` : ttsStatus),
+    fInfo("Akıllı PC sesi kısma", duckStatus),
     fInfo(
       "Bas-konuş kısayolu",
       `${voice.hotkey} · ${voice.hotkeyRegistered ? "kayıtlı" : "kayıtlı değil"}${
@@ -3783,6 +5304,76 @@ function buildVoiceTab(panel: HTMLElement): void {
       level: "advanced",
       help: "Konuşurken son 5 saniyeden ara metin yakalanır; yazı akışı canlı görünür.",
     }),
+  ]);
+
+  addGroup(panel, "AKILLI PC SESİ KISMA", [
+    fToggle("Akıllı PC sesi kısma", "voice.duck.enabled", {
+      help: "Müzik/video sesi Skyfall'un sizi duymasını ya da Skyfall'un sesini duymanızı engellediğinde Windows ana ses düzeyini geçici olarak kısar, sonra tam eski düzeyine geri getirir. Sesi asla açmaz; elle değiştirdiğiniz düzeyi ezmez.",
+    }),
+    fToggle("Skyfall konuşurken PC sesini kıs", "voice.duck.speaking", {
+      help: "Skyfall sesli yanıt verirken (Gemini Live PCM oynatma veya yerel SAPI) arka plandaki müzik/video sesi kısılır; konuşma bitince yumuşakça geri açılır.",
+    }),
+    fToggle("Dinlerken PC sesi duymayı engelliyorsa kıs", "voice.duck.listening", {
+      help: "Canlı dinleme açıkken PC çıkışı eşiğin üzerinde iki ölçüm üst üste gelirse (tek bir bildirim sesi yetmez) ses kısılır. Komutunuz işlenip yanıt bittikten sonra ses geri açılır; bir sonraki komut için müzik yeniden kısılabilir. Video/müzik kendiliğinden susarsa kısma beklemeden kalkar.",
+    }),
+    fNumber("Kısma düzeyi", "voice.duck.level", {
+      min: 1,
+      max: 100,
+      step: 1,
+      unit: "%",
+      help: "Kısılmış sesin özgün düzeye oranı. %25 = sesin dörtte biri. Değiştirirken kısma sürüyorsa yeni oran eski düzeye göre hemen uygulanır.",
+    }),
+    fNumber("Algılama eşiği", "voice.duck.threshold", {
+      min: 1,
+      max: 100,
+      step: 1,
+      unit: "%",
+      help: "Canlı dinlemede PC çıkışının 'duymayı engelliyor' sayılması için tepe ölçümünün aşması gereken eşik. Yükseltirseniz yalnızca daha yüksek sesler kısmayı tetikler.",
+    }),
+    fNumber("Geri açma gecikmesi", "voice.duck.restoreDelayMs", {
+      level: "advanced",
+      min: 0,
+      max: 10000,
+      step: 100,
+      unit: "ms",
+      help: "Kısma nedeni kalmadıktan sonra sesin eski düzeyine dönmesini bekleyen süre. Bu süre içinde yeniden konuşmaya başlarsanız geri açma iptal olur.",
+    }),
+    fNumber("Yumuşatma süresi", "voice.duck.fadeMs", {
+      level: "advanced",
+      min: 0,
+      max: 1500,
+      step: 10,
+      unit: "ms",
+      help: "Sesin kısılma ve geri açılma rampası; sıçrama yerine yumuşak geçiş sağlar.",
+    }),
+    fNumber("Bekleme süresi (cooldown)", "voice.duck.cooldownMs", {
+      level: "advanced",
+      min: 0,
+      max: 30000,
+      step: 100,
+      unit: "ms",
+      help: "Bir komut tamamlandıktan sonra müziğin geri açık kalma süresi. Bu süre dolmadan PC sesi yeniden kısmayı tetiklemez; sonraki komut için tekrar kısar.",
+    }),
+    fNumber("Sessizlik onay süresi", "voice.duck.quietReleaseMs", {
+      level: "advanced",
+      min: 500,
+      max: 30000,
+      step: 100,
+      unit: "ms",
+      help: "Kısılmışken PC çıkışı bu süre boyunca sessiz kalırsa (video/müzik durdu) kısma kendiliğinden kalkar; kısa sessiz aralıklar kısmayı bozmaz.",
+    }),
+    fInfo(
+      "Kısma durumu",
+      duckInfo.ducked
+        ? `etkin · %${duckPercent}${duckReasonText ? ` · ${duckReasonText}` : ""}`
+        : duckInfo.error
+          ? `kısılamadı · ${duckInfo.error}`
+          : duckInfo.available
+            ? duckInfo.enabled
+              ? "hazır · ses düzeyi izleniyor"
+              : "kapalı"
+            : "yardımcı hazır değil",
+    ),
   ]);
 
   addGroup(panel, "GEMINI LIVE (BULUT SES)", [
@@ -4251,6 +5842,17 @@ function buildAgentTab(panel: HTMLElement): void {
       unit: "ms",
       help: "Yumuşak imleç hareketinin süresi.",
     }),
+    fToggle("Yavaş fare modu", "mouse.slowMode", {
+      help: "İmleç hedefe daha yavaş ve sakin gider; tıklamadan önce kısa bir oturma beklemesi eklenir. Kalabalık arayüzlerde hedefi takip etmeyi kolaylaştırır.",
+    }),
+    fNumber("Yavaşlık çarpanı", "mouse.slowFactor", {
+      level: "advanced",
+      min: 1,
+      max: 10,
+      step: 1,
+      unit: "x",
+      help: "Yavaş fare modu açıkken hareket, tıklama aralığı ve tekerlek beklemesi bu kat kadar uzar (ör. 3x: 180 ms → 540 ms).",
+    }),
     fToggle("Bitince imleci eski yerine döndür", "mouse.restoreCursor", {
       level: "advanced",
       help: "Eylem başlamadan önceki imleç konumu hatırlanır ve iş bitince geri yüklenir.",
@@ -4276,6 +5878,7 @@ function buildAgentTab(panel: HTMLElement): void {
       help: "Tekerlek kaydırmasından sonra arayüzün oturması için beklenen süre.",
     }),
   ]);
+  appendCalibrationControls(panel);
   addGroup(panel, "HAFIZA VE SÜREKLİ OTURUM", [
     fToggle("Sürekli hafıza", "memory.enabled", {
       help: "Aynı oturum siz durdurana kadar açık kalır; öğretilen bilgiler, tercihler ve son sohbet bağlamı sonraki görevlere eklenir. Veriler bu bilgisayarda şifreli saklanır.",
@@ -5911,6 +7514,7 @@ function openPalette(): void {
     paletteInput.focus();
     return;
   }
+  if (!authorityBackdrop.hidden) closeAuthority();
   closeStatusSheet();
   if (!settingsDrawer.hidden) closeSettings();
   paletteLayer.hidden = false;
@@ -6168,6 +7772,29 @@ function wireEvents(): void {
   });
 
   confirmCancel.addEventListener("click", closeConfirm);
+  calibrationButton.addEventListener("click", () => openCalibration());
+  calibrationClose.addEventListener("click", () => closeCalibration());
+  calibrationCloseBtn.addEventListener("click", () => closeCalibration());
+  calibrationBackdrop.addEventListener("click", (event) => {
+    if (event.target === calibrationBackdrop) closeCalibration();
+  });
+  calibrationStart.addEventListener("click", () => {
+    void runCalibrationTest();
+  });
+  calibrationReset.addEventListener("click", () => {
+    void resetCalibration();
+  });
+  authorityButton.addEventListener("click", () => {
+    if (authorityBackdrop.hidden) openAuthority();
+    else closeAuthority();
+  });
+  authorityClose.addEventListener("click", () => closeAuthority());
+  authorityCloseBtn.addEventListener("click", () => closeAuthority());
+  authorityBackdrop.addEventListener("click", (event) => {
+    if (event.target === authorityBackdrop) closeAuthority();
+  });
+  authoritySettings.addEventListener("click", () => openSettings("safety"));
+  authorityCalibration.addEventListener("click", () => openCalibration());
   confirmOk.addEventListener("click", () => {
     const mode = pendingMode;
     const action = pendingConfirmAction;
@@ -6200,6 +7827,16 @@ function wireEvents(): void {
       return;
     }
     if (event.key !== "Escape") return;
+    if (!calibrationBackdrop.hidden) {
+      if (!calibrationBusy) closeCalibration();
+      event.preventDefault();
+      return;
+    }
+    if (!authorityBackdrop.hidden) {
+      closeAuthority();
+      event.preventDefault();
+      return;
+    }
     if (!confirmModal.hidden) {
       closeConfirm();
       event.preventDefault();
@@ -6233,7 +7870,10 @@ async function init(): Promise<void> {
   skyfall.onState((next) => applyState(next));
   skyfall.onAgentEvent((event) => handleAgentEvent(event));
   skyfall.onKillSwitch((payload) => showKillBanner(payload.ts));
-  skyfall.onOpenSettings((tab) => openSettings(tab));
+  skyfall.onOpenSettings((tab) => {
+    if (tab === "authority") openAuthority();
+    else openSettings(tab);
+  });
   skyfall.onVoiceCaptureCommand((command) => handleVoiceCaptureCommand(command));
   skyfall.onVoiceLevel((level) => applyVoiceLevel(level));
   skyfall.onLiveAudio((event) => handleLiveAudioEvent(event));
@@ -6244,5 +7884,6 @@ async function init(): Promise<void> {
 }
 
 void init().catch((error: unknown) => {
+  console.error("Skyfall arayüzü başlatılamadı:", error);
   appendActivity("danger", "Arayüz başlatılamadı.", error instanceof Error ? error.message : String(error));
 });

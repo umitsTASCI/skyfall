@@ -720,8 +720,25 @@ input:focus-visible {
 
 .panel-voice-partial[hidden],
 .panel-voice-whisper[hidden],
+.panel-voice-duck[hidden],
 .panel-progress[hidden] {
   display: none;
+}
+
+.panel-voice-duck {
+  align-self: flex-start;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-muted);
+  background: var(--surface-hover);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .panel-progress {

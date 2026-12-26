@@ -252,6 +252,172 @@ export function matchReflexTarget(
   return chosen.target;
 }
 
+// Site aliases are kept in sync with SiteAliases in native/Skyfall.Helper/Program.cs.
+export const KNOWN_SITES: Readonly<Record<string, string>> = {
+  youtube: "https://www.youtube.com",
+  "youtube music": "https://music.youtube.com",
+  "youtube muzik": "https://music.youtube.com",
+  google: "https://www.google.com",
+  gmail: "https://mail.google.com",
+  "google drive": "https://drive.google.com",
+  drive: "https://drive.google.com",
+  "google docs": "https://docs.google.com",
+  docs: "https://docs.google.com",
+  "google sheets": "https://docs.google.com/spreadsheets",
+  sheets: "https://docs.google.com/spreadsheets",
+  "google maps": "https://maps.google.com",
+  maps: "https://maps.google.com",
+  harita: "https://maps.google.com",
+  haritalar: "https://maps.google.com",
+  "google translate": "https://translate.google.com",
+  translate: "https://translate.google.com",
+  ceviri: "https://translate.google.com",
+  gemini: "https://gemini.google.com",
+  chatgpt: "https://chatgpt.com",
+  claude: "https://claude.ai",
+  whatsapp: "https://web.whatsapp.com",
+  "whatsapp web": "https://web.whatsapp.com",
+  instagram: "https://www.instagram.com",
+  twitter: "https://x.com",
+  x: "https://x.com",
+  facebook: "https://www.facebook.com",
+  github: "https://github.com",
+  spotify: "https://open.spotify.com",
+  netflix: "https://www.netflix.com",
+  twitch: "https://www.twitch.tv",
+  reddit: "https://www.reddit.com",
+  linkedin: "https://www.linkedin.com",
+  trendyol: "https://www.trendyol.com",
+  hepsiburada: "https://www.hepsiburada.com",
+  amazon: "https://www.amazon.com.tr",
+  yemeksepeti: "https://www.yemeksepeti.com",
+  getir: "https://getir.com",
+  tiktok: "https://www.tiktok.com",
+  pinterest: "https://www.pinterest.com",
+  discord: "https://discord.com/app",
+  telegram: "https://web.telegram.org",
+  eksisozluk: "https://eksisozluk.com",
+  opencode: "https://opencode.ai",
+  openchamber: "https://openchamber.dev",
+};
+
+const KNOWN_APP_NAMES: readonly string[] = [
+  "notepad", "not defteri", "notepad++", "calculator", "calc", "hesap makinesi", "hesap",
+  "paint", "boya", "cmd", "command prompt", "komut istemi", "komut satiri", "powershell",
+  "windows powershell", "terminal", "windows terminal", "explorer", "file explorer",
+  "dosya gezgini", "gezgin", "settings", "ayarlar", "windows ayarlari", "control panel",
+  "control", "denetim masasi", "task manager", "taskmgr", "gorev yoneticisi",
+  "snipping tool", "snippingtool", "ekran alintisi", "ekran alintisi araci",
+  "registry editor", "regedit", "kayit defteri", "system information", "sistem bilgisi",
+  "device manager", "aygit yoneticisi", "disk management", "disk yonetimi", "services",
+  "hizmetler", "event viewer", "olay goruntuleyici", "character map", "karakter eslemesi",
+  "on-screen keyboard", "osk", "ekran klavyesi", "remote desktop", "uzak masaustu",
+  "chrome", "google chrome", "edge", "microsoft edge", "firefox", "brave", "word", "excel",
+  "powerpoint", "outlook", "camera", "kamera", "photos", "fotograflar", "microsoft store",
+  "store", "magaza", "clock", "alarm", "saat", "alarmlar", "todo", "yapilacaklar",
+  "your phone", "telefonum",
+];
+const KNOWN_APPS: ReadonlySet<string> = new Set(KNOWN_APP_NAMES);
+
+const FILE_LIKE_EXTENSIONS: ReadonlySet<string> = new Set([
+  "pdf", "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "png", "jpg", "jpeg", "gif",
+  "webp", "bmp", "svg", "mp3", "mp4", "wav", "mkv", "avi", "mov", "zip", "rar", "7z",
+  "csv", "json", "xml", "md", "log", "exe", "msi", "lnk", "bat", "cmd", "ps1", "js", "ts",
+  "html", "htm", "css",
+]);
+
+const KNOWN_URI_SCHEMES: ReadonlySet<string> = new Set([
+  "http", "https", "ftp", "ftps", "file", "mailto", "tel", "shell", "ms-settings",
+  "ms-windows-store", "ms-photos", "ms-clock", "ms-calculator", "ms-todo", "ms-yourphone",
+  "ms-callrecording", "microsoft.windows.camera", "steam", "spotify", "whatsapp", "tg",
+]);
+
+function stripPossessive(value: string): string {
+  return value.replace(/['’][a-zçğıöşü]{1,6}$/i, "").trim();
+}
+
+function looksLikeDomain(value: string): boolean {
+  if (value.length === 0 || /\s/.test(value)) return false;
+  let candidate = value;
+  const slash = candidate.indexOf("/");
+  if (slash >= 0) candidate = candidate.slice(0, slash);
+  const colon = candidate.indexOf(":");
+  if (colon >= 0) candidate = candidate.slice(0, colon);
+  const parts = candidate.split(".");
+  if (parts.length < 2) return false;
+  const tld = parts[parts.length - 1] ?? "";
+  if (tld.length < 2 || tld.length > 24 || !/^[a-z]+$/i.test(tld)) return false;
+  if (FILE_LIKE_EXTENSIONS.has(tld.toLowerCase())) return false;
+  return parts.every((part) => part.length > 0 && /^[a-z0-9-]+$/i.test(part));
+}
+
+// Normalizes a known site alias, URL or bare domain into a target accepted by
+// the helper's open_target command. Returns null for arbitrary text so unknown
+// "X aç" phrasing falls through to the planner.
+export function normalizeOpenTarget(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^["'“”]+|["'“”]+$/g, "");
+  if (trimmed.length === 0 || trimmed.length > 2048) return null;
+  const key = foldText(stripPossessive(trimmed));
+  const alias = KNOWN_SITES[key];
+  if (alias) return alias;
+  if (trimmed.startsWith("//")) return `https:${trimmed}`;
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed)?.[1]?.toLowerCase();
+  if (scheme && KNOWN_URI_SCHEMES.has(scheme)) return trimmed;
+  if (/^www\./i.test(trimmed)) return `https://${trimmed}`;
+  if (/^localhost(?::\d+)?(?:\/|$)/i.test(trimmed) || /^127\.0\.0\.1(?::\d+)?(?:\/|$)/.test(trimmed))
+    return `http://${trimmed}`;
+  if (looksLikeDomain(trimmed)) return `https://${trimmed}`;
+  return null;
+}
+
+const OPEN_VERB =
+  "(?:ac|acar|acabilir|acsana|aciver|acabilirsen|baslat|baslatir|baslatabilir|baslatsana|launch|open|start)";
+const OPEN_POLITE = "(?:\\s+(?:misin|misiniz|misin acaba|lutfen|please|sana|bakalim|hemen))?";
+const OPEN_NOUN_SUFFIX =
+  "(?:(?:uygulamasini|programini|uygulamayi|sitesini|sayfasini|uygulama|siteyi)\\s+)?";
+// Verb-first: "aç notepad", "open youtube", "açsana youtube".
+const OPEN_PREFIX_RE = new RegExp(`^${OPEN_VERB}${OPEN_POLITE}\\s+(.+)$`);
+// Noun-first: "youtube aç", "YouTube'u açar mısın", "notepad uygulamasını aç".
+const OPEN_SUFFIX_RE = new RegExp(`^(.+?)\\s+${OPEN_NOUN_SUFFIX}${OPEN_VERB}${OPEN_POLITE}$`);
+// Navigation: "youtube'a git", "youtube'a gir", "go to youtube".
+const GO_TO_PREFIX_RE = /^(?:go to|navigate to|git|gir)\s+(.+)$/;
+const GO_TO_SUFFIX_RE = /^(.+?)(?:'[ae])?\s+(?:git|gir)$/;
+
+function planOpenOrLaunch(rawName: string): ReflexPlan | null {
+  const cleanedRaw = rawName
+    .trim()
+    .replace(/\s+(?:lutfen|please|sana|bakalim|hemen)$/i, "")
+    .trim();
+  const name = stripPossessive(cleanedRaw);
+  if (name.length === 0 || name.length > 2048 || /[\r\n]/.test(name)) return null;
+  const key = foldText(name).replace(/\s+(?:lutfen|please|sana|bakalim|hemen)$/g, "").trim();
+  if (key.length === 0) return null;
+  const siteUrl = KNOWN_SITES[key];
+  if (siteUrl) {
+    return {
+      rule: "open",
+      actions: [{ action: "open", target: siteUrl }],
+      message: "Yerel refleks · site açma",
+    };
+  }
+  if (KNOWN_APPS.has(key)) {
+    return {
+      rule: "launch_app",
+      actions: [{ action: "launch_app", name }],
+      message: "Yerel refleks · uygulama başlatma",
+    };
+  }
+  const target = normalizeOpenTarget(name);
+  if (target) {
+    return {
+      rule: "open",
+      actions: [{ action: "open", target }],
+      message: "Yerel refleks · bağlantı açma",
+    };
+  }
+  return null;
+}
+
 type ClickKind = "click" | "double_click" | "right_click";
 
 function clickPlan(kind: ClickKind, target: Target): ReflexPlan {
@@ -396,25 +562,37 @@ export function planReflex(task: string, world: WorldState | null): ReflexPlan |
     return null;
   }
 
-  // Launch app: "aç notepad", "open notepad", "notepad uygulamasını aç"
-  match = /^(?:ac|baslat|launch|open|start|uygulama ac)\s+(.+)$/.exec(folded);
-  let appName = "";
-  if (match && match[1]) appName = groupAtEnd(match, match[1]);
-  else {
-    const suffix = /^(.+?)\s+(?:uygulamasini|programini|uygulamayi)\s+(?:ac|baslat|launch|open)$/.exec(
-      folded,
-    );
-    if (suffix && suffix[1]) appName = groupAtStart(suffix, suffix[1]);
-  }
-  if (appName.length > 0) {
-    // Multi-step phrasing is not a single launch command; leave it to the planner.
-    if (/\s+(?:ve|and|sonra|then)\s+/.test(` ${folded} `)) return null;
-    if (appName.length > 120 || /[\r\n]/.test(appName)) return null;
-    return {
-      rule: "launch_app",
-      actions: [{ action: "launch_app", name: appName }],
-      message: "Yerel refleks · uygulama başlatma",
-    };
+  // Launch app / open site: "youtube aç", "YouTube'u açar mısın", "aç notepad",
+  // "notepad uygulamasını aç", "example.com'a git", "open youtube". The space
+  // before the trimmed command means the suffix patterns require a real object.
+  if (!/\s+(?:ve|and|sonra|then)\s+/.test(` ${folded} `)) {
+    let target: { raw: string; folded: string } | null = null;
+    let found = OPEN_PREFIX_RE.exec(folded);
+    if (found && found[1]) {
+      target = { raw: groupAtEnd(found, found[1]), folded: found[1] };
+    }
+    if (!target) {
+      found = OPEN_SUFFIX_RE.exec(folded);
+      if (found && found[1]) {
+        target = { raw: groupAtStart(found, found[1]), folded: found[1] };
+      }
+    }
+    if (!target) {
+      found = GO_TO_PREFIX_RE.exec(folded);
+      if (found && found[1]) {
+        target = { raw: groupAtEnd(found, found[1]), folded: found[1] };
+      }
+    }
+    if (!target) {
+      found = GO_TO_SUFFIX_RE.exec(folded);
+      if (found && found[1]) {
+        target = { raw: groupAtStart(found, found[1]), folded: found[1] };
+      }
+    }
+    if (target) {
+      if (target.raw.length > 2048 || /[\r\n]/.test(target.raw)) return null;
+      return planOpenOrLaunch(target.raw);
+    }
   }
 
   return null;
