@@ -7,12 +7,17 @@ export const ACTION_KINDS = [
   "triple_click",
   "right_click",
   "middle_click",
+  "mouse_down",
+  "mouse_up",
   "drag",
   "scroll",
   "type",
   "press",
+  "key_down",
+  "key_up",
   "hotkey",
   "wait",
+  "wait_for",
   "focus_window",
   "window",
   "launch_app",
@@ -21,10 +26,16 @@ export const ACTION_KINDS = [
   "clipboard_write",
   "invoke",
   "set_value",
+  "uia_action",
   "list_windows",
   "run_shell",
   "list_dir",
   "read_file",
+  "write_file",
+  "file_ops",
+  "search_files",
+  "system_info",
+  "volume",
   "say",
   "done",
 ] as const;
@@ -33,8 +44,39 @@ export type ActionKind = (typeof ACTION_KINDS)[number];
 export type Point = { x: number; y: number };
 export type TargetRef = { id: string } | Point;
 export type ScrollDirection = "up" | "down" | "left" | "right";
-export const WINDOW_OPS = ["minimize", "maximize", "restore", "close", "focus"] as const;
+export type MouseButton = "left" | "right" | "middle" | "x1" | "x2";
+export const WINDOW_OPS = [
+  "minimize",
+  "maximize",
+  "restore",
+  "close",
+  "focus",
+  "move",
+  "resize",
+  "snap_left",
+  "snap_right",
+  "snap_top_left",
+  "snap_top_right",
+  "snap_bottom_left",
+  "snap_bottom_right",
+  "always_on_top",
+] as const;
 export type WindowOp = (typeof WINDOW_OPS)[number];
+export const UIA_ACTION_OPS = [
+  "toggle",
+  "select",
+  "expand",
+  "collapse",
+  "focus",
+  "scroll_into_view",
+] as const;
+export type UiaActionOp = (typeof UIA_ACTION_OPS)[number];
+export const FILE_OPS = ["mkdir", "copy", "move", "rename", "recycle"] as const;
+export type FileOp = (typeof FILE_OPS)[number];
+export const VOLUME_OPS = ["get", "set", "step", "mute", "unmute"] as const;
+export type VolumeOp = (typeof VOLUME_OPS)[number];
+export const WAIT_FOR_KINDS = ["change", "window", "stable"] as const;
+export type WaitForKind = (typeof WAIT_FOR_KINDS)[number];
 
 export type Action =
   | { action: "look" }
@@ -43,30 +85,71 @@ export type Action =
   | {
       action: "click" | "double_click" | "triple_click" | "right_click" | "middle_click";
       target: TargetRef;
+      button?: MouseButton;
+      modifiers?: string[];
+      holdMs?: number;
     }
-  | { action: "drag"; from: TargetRef; to: TargetRef; durationMs?: number }
+  | { action: "mouse_down"; target?: TargetRef; button?: MouseButton }
+  | { action: "mouse_up"; target?: TargetRef; button?: MouseButton }
+  | {
+      action: "drag";
+      from: TargetRef;
+      to: TargetRef;
+      durationMs?: number;
+      button?: "left" | "right" | "middle";
+      modifiers?: string[];
+      holdMs?: number;
+      settleMs?: number;
+      waypoints?: Point[];
+    }
   | {
       action: "scroll";
       direction: ScrollDirection;
       amount: number;
       at?: Point;
     }
-  | { action: "type"; text: string; clear?: boolean; submit?: boolean }
+  | { action: "type"; text: string; clear?: boolean; submit?: boolean; paste?: boolean }
   | { action: "press"; key: string }
+  | { action: "key_down"; key: string }
+  | { action: "key_up"; key: string }
   | { action: "hotkey"; keys: string[] }
   | { action: "wait"; ms: number }
+  | {
+      action: "wait_for";
+      kind: WaitForKind;
+      title?: string;
+      timeoutMs?: number;
+      threshold?: number;
+      stableMs?: number;
+    }
   | { action: "focus_window"; id?: string; title?: string }
-  | { action: "window"; op: WindowOp; id?: string; title?: string }
+  | {
+      action: "window";
+      op: WindowOp;
+      id?: string;
+      title?: string;
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+      on?: boolean;
+    }
   | { action: "launch_app"; name: string }
   | { action: "open"; target: string }
   | { action: "clipboard_read" }
   | { action: "clipboard_write"; text: string }
   | { action: "invoke"; target: TargetRef }
   | { action: "set_value"; target: TargetRef; text: string }
+  | { action: "uia_action"; op: UiaActionOp; target: TargetRef }
   | { action: "list_windows" }
   | { action: "run_shell"; command: string; timeoutMs?: number }
   | { action: "list_dir"; path: string }
   | { action: "read_file"; path: string; maxChars?: number }
+  | { action: "write_file"; path: string; content: string; append?: boolean }
+  | { action: "file_ops"; op: FileOp; path: string; dest?: string }
+  | { action: "search_files"; path: string; query: string; maxResults?: number; maxMs?: number }
+  | { action: "system_info" }
+  | { action: "volume"; op: VolumeOp; level?: number; delta?: number }
   | { action: "say"; text: string }
   | { action: "done"; message?: string };
 
@@ -79,6 +162,14 @@ export function redactAction(action: Action): Action {
         text: `[redacted:${action.text.length} chars]`,
         ...(action.clear === true ? { clear: true } : {}),
         ...(action.submit === true ? { submit: true } : {}),
+        ...(action.paste === undefined ? {} : { paste: action.paste }),
+      };
+    case "write_file":
+      return {
+        action: "write_file",
+        path: action.path,
+        content: `[redacted:${action.content.length} chars]`,
+        ...(action.append === true ? { append: true } : {}),
       };
     case "set_value":
       return { action: "set_value", target: action.target, text: `[redacted:${action.text.length} chars]` };
@@ -251,18 +342,78 @@ function normalizeJsonAction(input: unknown): Action {
     case "double_click":
     case "triple_click":
     case "right_click":
-    case "middle_click":
-      return { action: kind, target: parseTarget(obj) };
+    case "middle_click": {
+      const target = parseTarget(obj);
+      const modifiers =
+        obj.modifiers === undefined
+          ? undefined
+          : Array.isArray(obj.modifiers)
+            ? obj.modifiers.filter((m): m is string => typeof m === "string" && m.trim().length > 0).slice(0, 4)
+            : fail("modifiers must be an array of strings.");
+      const holdMs =
+        obj.holdMs === undefined ? undefined : integerInRange(obj.holdMs, "holdMs", 0, 10000);
+      const rawBtn = typeof obj.button === "string" ? obj.button.toLowerCase() : undefined;
+      const button =
+        kind === "click" && rawBtn && ["left", "right", "middle", "x1", "x2"].includes(rawBtn)
+          ? (rawBtn as MouseButton)
+          : undefined;
+      return {
+        action: kind,
+        target,
+        ...(button === undefined ? {} : { button }),
+        ...(modifiers && modifiers.length > 0 ? { modifiers } : {}),
+        ...(holdMs === undefined ? {} : { holdMs }),
+      };
+    }
+    case "mouse_down":
+    case "mouse_up": {
+      const rawBtn = typeof obj.button === "string" ? obj.button.toLowerCase() : "left";
+      if (!["left", "right", "middle", "x1", "x2"].includes(rawBtn))
+        fail("button must be left, right, middle, x1 or x2.");
+      const hasTarget = obj.id !== undefined || (obj.x !== undefined && obj.y !== undefined);
+      const target = hasTarget ? parseTarget(obj) : undefined;
+      return {
+        action: kind,
+        button: rawBtn as MouseButton,
+        ...(target === undefined ? {} : { target }),
+      };
+    }
     case "drag": {
       const durationMs =
         obj.durationMs === undefined
           ? undefined
           : integerInRange(obj.durationMs, "durationMs", 0, 60000);
+      const holdMs =
+        obj.holdMs === undefined ? undefined : integerInRange(obj.holdMs, "holdMs", 0, 5000);
+      const settleMs =
+        obj.settleMs === undefined ? undefined : integerInRange(obj.settleMs, "settleMs", 0, 5000);
+      const rawBtn = typeof obj.button === "string" ? obj.button.toLowerCase() : undefined;
+      const button =
+        rawBtn && ["left", "right", "middle"].includes(rawBtn)
+          ? (rawBtn as "left" | "right" | "middle")
+          : undefined;
+      const modifiers =
+        obj.modifiers === undefined
+          ? undefined
+          : Array.isArray(obj.modifiers)
+            ? obj.modifiers.filter((m): m is string => typeof m === "string" && m.trim().length > 0).slice(0, 4)
+            : fail("modifiers must be an array of strings.");
+      const waypoints =
+        obj.waypoints === undefined
+          ? undefined
+          : Array.isArray(obj.waypoints)
+            ? obj.waypoints.slice(0, 64).map((wp, idx) => parsePointObject(wp, `waypoints[${idx}]`))
+            : fail("waypoints must be an array of {x,y} points.");
       return {
         action: "drag",
         from: parseTarget(obj.from, "from"),
         to: parseTarget(obj.to, "to"),
         ...(durationMs === undefined ? {} : { durationMs }),
+        ...(button === undefined ? {} : { button }),
+        ...(modifiers && modifiers.length > 0 ? { modifiers } : {}),
+        ...(holdMs === undefined ? {} : { holdMs }),
+        ...(settleMs === undefined ? {} : { settleMs }),
+        ...(waypoints && waypoints.length > 0 ? { waypoints } : {}),
       };
     }
     case "scroll": {
@@ -285,15 +436,20 @@ function normalizeJsonAction(input: unknown): Action {
     case "type": {
       const clear = obj.clear === true;
       const submit = obj.submit === true;
+      const paste = typeof obj.paste === "boolean" ? obj.paste : undefined;
       return {
         action: "type",
         text: boundedText(obj.text, "text", false, 100000),
         ...(clear ? { clear: true } : {}),
         ...(submit ? { submit: true } : {}),
+        ...(paste === undefined ? {} : { paste }),
       };
     }
     case "press":
       return { action: "press", key: nonEmptyText(obj.key, "key") };
+    case "key_down":
+    case "key_up":
+      return { action: kind, key: nonEmptyText(obj.key, "key") };
     case "hotkey":
       return { action: "hotkey", keys: parseKeys(obj.keys) };
     case "wait":
@@ -301,16 +457,54 @@ function normalizeJsonAction(input: unknown): Action {
         action: "wait",
         ms: integerInRange(obj.ms, "ms", 0, 60000),
       };
+    case "wait_for": {
+      const wfKind = nonEmptyText(obj.kind, "kind").toLowerCase();
+      if (!(WAIT_FOR_KINDS as readonly string[]).includes(wfKind))
+        fail("wait_for kind must be change, window or stable.");
+      const title =
+        typeof obj.title === "string" && obj.title.trim().length > 0
+          ? obj.title.trim().slice(0, 200)
+          : undefined;
+      if (wfKind === "window" && !title) fail("wait_for window requires title.");
+      const timeoutMs =
+        obj.timeoutMs === undefined ? undefined : integerInRange(obj.timeoutMs, "timeoutMs", 100, 30000);
+      const stableMs =
+        obj.stableMs === undefined ? undefined : integerInRange(obj.stableMs, "stableMs", 50, 5000);
+      const threshold =
+        obj.threshold === undefined
+          ? undefined
+          : typeof obj.threshold === "number" && Number.isFinite(obj.threshold)
+            ? Math.min(0.5, Math.max(0.001, obj.threshold))
+            : fail("threshold must be a finite number.");
+      return {
+        action: "wait_for",
+        kind: wfKind as WaitForKind,
+        ...(title === undefined ? {} : { title }),
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...(threshold === undefined ? {} : { threshold }),
+        ...(stableMs === undefined ? {} : { stableMs }),
+      };
+    }
     case "focus_window":
       return { action: "focus_window", ...parseWindowTarget(obj, true) };
     case "window": {
       const op = nonEmptyText(obj.op, "op").toLowerCase();
       if (!(WINDOW_OPS as readonly string[]).includes(op))
-        fail("op must be minimize, maximize, restore, close or focus.");
+        fail(`Unsupported window op: ${op}`);
+      const x = obj.x === undefined ? undefined : integerInRange(obj.x, "x", 0, 1000);
+      const y = obj.y === undefined ? undefined : integerInRange(obj.y, "y", 0, 1000);
+      const w = obj.w === undefined ? undefined : integerInRange(obj.w, "w", 50, 1000);
+      const h = obj.h === undefined ? undefined : integerInRange(obj.h, "h", 50, 1000);
+      const on = typeof obj.on === "boolean" ? obj.on : undefined;
       return {
         action: "window",
         op: op as WindowOp,
         ...parseWindowTarget(obj, true),
+        ...(x === undefined ? {} : { x }),
+        ...(y === undefined ? {} : { y }),
+        ...(w === undefined ? {} : { w }),
+        ...(h === undefined ? {} : { h }),
+        ...(on === undefined ? {} : { on }),
       };
     }
     case "launch_app":
@@ -337,8 +531,79 @@ function normalizeJsonAction(input: unknown): Action {
         target: parseTarget(obj),
         text: boundedText(obj.text, "text", true, 100000),
       };
+    case "uia_action": {
+      const op = nonEmptyText(obj.op, "op").toLowerCase();
+      if (!(UIA_ACTION_OPS as readonly string[]).includes(op))
+        fail("uia_action op must be toggle, select, expand, collapse, focus or scroll_into_view.");
+      return { action: "uia_action", op: op as UiaActionOp, target: parseTarget(obj) };
+    }
     case "list_windows":
       return { action: "list_windows" };
+    case "write_file": {
+      const path = boundedText(obj.path, "path", false, 2048).trim();
+      if (!path || /[\u0000-\u001f\u007f]/.test(path)) fail("path is invalid.");
+      const content = boundedText(obj.content, "content", true, 262144);
+      return {
+        action: "write_file",
+        path,
+        content,
+        ...(obj.append === true ? { append: true } : {}),
+      };
+    }
+    case "file_ops": {
+      const op = nonEmptyText(obj.op, "op").toLowerCase();
+      if (!(FILE_OPS as readonly string[]).includes(op))
+        fail("file_ops op must be mkdir, copy, move, rename or recycle.");
+      const path = boundedText(obj.path, "path", false, 2048).trim();
+      if (!path || /[\u0000-\u001f\u007f]/.test(path)) fail("path is invalid.");
+      const dest =
+        typeof obj.dest === "string" && obj.dest.trim().length > 0
+          ? obj.dest.trim().slice(0, 2048)
+          : undefined;
+      if ((op === "copy" || op === "move" || op === "rename") && !dest)
+        fail(`file_ops ${op} requires dest.`);
+      return {
+        action: "file_ops",
+        op: op as FileOp,
+        path,
+        ...(dest === undefined ? {} : { dest }),
+      };
+    }
+    case "search_files": {
+      const path = boundedText(obj.path, "path", false, 2048).trim();
+      if (!path || /[\u0000-\u001f\u007f]/.test(path)) fail("path is invalid.");
+      const query = boundedText(obj.query, "query", false, 256).trim();
+      const maxResults =
+        obj.maxResults === undefined
+          ? undefined
+          : integerInRange(obj.maxResults, "maxResults", 1, 200);
+      const maxMs =
+        obj.maxMs === undefined ? undefined : integerInRange(obj.maxMs, "maxMs", 100, 10000);
+      return {
+        action: "search_files",
+        path,
+        query,
+        ...(maxResults === undefined ? {} : { maxResults }),
+        ...(maxMs === undefined ? {} : { maxMs }),
+      };
+    }
+    case "system_info":
+      return { action: "system_info" };
+    case "volume": {
+      const op = typeof obj.op === "string" ? obj.op.trim().toLowerCase() : "get";
+      if (!(VOLUME_OPS as readonly string[]).includes(op))
+        fail("volume op must be get, set, step, mute or unmute.");
+      const level =
+        obj.level === undefined ? undefined : integerInRange(obj.level, "level", 0, 100);
+      const delta =
+        obj.delta === undefined ? undefined : integerInRange(obj.delta, "delta", -100, 100);
+      return {
+        action: "volume",
+        op: op as VolumeOp,
+        ...(level === undefined ? {} : { level }),
+        ...(delta === undefined ? {} : { delta }),
+      };
+    }
     case "run_shell": {
       const command = boundedText(obj.command, "command", false, 8000).trim();
       if (!command) fail("command must be a non-empty string.");
@@ -528,6 +793,29 @@ function parseDslLine(line: string): Action {
     case "list_windows":
       if (rest) fail("list_windows takes no arguments.");
       return { action: "list_windows" };
+    case "system_info":
+      if (rest) fail("system_info takes no arguments.");
+      return { action: "system_info" };
+    case "volume": {
+      const parts = rest.split(/\s+/).filter(Boolean);
+      const op = (parts[0] ?? "get").toLowerCase();
+      if (!(VOLUME_OPS as readonly string[]).includes(op))
+        fail("volume op must be get, set, step, mute or unmute.");
+      const num = parts[1] !== undefined ? Number(parts[1]) : undefined;
+      return {
+        action: "volume",
+        op: op as VolumeOp,
+        ...(op === "set" && num !== undefined && Number.isFinite(num)
+          ? { level: Math.min(100, Math.max(0, Math.round(num))) }
+          : {}),
+        ...(op === "step" && num !== undefined && Number.isFinite(num)
+          ? { delta: Math.min(100, Math.max(-100, Math.round(num))) }
+          : {}),
+      };
+    }
+    case "key_down":
+    case "key_up":
+      return { action: command, key: nonEmptyText(rest, "key") };
     case "run_shell":
       if (!rest) fail("run_shell needs a command.");
       return { action: "run_shell", command: rest };
@@ -570,14 +858,15 @@ const TARGET_TOKEN = `(?:#\\S+|${POINT_TOKEN})`;
 // of being executed as a command. Anything that matches is still parsed and
 // range-checked by parseDslLine.
 const DSL_STREAM_PATTERNS: readonly RegExp[] = [
-  /^(?:look|list_windows|clipboard_read)$/i,
+  /^(?:look|list_windows|clipboard_read|system_info)$/i,
   /^zoom\s+\d+[\s,]+\d+[\s,]+\d+[\s,]+\d+$/i,
   /^wait\s+\d+$/i,
+  /^volume\s+(?:get|mute|unmute|set\s+\d+|step\s+-?\d+)$/i,
   new RegExp(`^move\\s+${POINT_TOKEN}$`, "i"),
   new RegExp(`^(?:click|double_click|triple_click|right_click|middle_click|invoke)\\s+${TARGET_TOKEN}$`, "i"),
   new RegExp(`^drag\\s+${TARGET_TOKEN}\\s+${TARGET_TOKEN}(?:\\s+\\d+)?$`, "i"),
   /^scroll\s+(?:up|down|left|right)(?:\s+\d+)?$/i,
-  /^press\s+\S+$/i,
+  /^(?:press|key_down|key_up)\s+\S+$/i,
   /^hotkey\s+[a-z0-9+]+$/i,
   /^type\s+"/i,
   /^done(?:\s+[\s\S]+)?$/i,
@@ -590,7 +879,7 @@ const DSL_STREAM_PATTERNS: readonly RegExp[] = [
   /^read_file\s+[\s\S]+$/i,
   new RegExp(`^set_value\\s+${TARGET_TOKEN}(?:\\s+[\\s\\S]*)?$`, "i"),
   /^focus_window\s+(?:#\S+|"[\s\S]+")$/i,
-  /^window\s+(?:minimize|maximize|restore|close|focus)\s+(?:#\S+|"[\s\S]+"|[\s\S]+)$/i,
+  /^window\s+(?:minimize|maximize|restore|close|focus|snap_left|snap_right|snap_top_left|snap_top_right|snap_bottom_left|snap_bottom_right)\s+(?:#\S+|"[\s\S]+"|[\s\S]+)$/i,
 ];
 
 function looksLikeDslAction(line: string): boolean {

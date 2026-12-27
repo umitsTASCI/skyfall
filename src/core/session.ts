@@ -70,6 +70,8 @@ export interface SessionResult {
 
 export interface CaptureFrameRequest {
   crop?: { x: number; y: number; w: number; h: number };
+  /** Exact WorldState snapshot already scanned for this turn so SoM badges match 1:1. */
+  world?: WorldState | null;
 }
 
 export interface SessionOptions {
@@ -300,26 +302,27 @@ export class AgentSession {
   ): Promise<{ world: WorldState | null; frame: ProviderImage | null }> {
     const getWorld = this.options.getWorld;
     const captureFrame = this.options.captureFrame;
-    const [world, frame] = await Promise.all([
-      getWorld
-        ? (async () => {
-            try {
-              return await getWorld({ fresh: true });
-            } catch {
-              return null;
-            }
-          })()
-        : Promise.resolve(null),
-      captureFrame && attachFrames
-        ? (async () => {
-            try {
-              return await captureFrame(crop ? { crop } : undefined);
-            } catch {
-              return null;
-            }
-          })()
-        : Promise.resolve(null),
-    ]);
+    // Scan UIA targets FIRST so the screenshot SoM badges use the EXACT same
+    // target list and IDs sent to the model (eliminates Turn-1 / mid-turn race).
+    let world: WorldState | null = null;
+    if (getWorld) {
+      try {
+        world = await getWorld({ fresh: true });
+      } catch {
+        world = null;
+      }
+    }
+    let frame: ProviderImage | null = null;
+    if (captureFrame && attachFrames) {
+      try {
+        frame = await captureFrame({
+          ...(crop ? { crop } : {}),
+          world,
+        });
+      } catch {
+        frame = null;
+      }
+    }
     return { world, frame };
   }
 
@@ -946,6 +949,8 @@ export class AgentSession {
     };
     const resolveRef = async (ref: TargetRef): Promise<Point> => {
       if ("id" in ref) {
+        // Safety invariant: always revalidate ID targets against a fresh frame
+        // before clicking so vanished/shifted controls fail closed.
         const fresh = await fetchFreshWorld();
         return resolveTarget(ref, fresh);
       }
@@ -963,17 +968,28 @@ export class AgentSession {
         action.action === "right_click" ||
         action.action === "middle_click" ||
         action.action === "invoke" ||
-        action.action === "set_value"
+        action.action === "set_value" ||
+        action.action === "uia_action"
+      ) {
+        target = await resolveRef(action.target);
+      } else if (
+        (action.action === "mouse_down" || action.action === "mouse_up") &&
+        action.target
       ) {
         target = await resolveRef(action.target);
       } else if (action.action === "drag") {
         const from = await resolveRef(action.from);
         const to = await resolveRef(action.to);
+        const waypoints = action.waypoints
+          ? action.waypoints.map((wp) =>
+              context.activeZoom ? translateZoomPoint(wp, context.activeZoom) : wp,
+            )
+          : undefined;
         execAction = {
-          action: "drag",
+          ...action,
           from,
           to,
-          ...(action.durationMs === undefined ? {} : { durationMs: action.durationMs }),
+          ...(waypoints === undefined ? {} : { waypoints }),
         };
       } else if (action.action === "scroll" && action.at) {
         target = context.activeZoom ? translateZoomPoint(action.at, context.activeZoom) : action.at;

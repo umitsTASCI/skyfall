@@ -114,6 +114,10 @@ export interface SkyfallConfig {
     // are stretched by slowFactor so motion is calm and easy to follow.
     slowMode: boolean;
     slowFactor: number;
+    // Humanized curved motion (minimum-jerk + Bezier arc + natural press/settle).
+    humanized: boolean;
+    // Preset speed profile so users never have to tune ms values manually.
+    speedProfile: "fast" | "human" | "slow";
     // Screen-relative click accuracy measured by the calibration test.
     calibration: {
       enabled: boolean;
@@ -408,9 +412,11 @@ export function createDefaultConfig(): SkyfallConfig {
     mouse: {
       enabled: true,
       smoothMove: true,
-      moveDurationMs: 95,
+      moveDurationMs: 165,
       slowMode: false,
       slowFactor: 3,
+      humanized: true,
+      speedProfile: "human",
       calibration: {
         enabled: true,
         scaleX: 1,
@@ -621,6 +627,8 @@ const CONFIG_SPEC = obj({
     moveDurationMs: num(20, 3000, true),
     slowMode: bool(),
     slowFactor: num(1, 10, true),
+    humanized: bool(),
+    speedProfile: str(["fast", "human", "slow"]),
     calibration: obj({
       enabled: bool(),
       scaleX: num(0.9, 1.1),

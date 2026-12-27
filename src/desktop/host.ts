@@ -2381,6 +2381,8 @@ export class AgentHost {
                     scale: 1,
                     quality,
                     crop: options.crop,
+                    forceFresh: true,
+                    ruler: true,
                   });
                   if (!cropped || cropped.mimeType !== "image/jpeg" || !cropped.dataBase64) return null;
                   return { mimeType: cropped.mimeType, dataBase64: cropped.dataBase64 };
@@ -2399,7 +2401,9 @@ export class AgentHost {
                 }
                 let somTargets: Array<{ id: string; x: number; y: number; width: number; height: number }> | undefined;
                 if (config.vision.somEnabled && config.vision.somOverlay) {
-                  const world = perception.latestWorld();
+                  // Use the exact WorldState snapshot scanned for this turn so
+                  // numbered badges on the JPEG match the prompt IDs 1:1.
+                  const world = options?.world !== undefined ? options.world : perception.latestWorld();
                   if (world && world.targets.length > 0) {
                     const cap = Math.min(64, Math.max(1, config.vision.somMaxTargets));
                     somTargets = world.targets.slice(0, cap).map((t) => ({
@@ -2414,6 +2418,8 @@ export class AgentHost {
                 const image = await this.helper.captureImage({
                   scale: Math.min(1, Math.max(0.05, scale)),
                   quality,
+                  forceFresh: true,
+                  ruler: true,
                   ...(somTargets && somTargets.length > 0 ? { somTargets } : {}),
                 });
                 if (!image || image.mimeType !== "image/jpeg" || !image.dataBase64) return null;
@@ -2553,6 +2559,8 @@ export class AgentHost {
       moveDurationMs: mouse.moveDurationMs,
       slowMode: mouse.slowMode,
       slowFactor: mouse.slowFactor,
+      humanized: mouse.humanized,
+      speedProfile: mouse.speedProfile,
       calibration: mouse.calibration,
       restoreCursor: mouse.restoreCursor,
       guardUserDrag: mouse.guardUserDrag,

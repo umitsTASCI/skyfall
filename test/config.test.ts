@@ -513,9 +513,11 @@ test("mouse pointer settings default safely, validate bounds and coerce legacy c
   assert.deepEqual(base.mouse, {
     enabled: true,
     smoothMove: true,
-    moveDurationMs: 95,
+    moveDurationMs: 165,
     slowMode: false,
     slowFactor: 3,
+    humanized: true,
+    speedProfile: "human",
     calibration: {
       enabled: true,
       scaleX: 1,

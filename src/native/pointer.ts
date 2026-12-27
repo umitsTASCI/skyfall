@@ -40,6 +40,10 @@ export interface SkyfallPointerOptions {
   moveDurationMs?: number;
   slowMode?: boolean;
   slowFactor?: number;
+  /** Natural human curved motion (minimum-jerk + Bezier arc + settle/hold). */
+  humanized?: boolean;
+  /** Speed preset: fast (0.45x), human (1.0x), slow (2.2x). */
+  speedProfile?: "fast" | "human" | "slow";
   calibration?: PointerCorrection | null;
   restoreCursor?: boolean;
   guardUserDrag?: boolean;
@@ -64,6 +68,23 @@ export interface PointerPoint {
   y: number;
 }
 
+export interface PointerClickOptions {
+  modifiers?: string[];
+  holdMs?: number;
+  settleMs?: number;
+  clickHoldMs?: number;
+}
+
+export interface PointerDragOptions {
+  button?: "left" | "right" | "middle";
+  modifiers?: string[];
+  holdMs?: number;
+  settleMs?: number;
+  waypoints?: PointerPoint[];
+}
+
+export type AnyPointerButton = PointerButtonName | "x1" | "x2";
+
 export interface MoveOptions {
   durationMs?: number;
   signal?: AbortSignal;
@@ -84,6 +105,8 @@ const DEFAULT_OPTIONS: Required<
   moveDurationMs: 180,
   slowMode: false,
   slowFactor: 3,
+  humanized: true,
+  speedProfile: "human",
   restoreCursor: true,
   guardUserDrag: true,
   takeoverDistancePx: 200,
@@ -157,6 +180,7 @@ export class SkyfallPointer {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly isUserInputLocked: () => boolean;
   private readonly onPressChange: ((pressed: boolean) => void) | undefined;
+  private nativeSmoothSupported: boolean | null = null;
 
   constructor(client: PointerClient, options: SkyfallPointerOptions = {}) {
     this.client = client;
@@ -167,6 +191,8 @@ export class SkyfallPointer {
       moveDurationMs: Math.max(20, Math.min(3000, options.moveDurationMs ?? DEFAULT_OPTIONS.moveDurationMs)),
       slowMode: options.slowMode ?? DEFAULT_OPTIONS.slowMode,
       slowFactor: Math.max(1, Math.min(10, options.slowFactor ?? DEFAULT_OPTIONS.slowFactor)),
+      humanized: options.humanized ?? true,
+      speedProfile: options.speedProfile ?? "human",
       calibration: options.calibration ?? null,
       restoreCursor: options.restoreCursor ?? DEFAULT_OPTIONS.restoreCursor,
       guardUserDrag: options.guardUserDrag ?? DEFAULT_OPTIONS.guardUserDrag,
@@ -230,6 +256,34 @@ export class SkyfallPointer {
     const canSmooth = this.options.smoothMove && duration > 0 && initial.dryRun !== true;
     const distanceToTarget = distance(initial, target);
 
+    // Single-IPC native smooth humanized motion (~250 Hz Bezier + minimum-jerk).
+    if (canSmooth && this.nativeSmoothSupported !== false && distanceToTarget >= 3 && !options.allowPressed) {
+      await this.assertNotUserDragging(initial);
+      try {
+        const res = await this.call<PointerMoveResult>(
+          "pointer_move_smooth",
+          {
+            x: target.x,
+            y: target.y,
+            durationMs: duration,
+            humanized: this.options.humanized,
+          },
+          Math.max(4000, duration + 3000),
+        );
+        this.nativeSmoothSupported = true;
+        if (typeof res?.x === "number" && typeof res?.y === "number") {
+          return { x: res.x, y: res.y };
+        }
+      } catch (error) {
+        const code = (error as { code?: unknown })?.code;
+        if (code === "unknown_command" || code === "invalid_action" || code === "pointer_unavailable") {
+          this.nativeSmoothSupported = false;
+        } else {
+          throw error;
+        }
+      }
+    }
+
     if (!canSmooth || distanceToTarget < 3) {
       if (!options.allowPressed) await this.assertNotUserDragging(initial);
       const moved = await this.moveRaw(target.x, target.y);
@@ -274,8 +328,9 @@ export class SkyfallPointer {
   // reached before pressing, even when the borrowed cursor is restored after.
   async click(
     point: PointerPoint,
-    button: PointerButtonName = "left",
+    button: AnyPointerButton = "left",
     count = 1,
+    extra: PointerClickOptions = {},
   ): Promise<PointerPoint> {
     const clicks = count >= 3 ? 3 : count === 2 ? 2 : 1;
     const borrow = this.options.restoreCursor;
@@ -288,6 +343,59 @@ export class SkyfallPointer {
     let restore = borrow;
     let landing: PointerPoint = { x: point.x, y: point.y };
     try {
+      const hasExtra =
+        Boolean(extra.modifiers && extra.modifiers.length > 0) ||
+        (extra.holdMs !== undefined && extra.holdMs > 0) ||
+        button === "x1" ||
+        button === "x2";
+      // Fast single-IPC native humanized click path.
+      if (this.nativeSmoothSupported !== false && this.options.smoothMove) {
+        const st = origin ?? (await this.state());
+        this.assertState(st);
+        if (st.dryRun !== true) {
+          await this.assertNotUserDragging(st);
+          const targetPx = normalizedToPixel(
+            applyPointerCorrection(point, st.primary, this.options.calibration),
+            st.primary,
+          );
+          const dur = this.stretched(this.options.moveDurationMs);
+          this.notifyPress(true);
+          try {
+            const res = await this.call<PointerMoveResult>(
+              "pointer_click_smooth",
+              {
+                x: targetPx.x,
+                y: targetPx.y,
+                button,
+                count: clicks,
+                durationMs: dur,
+                humanized: this.options.humanized,
+                ...(extra.modifiers && extra.modifiers.length > 0 ? { modifiers: extra.modifiers } : {}),
+                ...(extra.holdMs !== undefined ? { holdMs: extra.holdMs } : {}),
+                ...(extra.settleMs !== undefined ? { settleMs: extra.settleMs } : {}),
+                ...(extra.clickHoldMs !== undefined ? { clickHoldMs: extra.clickHoldMs } : {}),
+              },
+              Math.max(5000, dur + (extra.holdMs ?? 0) + 4000),
+            );
+            this.nativeSmoothSupported = true;
+            if (typeof res?.x === "number" && typeof res?.y === "number") {
+              return { x: res.x, y: res.y };
+            }
+            return targetPx;
+          } catch (error) {
+            const code = (error as { code?: unknown })?.code;
+            if (code === "unknown_command" || code === "invalid_action" || code === "pointer_unavailable") {
+              this.nativeSmoothSupported = false;
+              if (hasExtra) throw error;
+            } else {
+              throw error;
+            }
+          } finally {
+            this.notifyPress(false);
+          }
+        }
+      }
+
       landing = await this.moveTo(point);
       if (this.options.slowMode) {
         // Slow mode: let the pointer settle on the target before pressing so
@@ -326,14 +434,84 @@ export class SkyfallPointer {
     return landing;
   }
 
-  async doubleClick(point: PointerPoint, button: PointerButtonName = "left"): Promise<void> {
+  async doubleClick(point: PointerPoint, button: AnyPointerButton = "left"): Promise<void> {
     await this.click(point, button, 2);
   }
 
-  async drag(from: PointerPoint, to: PointerPoint, durationMs = 300): Promise<void> {
+  async mouseDown(point?: PointerPoint, button: AnyPointerButton = "left"): Promise<void> {
+    if (point) await this.moveTo(point);
+    this.notifyPress(true);
+    await this.call("pointer_button", { button, op: "down" }, 3000);
+  }
+
+  async mouseUp(point?: PointerPoint, button: AnyPointerButton = "left"): Promise<void> {
+    try {
+      if (point) await this.moveTo(point, { allowPressed: true });
+      await this.call("pointer_button", { button, op: "up" }, 3000);
+    } finally {
+      this.notifyPress(false);
+    }
+  }
+
+  async drag(
+    from: PointerPoint,
+    to: PointerPoint,
+    durationMs = 240,
+    extra: PointerDragOptions = {},
+  ): Promise<void> {
     const initial = await this.state();
     this.assertState(initial);
     await this.assertNotUserDragging(initial);
+    const button = extra.button ?? "left";
+
+    // Single-IPC native humanized drag path (SendInput VIRTUALDESK + hold + settle + waypoints).
+    if (this.nativeSmoothSupported !== false && initial.dryRun !== true) {
+      const fromPx = normalizedToPixel(
+        applyPointerCorrection(from, initial.primary, this.options.calibration),
+        initial.primary,
+      );
+      const toPx = normalizedToPixel(
+        applyPointerCorrection(to, initial.primary, this.options.calibration),
+        initial.primary,
+      );
+      const waypointsPx = extra.waypoints?.map((wp) =>
+        normalizedToPixel(
+          applyPointerCorrection(wp, initial.primary, this.options.calibration),
+          initial.primary,
+        ),
+      );
+      const dur = this.stretched(Math.max(40, durationMs));
+      this.notifyPress(true);
+      try {
+        await this.call(
+          "pointer_drag_smooth",
+          {
+            from: fromPx,
+            to: toPx,
+            ...(waypointsPx && waypointsPx.length > 0 ? { waypoints: waypointsPx } : {}),
+            button,
+            durationMs: dur,
+            holdMs: extra.holdMs ?? (this.options.humanized ? 55 : 25),
+            settleMs: extra.settleMs ?? (this.options.humanized ? 45 : 20),
+            humanized: this.options.humanized,
+            ...(extra.modifiers && extra.modifiers.length > 0 ? { modifiers: extra.modifiers } : {}),
+          },
+          Math.max(6000, dur + (extra.holdMs ?? 55) + (extra.settleMs ?? 45) + 5000),
+        );
+        this.nativeSmoothSupported = true;
+        return;
+      } catch (error) {
+        const code = (error as { code?: unknown })?.code;
+        if (code === "unknown_command" || code === "invalid_action" || code === "pointer_unavailable") {
+          this.nativeSmoothSupported = false;
+        } else {
+          throw error;
+        }
+      } finally {
+        this.notifyPress(false);
+      }
+    }
+
     await this.moveTo(from, { durationMs: Math.min(this.options.moveDurationMs, 160) });
     if (this.options.guardUserDrag && !this.inputLocked()) {
       const buttons = await this.pressing();
@@ -344,14 +522,22 @@ export class SkyfallPointer {
     let down = false;
     try {
       this.notifyPress(true);
-      await this.call("pointer_button", { button: "left", op: "down" }, 3000);
+      await this.call("pointer_button", { button, op: "down" }, 3000);
       down = true;
-      await this.moveTo(to, { durationMs, allowPressed: true });
+      if (extra.waypoints && extra.waypoints.length > 0) {
+        const seg = Math.max(20, Math.round(durationMs / (extra.waypoints.length + 1)));
+        for (const wp of extra.waypoints) {
+          await this.moveTo(wp, { durationMs: seg, allowPressed: true });
+        }
+        await this.moveTo(to, { durationMs: seg, allowPressed: true });
+      } else {
+        await this.moveTo(to, { durationMs, allowPressed: true });
+      }
     } finally {
       this.notifyPress(false);
       if (down) {
         try {
-          await this.call("pointer_button", { button: "left", op: "up" }, 3000);
+          await this.call("pointer_button", { button, op: "up" }, 3000);
         } catch {
           // Best effort: if the helper is gone, the kill switch path also
           // releases buttons. Never mask the original movement error.
@@ -384,15 +570,41 @@ export class SkyfallPointer {
 
   async wheel(direction: "up" | "down" | "left" | "right", amount: number): Promise<void> {
     const count = Math.max(1, Math.min(10000, Math.round(amount)));
+    if (this.nativeSmoothSupported !== false && this.options.humanized) {
+      try {
+        await this.call(
+          "pointer_wheel_smooth",
+          {
+            direction,
+            amount: Math.min(100, count),
+            humanized: true,
+            stepDelayMs: this.options.speedProfile === "slow" ? 42 : this.options.speedProfile === "fast" ? 12 : 22,
+          },
+          5000,
+        );
+        this.nativeSmoothSupported = true;
+        if (this.options.wheelRestMs > 0) await this.sleep(this.stretched(this.options.wheelRestMs));
+        return;
+      } catch (error) {
+        const code = (error as { code?: unknown })?.code;
+        if (code === "unknown_command" || code === "invalid_action" || code === "pointer_unavailable") {
+          this.nativeSmoothSupported = false;
+        } else {
+          throw error;
+        }
+      }
+    }
     await this.call("pointer_wheel", { direction, amount: count }, 3000);
     if (this.options.wheelRestMs > 0) await this.sleep(this.stretched(this.options.wheelRestMs));
   }
 
-  // Slow mouse stretches durations by slowFactor; with slow mode off the
-  // requested duration passes through untouched.
+  // Speed profile scales durations automatically so users can pick fast/human/slow
+  // without touching raw milliseconds. slowMode stacks on top when enabled.
   private stretched(ms: number): number {
-    if (!this.options.slowMode) return ms;
-    return Math.min(MAX_MOVE_DURATION_MS, Math.round(ms * this.options.slowFactor));
+    const profileMul =
+      this.options.speedProfile === "fast" ? 0.45 : this.options.speedProfile === "slow" ? 2.2 : 1.0;
+    const slowMul = this.options.slowMode ? this.options.slowFactor : 1.0;
+    return Math.min(MAX_MOVE_DURATION_MS, Math.round(ms * profileMul * slowMul));
   }
 
   private inputLocked(): boolean {

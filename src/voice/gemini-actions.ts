@@ -37,11 +37,16 @@ const MAX_FEEDBACK_CHARS = 6000;
 const SECURE_DENIED = new Set([
   "type",
   "press",
+  "key_down",
+  "key_up",
   "hotkey",
   "set_value",
+  "uia_action",
   "clipboard_read",
   "clipboard_write",
   "run_shell",
+  "write_file",
+  "file_ops",
 ]);
 
 function clip(text: string, max: number): string {

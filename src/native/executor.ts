@@ -93,14 +93,140 @@ export class NativeExecutor implements ActionExecutor {
           ...(action.at ? { at: roundPoint(action.at) } : {}),
         };
         break;
-      case "type":
+      case "mouse_down":
+      case "mouse_up": {
+        payload = {
+          action: action.action,
+          button: action.button ?? "left",
+          ...(target ? roundPoint(target) : {}),
+        };
+        break;
+      }
+      case "type": {
+        const usePaste =
+          action.paste === true ||
+          (action.paste !== false && (action.text.length >= 60 || action.text.includes("\n")));
         payload = {
           action: "type",
           text: action.text,
           ...(action.clear === true ? { clear: true } : {}),
           ...(action.submit === true ? { submit: true } : {}),
+          ...(usePaste ? { paste: true } : {}),
         };
         break;
+      }
+      case "key_down":
+      case "key_up":
+        payload = { action: action.action, key: action.key };
+        break;
+      case "wait_for": {
+        const timeoutMs = action.timeoutMs ?? 5000;
+        const result = await this.client.request<{
+          matched?: boolean;
+          kind?: string;
+          title?: string;
+          diff?: number;
+          elapsedMs?: number;
+        }>(
+          "wait_for",
+          {
+            kind: action.kind,
+            ...(action.title === undefined ? {} : { title: action.title }),
+            timeoutMs,
+            ...(action.threshold === undefined ? {} : { threshold: action.threshold }),
+            ...(action.stableMs === undefined ? {} : { stableMs: action.stableMs }),
+          },
+          timeoutMs + 3000,
+        );
+        return {
+          feedback: `wait_for ${action.kind}: ${result?.matched ? "matched" : "timeout"}${result?.title ? ` ("${result.title}")` : ""} in ${result?.elapsedMs ?? 0}ms`,
+          summary: result?.matched ? "matched" : "timeout",
+        };
+      }
+      case "uia_action": {
+        if (!target) throw new Error("Missing target for uia_action.");
+        const point = roundPoint(target);
+        const result = await this.client.request<{ performed?: boolean; op?: string; name?: string }>(
+          "uia_action",
+          { op: action.op, x: point.x, y: point.y },
+          5000,
+        );
+        return {
+          feedback: `uia ${action.op}: ${result?.name ?? "control"}`,
+        };
+      }
+      case "write_file": {
+        const result = await this.client.request<{ performed?: boolean; path?: string; bytes?: number }>(
+          "fs_write",
+          { path: action.path, content: action.content, append: action.append === true },
+          10000,
+        );
+        return {
+          feedback: `Wrote ${result?.bytes ?? 0} bytes to ${result?.path ?? action.path}`,
+          summary: `${result?.bytes ?? 0} B`,
+        };
+      }
+      case "file_ops": {
+        const result = await this.client.request<{ performed?: boolean; op?: string; path?: string; dest?: string }>(
+          "fs_ops",
+          {
+            op: action.op,
+            path: action.path,
+            ...(action.dest === undefined ? {} : { dest: action.dest }),
+          },
+          15000,
+        );
+        return {
+          feedback: `file_ops ${action.op}: ${result?.path ?? action.path}${result?.dest ? ` -> ${result.dest}` : ""}`,
+        };
+      }
+      case "search_files": {
+        const result = await this.client.request<{
+          path?: string;
+          query?: string;
+          matches?: Array<{ path?: string; name?: string; isDir?: boolean; size?: number }>;
+          truncated?: boolean;
+        }>(
+          "fs_search",
+          {
+            path: action.path,
+            query: action.query,
+            ...(action.maxResults === undefined ? {} : { maxResults: action.maxResults }),
+            ...(action.maxMs === undefined ? {} : { maxMs: action.maxMs }),
+          },
+          (action.maxMs ?? 2500) + 5000,
+        );
+        const matches = Array.isArray(result?.matches) ? result.matches : [];
+        const lines = matches.map((m) =>
+          m.isDir ? `[DIR] ${m.path ?? m.name ?? ""}` : `${m.path ?? m.name ?? ""} (${m.size ?? 0} B)`,
+        );
+        return {
+          feedback: `Search "${action.query}" in ${action.path} (${matches.length}${result?.truncated ? "+" : ""}):\n${lines.join("\n")}`,
+          summary: `${matches.length} matches`,
+        };
+      }
+      case "system_info": {
+        const info = await this.client.request<Record<string, unknown>>("system_info", undefined, 4000);
+        return {
+          feedback: `System info: ${JSON.stringify(info)}`,
+          summary: "system_info",
+        };
+      }
+      case "volume": {
+        const result = await this.client.request<{ percent?: number; muted?: boolean; op?: string }>(
+          "volume_control",
+          {
+            op: action.op,
+            ...(action.level === undefined ? {} : { level: action.level }),
+            ...(action.delta === undefined ? {} : { delta: action.delta }),
+          },
+          4000,
+        );
+        return {
+          feedback: `volume ${action.op}: ${result?.percent ?? 0}%${result?.muted ? " (muted)" : ""}`,
+          summary: `${result?.percent ?? 0}%${result?.muted ? " muted" : ""}`,
+        };
+      }
       case "press":
         payload = { action: "press", key: action.key };
         break;
@@ -124,6 +250,11 @@ export class NativeExecutor implements ActionExecutor {
             op: action.op,
             ...(action.id === undefined ? {} : { id: action.id }),
             ...(action.title === undefined ? {} : { title: action.title }),
+            ...(action.x === undefined ? {} : { x: action.x }),
+            ...(action.y === undefined ? {} : { y: action.y }),
+            ...(action.w === undefined ? {} : { w: action.w }),
+            ...(action.h === undefined ? {} : { h: action.h }),
+            ...(action.on === undefined ? {} : { on: action.on }),
           },
         );
         return {
@@ -246,33 +377,59 @@ export class NativeExecutor implements ActionExecutor {
         }
         case "click": {
           if (!target) throw new Error("Missing target for click.");
-          await pointer.click(target, "left", 1);
+          await pointer.click(target, action.button ?? "left", 1, {
+            ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+            ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
+          });
           return true;
         }
         case "double_click": {
           if (!target) throw new Error("Missing target for double_click.");
-          await pointer.click(target, "left", 2);
+          await pointer.click(target, "left", 2, {
+            ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+          });
           return true;
         }
         case "triple_click": {
           if (!target) throw new Error("Missing target for triple_click.");
-          await pointer.click(target, "left", 3);
+          await pointer.click(target, "left", 3, {
+            ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+          });
           return true;
         }
         case "right_click": {
           if (!target) throw new Error("Missing target for right_click.");
-          await pointer.click(target, "right", 1);
+          await pointer.click(target, "right", 1, {
+            ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+            ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
+          });
           return true;
         }
         case "middle_click": {
           if (!target) throw new Error("Missing target for middle_click.");
-          await pointer.click(target, "middle", 1);
+          await pointer.click(target, "middle", 1, {
+            ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+          });
+          return true;
+        }
+        case "mouse_down": {
+          await pointer.mouseDown(target ?? undefined, action.button ?? "left");
+          return true;
+        }
+        case "mouse_up": {
+          await pointer.mouseUp(target ?? undefined, action.button ?? "left");
           return true;
         }
         case "drag": {
           const from = asPoint(action.from, "drag.from");
           const to = asPoint(action.to, "drag.to");
-          await pointer.drag(from, to, action.durationMs ?? 300);
+          await pointer.drag(from, to, action.durationMs ?? 240, {
+            ...(action.button ? { button: action.button } : {}),
+            ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+            ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
+            ...(action.settleMs !== undefined ? { settleMs: action.settleMs } : {}),
+            ...(action.waypoints ? { waypoints: action.waypoints } : {}),
+          });
           return true;
         }
         case "scroll": {

@@ -151,6 +151,69 @@ export interface CaptureImageResult {
   crop?: CaptureImageCrop;
 }
 
+export interface WaitForResult {
+  matched: boolean;
+  kind: "change" | "window" | "stable";
+  title?: string;
+  diff?: number;
+  elapsedMs: number;
+}
+
+export interface SystemInfoResult {
+  primary: { width: number; height: number };
+  virtual: { x: number; y: number; width: number; height: number };
+  cursor: { x: number; y: number; nx: number; ny: number };
+  activeWindow: string;
+  memoryLoadPercent: number;
+  totalMemoryMb: number;
+  freeMemoryMb: number;
+  batteryPercent: number;
+  acOnline: boolean;
+  audio?: { available?: boolean; volume?: number; muted?: boolean; peak?: number };
+}
+
+export interface VolumeControlResult {
+  performed: boolean;
+  op: string;
+  volume: number;
+  percent: number;
+  muted: boolean;
+  dryRun?: boolean;
+  error?: string;
+}
+
+export interface FsWriteResult {
+  performed: boolean;
+  path: string;
+  bytes: number;
+  append?: boolean;
+  dryRun?: boolean;
+}
+
+export interface FsOpsResult {
+  performed: boolean;
+  op: string;
+  path: string;
+  dest?: string;
+  dryRun?: boolean;
+}
+
+export interface FsSearchMatch {
+  path: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+}
+
+export interface FsSearchResult {
+  path: string;
+  query: string;
+  matches: FsSearchMatch[];
+  truncated?: boolean;
+  elapsedMs?: number;
+  dryRun?: boolean;
+}
+
 export interface ShellExecResult {
   performed: boolean;
   dryRun?: boolean;
@@ -627,9 +690,118 @@ export class NativeHelperClient {
       quality?: number;
       crop?: CaptureImageCrop;
       somTargets?: CaptureSomTarget[];
+      forceFresh?: boolean;
+      ruler?: boolean;
     } = {},
   ): Promise<CaptureImageResult> {
     return this.request<CaptureImageResult>("capture_image", { ...options }, 5000);
+  }
+
+  async waitFor(payload: {
+    kind: "change" | "window" | "stable";
+    title?: string;
+    timeoutMs?: number;
+    threshold?: number;
+    stableMs?: number;
+  }): Promise<WaitForResult> {
+    const timeout = Math.max(100, Math.min(30000, Math.round(payload.timeoutMs ?? 5000)));
+    return this.request<WaitForResult>("wait_for", { ...payload }, timeout + 3000);
+  }
+
+  async uiaAction(payload: {
+    op: "toggle" | "select" | "expand" | "collapse" | "focus" | "scroll_into_view";
+    x: number;
+    y: number;
+  }): Promise<UiaActionResult> {
+    return this.request<UiaActionResult>("uia_action", { ...payload }, 5000);
+  }
+
+  async systemInfo(): Promise<SystemInfoResult> {
+    return this.request<SystemInfoResult>("system_info", undefined, 4000);
+  }
+
+  async volumeControl(payload: {
+    op: "get" | "set" | "step" | "mute" | "unmute";
+    level?: number;
+    delta?: number;
+  }): Promise<VolumeControlResult> {
+    return this.request<VolumeControlResult>("volume_control", { ...payload }, 4000);
+  }
+
+  async writeFile(path: string, content: string, append = false): Promise<FsWriteResult> {
+    return this.request<FsWriteResult>("fs_write", { path, content, append }, 10000);
+  }
+
+  async fileOps(payload: {
+    op: "mkdir" | "copy" | "move" | "rename" | "recycle";
+    path: string;
+    dest?: string;
+  }): Promise<FsOpsResult> {
+    return this.request<FsOpsResult>("fs_ops", { ...payload }, 15000);
+  }
+
+  async searchFiles(payload: {
+    path: string;
+    query: string;
+    maxResults?: number;
+    maxMs?: number;
+  }): Promise<FsSearchResult> {
+    return this.request<FsSearchResult>("fs_search", { ...payload }, (payload.maxMs ?? 2500) + 5000);
+  }
+
+  async pointerMoveSmooth(payload: {
+    x: number;
+    y: number;
+    durationMs?: number;
+    humanized?: boolean;
+  }): Promise<{ moved: boolean; x: number; y: number; elapsedMs?: number; dryRun?: boolean }> {
+    return this.request("pointer_move_smooth", { ...payload }, Math.max(4000, (payload.durationMs ?? 200) + 3000));
+  }
+
+  async pointerClickSmooth(payload: {
+    x: number;
+    y: number;
+    button?: "left" | "right" | "middle" | "x1" | "x2";
+    count?: number;
+    durationMs?: number;
+    modifiers?: string[];
+    holdMs?: number;
+    humanized?: boolean;
+    settleMs?: number;
+    clickHoldMs?: number;
+  }): Promise<{ performed: boolean; x: number; y: number; elapsedMs?: number; dryRun?: boolean }> {
+    return this.request(
+      "pointer_click_smooth",
+      { ...payload },
+      Math.max(5000, (payload.durationMs ?? 200) + (payload.holdMs ?? 0) + 4000),
+    );
+  }
+
+  async pointerDragSmooth(payload: {
+    from: { x: number; y: number };
+    to: { x: number; y: number };
+    waypoints?: Array<{ x: number; y: number }>;
+    button?: "left" | "right" | "middle";
+    modifiers?: string[];
+    durationMs?: number;
+    holdMs?: number;
+    settleMs?: number;
+    humanized?: boolean;
+  }): Promise<{ performed: boolean; x: number; y: number; elapsedMs?: number; dryRun?: boolean }> {
+    return this.request(
+      "pointer_drag_smooth",
+      { ...payload },
+      Math.max(6000, (payload.durationMs ?? 300) + (payload.holdMs ?? 50) + (payload.settleMs ?? 40) + 5000),
+    );
+  }
+
+  async pointerWheelSmooth(payload: {
+    direction: "up" | "down" | "left" | "right";
+    amount: number;
+    humanized?: boolean;
+    stepDelayMs?: number;
+  }): Promise<{ performed: boolean; dryRun?: boolean }> {
+    return this.request("pointer_wheel_smooth", { ...payload }, 5000);
   }
 
   async shellExec(command: string, timeoutMs = 15000): Promise<ShellExecResult> {
@@ -653,6 +825,11 @@ export class NativeHelperClient {
     op: string;
     id?: string;
     title?: string;
+    x?: number;
+    y?: number;
+    w?: number;
+    h?: number;
+    on?: boolean;
   }): Promise<WindowControlResult> {
     return this.request<WindowControlResult>("window_control", { ...payload }, 5000);
   }

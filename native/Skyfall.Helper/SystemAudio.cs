@@ -239,6 +239,68 @@ internal static class SystemAudio
         }
     }
 
+    public static object Control(string op, double? level, double? delta, bool dryRun)
+    {
+        string action = (op ?? "get").Trim().ToLowerInvariant();
+        if (dryRun)
+        {
+            return new { performed = false, op = action, volume = 0.0, percent = 0, muted = false, dryRun = true };
+        }
+        lock (Gate)
+        {
+            using Endpoint? endpoint = OpenEndpoint();
+            if (endpoint?.Volume is null)
+                return new { performed = false, op = action, volume = 0.0, percent = 0, muted = false, error = "audio_unavailable", dryRun = false };
+
+            Guid ctx = Guid.Empty;
+            float current = 0f;
+            bool muted = false;
+            endpoint.Volume.GetMasterVolumeLevelScalar(out current);
+            endpoint.Volume.GetMute(out muted);
+            current = Math.Clamp(current, 0f, 1f);
+
+            switch (action)
+            {
+                case "get":
+                    break;
+                case "set":
+                {
+                    float target = Math.Clamp((float)((level ?? (current * 100.0)) / 100.0), 0f, 1f);
+                    endpoint.Volume.SetMasterVolumeLevelScalar(target, ref ctx);
+                    current = target;
+                    break;
+                }
+                case "step":
+                {
+                    float step = (float)((delta ?? 0.0) / 100.0);
+                    float target = Math.Clamp(current + step, 0f, 1f);
+                    endpoint.Volume.SetMasterVolumeLevelScalar(target, ref ctx);
+                    current = target;
+                    break;
+                }
+                case "mute":
+                    endpoint.Volume.SetMute(true, ref ctx);
+                    muted = true;
+                    break;
+                case "unmute":
+                    endpoint.Volume.SetMute(false, ref ctx);
+                    muted = false;
+                    break;
+                default:
+                    throw new HelperException("invalid_action", "volume op must be get, set, step, mute or unmute.");
+            }
+            return new
+            {
+                performed = action != "get",
+                op = action,
+                volume = Round(current),
+                percent = (int)Math.Round(current * 100f),
+                muted,
+                dryRun = false,
+            };
+        }
+    }
+
     public static object Duck(double factor, int fadeMs, bool dryRun)
     {
         factor = Math.Clamp(double.IsFinite(factor) ? factor : 0.25, 0.02, 1.0);

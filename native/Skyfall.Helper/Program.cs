@@ -22,7 +22,7 @@ internal sealed class HelperException : Exception
 
 internal static class Program
 {
-    private const string Version = "0.8.0";
+    private const string Version = "0.9.0";
     private const int WH_KEYBOARD_LL = 13;
     private const int WH_MOUSE_LL = 14;
     private const int WM_KEYDOWN = 0x0100;
@@ -56,6 +56,8 @@ internal static class Program
     private static long _dxgiNextRetryMs;
     private static readonly object CaptureGate = new();
     private static readonly object CursorLock = new();
+    private static readonly object HeldKeysLock = new();
+    private static readonly HashSet<ushort> _heldKeys = new();
     private static bool _systemCursorHidden;
     private const uint SPI_SETCURSORS = 0x0057;
     // Every OCR_* system cursor slot: normal, I-beam, wait, cross, up, size,
@@ -273,6 +275,12 @@ internal static class Program
                 return PointerState();
             case "pointer_move_px":
                 return await Task.Run(() => PointerMovePx(payload));
+            case "pointer_move_smooth":
+                return await Task.Run(() => PointerMoveSmooth(payload));
+            case "pointer_click_smooth":
+                return await Task.Run(() => PointerClickSmooth(payload));
+            case "pointer_drag_smooth":
+                return await Task.Run(() => PointerDragSmooth(payload));
             case "pointer_button":
                 return await Task.Run(() => PointerButton(payload));
             case "pointer_pressing":
@@ -281,6 +289,8 @@ internal static class Program
                 return await Task.Run(() => PointerReleaseAll());
             case "pointer_wheel":
                 return await Task.Run(() => PointerWheel(payload));
+            case "pointer_wheel_smooth":
+                return await Task.Run(() => PointerWheelSmooth(payload));
             case "cursor_hide":
                 return await Task.Run(() => CursorHide());
             case "cursor_restore":
@@ -318,6 +328,14 @@ internal static class Program
                 return UiaInvoke(payload);
             case "uia_set_value":
                 return UiaSetValue(payload);
+            case "uia_action":
+                return UiaAction(payload);
+            case "wait_for":
+                return await Task.Run(() => WaitFor(payload));
+            case "system_info":
+                return await Task.Run(() => SystemInfo());
+            case "volume_control":
+                return await Task.Run(() => VolumeControl(payload));
             case "capture_image":
                 return CaptureImagePayload(payload);
             case "shell_exec":
@@ -326,6 +344,12 @@ internal static class Program
                 return await Task.Run(() => FsList(payload));
             case "fs_read":
                 return await Task.Run(() => FsRead(payload));
+            case "fs_write":
+                return await Task.Run(() => FsWrite(payload));
+            case "fs_ops":
+                return await Task.Run(() => FsOps(payload));
+            case "fs_search":
+                return await Task.Run(() => FsSearch(payload));
             case "probe_secure_field":
                 return ProbeSecureField();
             case "uia_targets":
@@ -480,10 +504,15 @@ internal static class Program
                         if (_armed)
                         {
                             _armed = false;
-                            // Release the pointer lock before the host even
-                            // hears about the kill switch.
+                            // Release the pointer lock and held keys before the host
+                            // even hears about the kill switch.
                             Volatile.Write(ref _pointerLocked, false);
-                            _ = Task.Run(() => WriteEvent("kill_switch"));
+                            _ = Task.Run(() =>
+                            {
+                                ReleaseAllHeldKeys();
+                                try { RawSend(new[] { MouseButton(MOUSEEVENTF_LEFTUP), MouseButton(MOUSEEVENTF_RIGHTUP), MouseButton(MOUSEEVENTF_MIDDLEUP) }); } catch { }
+                                WriteEvent("kill_switch");
+                            });
                         }
                     }
                     else
@@ -555,7 +584,9 @@ internal static class Program
         bool left = PointerButtonDown(VK_LBUTTON);
         bool right = PointerButtonDown(VK_RBUTTON);
         bool middle = PointerButtonDown(VK_MBUTTON);
-        return new { left, right, middle, any = left || right || middle };
+        bool x1 = PointerButtonDown(VK_XBUTTON1);
+        bool x2 = PointerButtonDown(VK_XBUTTON2);
+        return new { left, right, middle, x1, x2, any = left || right || middle || x1 || x2 };
     }
 
     private static object PointerState()
@@ -584,6 +615,207 @@ internal static class Program
         };
     }
 
+    private static void EmitMouseMovePx(int px, int py)
+    {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        int cx = Math.Clamp(px, vx, vx + vw - 1);
+        int cy = Math.Clamp(py, vy, vy + vh - 1);
+        if (_dryRun) return;
+        int dx = (int)Math.Round((cx - vx) * 65535.0 / Math.Max(1, vw - 1));
+        int dy = (int)Math.Round((cy - vy) * 65535.0 / Math.Max(1, vh - 1));
+        INPUT move = new()
+        {
+            type = INPUT_MOUSE,
+            u = new INPUTUNION
+            {
+                mi = new MOUSEINPUT
+                {
+                    dx = Math.Clamp(dx, 0, 65535),
+                    dy = Math.Clamp(dy, 0, 65535),
+                    dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwExtraInfo = (IntPtr)SkyfallInputTag,
+                },
+            },
+        };
+        RawSend(new[] { move });
+        if (GetCursorPos(out POINT actual))
+        {
+            if (Math.Abs(actual.X - cx) > 1 || Math.Abs(actual.Y - cy) > 1)
+            {
+                SetCursorPos(cx, cy);
+            }
+        }
+    }
+
+    private static double EaseInOutCubic(double t)
+    {
+        double c = Math.Clamp(t, 0.0, 1.0);
+        return c < 0.5 ? 4.0 * c * c * c : 1.0 - Math.Pow(-2.0 * c + 2.0, 3.0) / 2.0;
+    }
+
+    private static double MinimumJerk(double t)
+    {
+        double c = Math.Clamp(t, 0.0, 1.0);
+        return c * c * c * (10.0 + c * (-15.0 + 6.0 * c));
+    }
+
+    private static int FittsDurationMs(int baseMs, double dist)
+    {
+        if (baseMs <= 0) return 0;
+        if (dist < 6.0) return Math.Min(baseMs, 35);
+        double factor = 0.55 + 0.60 * Math.Log2(1.0 + dist / 140.0);
+        return (int)Math.Clamp(Math.Round(baseMs * factor), 60, 3000);
+    }
+
+    private static bool OptionalBool(JsonElement obj, string name, bool fallback)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el)) return fallback;
+        if (el.ValueKind == JsonValueKind.True) return true;
+        if (el.ValueKind == JsonValueKind.False) return false;
+        return fallback;
+    }
+
+    private static void SmoothMoveSegmentPx(
+        int fromX,
+        int fromY,
+        int toX,
+        int toY,
+        int durationMs,
+        bool checkArmed = true,
+        bool humanized = true)
+    {
+        double dx = toX - fromX;
+        double dy = toY - fromY;
+        double dist = Math.Sqrt(dx * dx + dy * dy);
+        if (_dryRun || durationMs <= 0 || dist < 3.0)
+        {
+            if (checkArmed && !IsArmed())
+                throw new HelperException("kill_switch_active", "Kill switch interrupted pointer move.");
+            EmitMouseMovePx(toX, toY);
+            return;
+        }
+
+        int effectiveMs = humanized ? FittsDurationMs(durationMs, dist) : durationMs;
+        int steps = Math.Clamp(effectiveMs / 4, 5, 220);
+
+        // Organic cubic Bezier control points perpendicular to the travel vector.
+        double nx = -dy / dist;
+        double ny = dx / dist;
+        double sign = Random.Shared.Next(2) == 0 ? 1.0 : -1.0;
+        double arcMag = humanized && dist >= 24.0
+            ? Math.Min(48.0, dist * (0.04 + Random.Shared.NextDouble() * 0.05)) * sign
+            : 0.0;
+        double c1Shift = arcMag * (0.75 + Random.Shared.NextDouble() * 0.4);
+        double c2Shift = arcMag * (0.35 + Random.Shared.NextDouble() * 0.55);
+        double c1x = fromX + dx * 0.28 + nx * c1Shift;
+        double c1y = fromY + dy * 0.28 + ny * c1Shift;
+        double c2x = fromX + dx * 0.72 + nx * c2Shift;
+        double c2y = fromY + dy * 0.72 + ny * c2Shift;
+
+        // Subtle natural overshoot on long sweeps, pulling back smoothly to exact target.
+        bool overshoot = humanized && dist > 360.0;
+        double overPx = overshoot ? (3.0 + Random.Shared.NextDouble() * 2.5) : 0.0;
+        double overX = toX + (dx / dist) * overPx;
+        double overY = toY + (dy / dist) * overPx;
+        double jitterAmp = humanized && dist >= 40.0 ? 0.9 : 0.0;
+
+        Stopwatch sw = Stopwatch.StartNew();
+        for (int i = 1; i <= steps; i++)
+        {
+            if (checkArmed && !IsArmed())
+                throw new HelperException("kill_switch_active", "Kill switch interrupted pointer move.");
+            double rawT = (double)i / steps;
+            double t = humanized ? MinimumJerk(rawT) : EaseInOutCubic(rawT);
+            double px;
+            double py;
+            if (overshoot && rawT > 0.88)
+            {
+                double backT = MinimumJerk((rawT - 0.88) / 0.12);
+                px = overX + (toX - overX) * backT;
+                py = overY + (toY - overY) * backT;
+            }
+            else
+            {
+                double endX = overshoot ? overX : toX;
+                double endY = overshoot ? overY : toY;
+                double u = 1.0 - t;
+                px = u * u * u * fromX + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * endX;
+                py = u * u * u * fromY + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * endY;
+            }
+            // Physiological micro-jitter strictly tapers to 0.0 at start & landing.
+            if (jitterAmp > 0.0 && i < steps)
+            {
+                double envelope = Math.Sin(Math.PI * rawT);
+                px += (Random.Shared.NextDouble() * 2.0 - 1.0) * jitterAmp * envelope;
+                py += (Random.Shared.NextDouble() * 2.0 - 1.0) * jitterAmp * envelope;
+            }
+            EmitMouseMovePx((int)Math.Round(px), (int)Math.Round(py));
+            double targetMs = effectiveMs * rawT;
+            double remaining = targetMs - sw.Elapsed.TotalMilliseconds;
+            if (remaining >= 1.5) Thread.Sleep((int)Math.Floor(remaining));
+            else if (remaining > 0.15) Thread.SpinWait(64);
+        }
+        // Final point is ALWAYS exact pixel target (0.0px curve/jitter bias).
+        EmitMouseMovePx(toX, toY);
+    }
+
+    private static List<ushort> ParseModifierVks(JsonElement payload)
+    {
+        List<ushort> vks = new();
+        if (!payload.TryGetProperty("modifiers", out JsonElement modsEl) || modsEl.ValueKind != JsonValueKind.Array)
+            return vks;
+        foreach (JsonElement item in modsEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String) continue;
+            string name = (item.GetString() ?? string.Empty).Trim();
+            if (name.Length == 0) continue;
+            ushort vk = ResolveKey(name);
+            if (!vks.Contains(vk)) vks.Add(vk);
+        }
+        return vks;
+    }
+
+    private static void HoldModifiers(List<ushort> vks)
+    {
+        if (vks.Count == 0 || _dryRun) return;
+        foreach (ushort vk in vks)
+        {
+            RawSend(new[] { KeyInput(vk, true) });
+            lock (HeldKeysLock) _heldKeys.Add(vk);
+        }
+        Thread.Sleep(12);
+    }
+
+    private static void ReleaseModifiers(List<ushort> vks)
+    {
+        if (vks.Count == 0 || _dryRun) return;
+        for (int i = vks.Count - 1; i >= 0; i--)
+        {
+            ushort vk = vks[i];
+            try { RawSend(new[] { KeyInput(vk, false) }); } catch { }
+            lock (HeldKeysLock) _heldKeys.Remove(vk);
+        }
+    }
+
+    private static void ReleaseAllHeldKeys()
+    {
+        if (_dryRun) return;
+        ushort[] keys;
+        lock (HeldKeysLock)
+        {
+            if (_heldKeys.Count == 0) return;
+            keys = _heldKeys.ToArray();
+            _heldKeys.Clear();
+        }
+        foreach (ushort vk in keys)
+        {
+            try { RawSend(new[] { KeyInput(vk, false) }); } catch { }
+        }
+    }
+
     private static object PointerMovePx(JsonElement payload)
     {
         if (!IsArmed())
@@ -598,15 +830,261 @@ internal static class Program
         int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
         int cx = Math.Clamp(x, vx, vx + vw - 1);
         int cy = Math.Clamp(y, vy, vy + vh - 1);
-        if (!_dryRun)
-        {
-            if (!SetCursorPos(cx, cy))
-                throw new HelperException("pointer_move_failed", $"SetCursorPos failed (error {Marshal.GetLastWin32Error()}).");
-        }
+        EmitMouseMovePx(cx, cy);
         POINT actual = new();
         if (!GetCursorPos(out actual))
             throw new HelperException("pointer_state_failed", $"GetCursorPos failed (error {Marshal.GetLastWin32Error()}).");
         return new { moved = true, x = actual.X, y = actual.Y, requestedX = cx, requestedY = cy, dryRun = _dryRun };
+    }
+
+    private static object PointerMoveSmooth(JsonElement payload)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before moving the pointer.");
+        int x = RequiredInt(payload, "x", -100000, 100000);
+        int y = RequiredInt(payload, "y", -100000, 100000);
+        int durationMs = (int)Math.Clamp(OptionalNumber(payload, "durationMs", 165), 0, 3000);
+        bool humanized = OptionalBool(payload, "humanized", true);
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        int cx = Math.Clamp(x, vx, vx + vw - 1);
+        int cy = Math.Clamp(y, vy, vy + vh - 1);
+        Stopwatch sw = Stopwatch.StartNew();
+        GetCursorPos(out POINT start);
+        SmoothMoveSegmentPx(start.X, start.Y, cx, cy, durationMs, checkArmed: true, humanized: humanized);
+        GetCursorPos(out POINT actual);
+        return new
+        {
+            moved = true,
+            x = actual.X,
+            y = actual.Y,
+            requestedX = cx,
+            requestedY = cy,
+            humanized,
+            elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+            dryRun = _dryRun,
+        };
+    }
+
+    private static INPUT PointerButtonInput(string button, bool down)
+    {
+        uint flag;
+        uint mouseData = 0;
+        switch (button)
+        {
+            case "left": flag = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; break;
+            case "right": flag = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; break;
+            case "middle": flag = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; break;
+            case "x1": flag = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; mouseData = XBUTTON1; break;
+            case "x2": flag = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; mouseData = XBUTTON2; break;
+            default: throw new HelperException("invalid_action", "button must be left, right, middle, x1 or x2.");
+        }
+        return new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new INPUTUNION
+            {
+                mi = new MOUSEINPUT { dwFlags = flag, mouseData = mouseData, dwExtraInfo = (IntPtr)SkyfallInputTag },
+            },
+        };
+    }
+
+    private static object PointerClickSmooth(JsonElement payload)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before clicking.");
+        int x = RequiredInt(payload, "x", -100000, 100000);
+        int y = RequiredInt(payload, "y", -100000, 100000);
+        string button = NormalizePointerButton(payload);
+        int count = (int)Math.Clamp(OptionalNumber(payload, "count", 1), 1, 3);
+        int durationMs = (int)Math.Clamp(OptionalNumber(payload, "durationMs", 165), 0, 3000);
+        int holdMs = (int)Math.Clamp(OptionalNumber(payload, "holdMs", 0), 0, 10000);
+        bool humanized = OptionalBool(payload, "humanized", true);
+        int settleMs = (int)Math.Clamp(OptionalNumber(payload, "settleMs", humanized ? 28 : 0), 0, 1000);
+        int clickHoldMs = (int)Math.Clamp(OptionalNumber(payload, "clickHoldMs", humanized ? 32 : 4), 0, 500);
+        List<ushort> mods = ParseModifierVks(payload);
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        int cx = Math.Clamp(x, vx, vx + vw - 1);
+        int cy = Math.Clamp(y, vy, vy + vh - 1);
+        Stopwatch sw = Stopwatch.StartNew();
+        GetCursorPos(out POINT start);
+        SmoothMoveSegmentPx(start.X, start.Y, cx, cy, durationMs, checkArmed: true, humanized: humanized);
+        if (!_dryRun)
+        {
+            try
+            {
+                if (settleMs > 0) Thread.Sleep(settleMs);
+                HoldModifiers(mods);
+                for (int i = 0; i < count; i++)
+                {
+                    if (!IsArmed()) throw new HelperException("kill_switch_active", "Kill switch interrupted click.");
+                    if (i > 0) Thread.Sleep(humanized ? (40 + Random.Shared.Next(15)) : 45);
+                    int pressMs = holdMs > 0
+                        ? holdMs
+                        : (humanized ? Math.Max(16, clickHoldMs + Random.Shared.Next(-6, 7)) : clickHoldMs);
+                    if (pressMs > 0)
+                    {
+                        RawSend(new[] { PointerButtonInput(button, true) });
+                        try
+                        {
+                            long end = Environment.TickCount64 + pressMs;
+                            while (Environment.TickCount64 < end && IsArmed())
+                                Thread.Sleep(Math.Min(15, (int)Math.Max(1, end - Environment.TickCount64)));
+                        }
+                        finally
+                        {
+                            try { RawSend(new[] { PointerButtonInput(button, false) }); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        RawSend(new[] { PointerButtonInput(button, true) });
+                        Thread.Sleep(4);
+                        RawSend(new[] { PointerButtonInput(button, false) });
+                    }
+                }
+            }
+            finally
+            {
+                ReleaseModifiers(mods);
+            }
+        }
+        GetCursorPos(out POINT actual);
+        return new
+        {
+            performed = true,
+            x = actual.X,
+            y = actual.Y,
+            requestedX = cx,
+            requestedY = cy,
+            button,
+            count,
+            elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+            dryRun = _dryRun,
+        };
+    }
+
+    private static object PointerDragSmooth(JsonElement payload)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before dragging.");
+        if (!payload.TryGetProperty("from", out JsonElement fromEl) || fromEl.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", "pointer_drag_smooth needs from {x,y}.");
+        if (!payload.TryGetProperty("to", out JsonElement toEl) || toEl.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", "pointer_drag_smooth needs to {x,y}.");
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        int ClampX(int v) => Math.Clamp(v, vx, vx + vw - 1);
+        int ClampY(int v) => Math.Clamp(v, vy, vy + vh - 1);
+
+        int fx = ClampX(RequiredInt(fromEl, "x", -100000, 100000));
+        int fy = ClampY(RequiredInt(fromEl, "y", -100000, 100000));
+        int tx = ClampX(RequiredInt(toEl, "x", -100000, 100000));
+        int ty = ClampY(RequiredInt(toEl, "y", -100000, 100000));
+        string button = NormalizePointerButton(payload);
+        if (button == "x1" || button == "x2") button = "left";
+        bool humanized = OptionalBool(payload, "humanized", true);
+        int durationMs = (int)Math.Clamp(OptionalNumber(payload, "durationMs", 240), 0, 30000);
+        int holdMs = (int)Math.Clamp(OptionalNumber(payload, "holdMs", 50), 0, 5000);
+        int settleMs = (int)Math.Clamp(OptionalNumber(payload, "settleMs", 40), 0, 5000);
+        List<ushort> mods = ParseModifierVks(payload);
+
+        List<(int x, int y)> path = new();
+        if (payload.TryGetProperty("waypoints", out JsonElement wpEl) && wpEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in wpEl.EnumerateArray())
+            {
+                if (path.Count >= 64) break;
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                path.Add((ClampX(RequiredInt(item, "x", -100000, 100000)), ClampY(RequiredInt(item, "y", -100000, 100000))));
+            }
+        }
+        path.Add((tx, ty));
+
+        Stopwatch sw = Stopwatch.StartNew();
+        GetCursorPos(out POINT start);
+        SmoothMoveSegmentPx(start.X, start.Y, fx, fy, Math.Min(durationMs, 160), checkArmed: true, humanized: humanized);
+        bool down = false;
+        if (!_dryRun)
+        {
+            try
+            {
+                HoldModifiers(mods);
+                RawSend(new[] { PointerButtonInput(button, true) });
+                down = true;
+                if (holdMs > 0) Thread.Sleep(holdMs);
+                int curX = fx, curY = fy;
+                int segDuration = Math.Max(16, durationMs / Math.Max(1, path.Count));
+                foreach (var (wx, wy) in path)
+                {
+                    SmoothMoveSegmentPx(curX, curY, wx, wy, segDuration, checkArmed: true, humanized: humanized);
+                    curX = wx;
+                    curY = wy;
+                }
+                if (settleMs > 0) Thread.Sleep(settleMs);
+            }
+            finally
+            {
+                if (down)
+                {
+                    try { RawSend(new[] { PointerButtonInput(button, false) }); } catch { }
+                }
+                ReleaseModifiers(mods);
+            }
+        }
+        GetCursorPos(out POINT actual);
+        return new
+        {
+            performed = true,
+            x = actual.X,
+            y = actual.Y,
+            from = new { x = fx, y = fy },
+            to = new { x = tx, y = ty },
+            waypoints = path.Count - 1,
+            button,
+            humanized,
+            elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+            dryRun = _dryRun,
+        };
+    }
+
+    private static object PointerWheelSmooth(JsonElement payload)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before scrolling.");
+        string direction = RequiredString(payload, "direction").ToLowerInvariant();
+        int amount = (int)Math.Clamp(OptionalNumber(payload, "amount", 3), 1, 100);
+        bool humanized = OptionalBool(payload, "humanized", true);
+        int stepDelayMs = (int)Math.Clamp(OptionalNumber(payload, "stepDelayMs", humanized ? 24 : 0), 0, 500);
+        bool horizontal = direction is "left" or "right";
+        int sign = direction is "up" or "right" ? 1 : -1;
+        if (direction is not ("up" or "down" or "left" or "right"))
+            throw new HelperException("invalid_action", "direction must be up, down, left or right.");
+
+        if (!_dryRun)
+        {
+            if (humanized && amount > 1 && stepDelayMs > 0)
+            {
+                for (int i = 0; i < amount; i++)
+                {
+                    if (!IsArmed()) throw new HelperException("kill_switch_active", "Kill switch interrupted scroll.");
+                    RawSend(new[] { MouseWheel(sign * 120, horizontal) });
+                    if (i < amount - 1) Thread.Sleep(stepDelayMs + Random.Shared.Next(0, 8));
+                }
+            }
+            else
+            {
+                RawSend(new[] { MouseWheel(sign * 120 * amount, horizontal) });
+            }
+        }
+        return new { performed = true, direction, amount, humanized, dryRun = _dryRun };
     }
 
     private static uint PointerButtonFlag(string button, bool down)
@@ -625,8 +1103,8 @@ internal static class Program
         string button = payload.TryGetProperty("button", out JsonElement el) && el.ValueKind == JsonValueKind.String
             ? (el.GetString() ?? "left").ToLowerInvariant()
             : "left";
-        if (button != "left" && button != "right" && button != "middle")
-            throw new HelperException("invalid_action", "button must be left, right or middle.");
+        if (button != "left" && button != "right" && button != "middle" && button != "x1" && button != "x2")
+            throw new HelperException("invalid_action", "button must be left, right, middle, x1 or x2.");
         return button;
     }
 
@@ -641,9 +1119,9 @@ internal static class Program
         if (op != "down" && op != "up" && op != "click")
             throw new HelperException("invalid_action", "op must be down, up or click.");
         if (op == "click")
-            Emit(MouseButton(PointerButtonFlag(button, true)), MouseButton(PointerButtonFlag(button, false)));
+            Emit(PointerButtonInput(button, true), PointerButtonInput(button, false));
         else
-            Emit(MouseButton(PointerButtonFlag(button, op == "down")));
+            Emit(PointerButtonInput(button, op == "down"));
         return new { performed = true, button, op, dryRun = _dryRun, buttons = PointerButtonsState() };
     }
 
@@ -768,8 +1246,9 @@ internal static class Program
 
     private static void RestoreProcessStateOnExit()
     {
-        // Never leave the user's mouse swallowed if this helper is exiting.
+        // Never leave the user's mouse swallowed or keys stuck down on exit.
         Volatile.Write(ref _pointerLocked, false);
+        ReleaseAllHeldKeys();
         RestoreSystemCursorsOnExit();
         SystemAudio.RestoreOnExit();
     }
@@ -887,6 +1366,34 @@ internal static class Program
                 Emit(wheel);
                 return new { performed = true, dryRun = _dryRun };
             }
+            case "mouse_down":
+            case "mouse_up":
+            {
+                string button = NormalizePointerButton(action);
+                if (action.TryGetProperty("x", out _) && action.TryGetProperty("y", out _))
+                {
+                    Emit(MouseAbsMove(Normalized(action, "x"), Normalized(action, "y")));
+                }
+                Emit(PointerButtonInput(button, kind == "mouse_down"));
+                return new { performed = true, dryRun = _dryRun };
+            }
+            case "key_down":
+            case "key_up":
+            {
+                string key = RequiredString(action, "key");
+                ushort vk = ResolveKey(key);
+                bool down = kind == "key_down";
+                Emit(KeyInput(vk, down));
+                if (!_dryRun)
+                {
+                    lock (HeldKeysLock)
+                    {
+                        if (down) _heldKeys.Add(vk);
+                        else _heldKeys.Remove(vk);
+                    }
+                }
+                return new { performed = true, dryRun = _dryRun };
+            }
             case "type":
             {
                 string text = RequiredString(action, "text", allowEmpty: false);
@@ -894,30 +1401,38 @@ internal static class Program
                     throw new HelperException("text_too_long", "Text exceeds 100000 characters.");
                 bool clear = action.TryGetProperty("clear", out JsonElement clearEl) && clearEl.ValueKind == JsonValueKind.True;
                 bool submit = action.TryGetProperty("submit", out JsonElement submitEl) && submitEl.ValueKind == JsonValueKind.True;
+                bool paste = action.TryGetProperty("paste", out JsonElement pasteEl) && pasteEl.ValueKind == JsonValueKind.True;
                 if (clear)
                 {
                     Emit(BuildHotkeyInputs(new List<string> { "ctrl", "a" }));
-                    if (!_dryRun) Thread.Sleep(25);
+                    if (!_dryRun) Thread.Sleep(20);
                     Emit(KeyInput(0x08, down: true), KeyInput(0x08, down: false));
-                    if (!_dryRun) Thread.Sleep(25);
+                    if (!_dryRun) Thread.Sleep(20);
                 }
-                INPUT[] inputs = BuildTextInputs(text);
-                if (!_dryRun)
+                if (paste)
                 {
-                    const int chunk = 64;
-                    for (int i = 0; i < inputs.Length; i += chunk)
+                    if (!_dryRun) PasteTextPreservingClipboard(text);
+                }
+                else
+                {
+                    INPUT[] inputs = BuildTextInputs(text);
+                    if (!_dryRun)
                     {
-                        if (!IsArmed())
-                            throw new HelperException("kill_switch_active", "Kill switch interrupted typing.");
-                        int count = Math.Min(chunk, inputs.Length - i);
-                        INPUT[] slice = new INPUT[count];
-                        Array.Copy(inputs, i, slice, 0, count);
-                        RawSend(slice);
+                        const int chunk = 64;
+                        for (int i = 0; i < inputs.Length; i += chunk)
+                        {
+                            if (!IsArmed())
+                                throw new HelperException("kill_switch_active", "Kill switch interrupted typing.");
+                            int count = Math.Min(chunk, inputs.Length - i);
+                            INPUT[] slice = new INPUT[count];
+                            Array.Copy(inputs, i, slice, 0, count);
+                            RawSend(slice);
+                        }
                     }
                 }
                 if (submit)
                 {
-                    if (!_dryRun) Thread.Sleep(25);
+                    if (!_dryRun) Thread.Sleep(20);
                     Emit(KeyInput(0x0D, down: true), KeyInput(0x0D, down: false));
                 }
                 return new { performed = true, dryRun = _dryRun };
@@ -1237,6 +1752,43 @@ internal static class Program
         };
     }
 
+    private static void DrawCoordinateRuler(Bitmap bitmap, int width, int height)
+    {
+        if (width < 120 || height < 120) return;
+        using Graphics g = Graphics.FromImage(bitmap);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        float fontSize = Math.Clamp(height / 82f, 8.0f, 11.0f);
+        using Font font = new("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        using SolidBrush stripBrush = new(Color.FromArgb(145, 8, 8, 8));
+        using SolidBrush labelBrush = new(Color.FromArgb(230, 255, 255, 255));
+        using Pen tickPen = new(Color.FromArgb(170, 220, 220, 220), 1.0f);
+        using SolidBrush dotBrush = new(Color.FromArgb(95, 255, 255, 255));
+
+        g.FillRectangle(stripBrush, 0, 0, width, 13);
+        g.FillRectangle(stripBrush, 0, 13, 21, Math.Max(0, height - 13));
+
+        for (int n = 100; n <= 900; n += 100)
+        {
+            float tx = n * width / 1000f;
+            g.DrawLine(tickPen, tx, 0, tx, 12);
+            g.DrawString(n.ToString(), font, labelBrush, tx + 2f, 0.5f);
+            float ty = n * height / 1000f;
+            g.DrawLine(tickPen, 0, ty, 20, ty);
+            g.DrawString(n.ToString(), font, labelBrush, 1f, ty + 1f);
+        }
+        // Subtle 200-unit micro-crosshair dots for instant visual triangulation.
+        for (int gx = 200; gx <= 800; gx += 200)
+        {
+            for (int gy = 200; gy <= 800; gy += 200)
+            {
+                float dx = gx * width / 1000f;
+                float dy = gy * height / 1000f;
+                g.FillRectangle(dotBrush, dx - 1f, dy - 1f, 2f, 2f);
+            }
+        }
+    }
+
     private static void DrawSomBadges(Bitmap bitmap, int width, int height, JsonElement somTargets)
     {
         if (somTargets.ValueKind != JsonValueKind.Array) return;
@@ -1245,10 +1797,11 @@ internal static class Program
         using Graphics g = Graphics.FromImage(bitmap);
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        float fontSize = Math.Clamp(height / 76f, 8.5f, 12.5f);
+        float fontSize = Math.Clamp(height / 76f, 8.5f, 12.0f);
         using Font font = new("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
-        using SolidBrush bgBrush = new(Color.FromArgb(230, 10, 10, 10));
+        using SolidBrush bgBrush = new(Color.FromArgb(232, 10, 10, 10));
         using SolidBrush textBrush = new(Color.FromArgb(255, 255, 255, 255));
+        using SolidBrush aimBrush = new(Color.FromArgb(215, 47, 140, 255));
         using Pen boxPen = new(Color.FromArgb(145, 47, 140, 255), 1.25f);
         using Pen pillPen = new(Color.FromArgb(235, 47, 140, 255), 1.0f);
 
@@ -1279,8 +1832,9 @@ internal static class Program
             SizeF measured = g.MeasureString(label, font);
             float pw = Math.Max(14f, measured.Width + 5f);
             float ph = Math.Max(12f, measured.Height + 1f);
-            float px = Math.Clamp(rx, 1f, Math.Max(1f, width - pw - 1f));
-            float py = Math.Clamp(ry - 1f, 1f, Math.Max(1f, height - ph - 1f));
+            // Place pill just outside top-left edge so button text/icons remain unobstructed.
+            float px = Math.Clamp(rx - 2f, 1f, Math.Max(1f, width - pw - 1f));
+            float py = ry - ph - 1f >= 14f ? ry - ph - 1f : Math.Clamp(ry + 1f, 14f, Math.Max(14f, height - ph - 1f));
             RectangleF pill = new(px, py, pw, ph);
 
             bool overlaps = false;
@@ -1296,6 +1850,11 @@ internal static class Program
             placed.Add(pill);
 
             g.DrawRectangle(boxPen, rx, ry, rw, rh);
+            // Crisp 2px center aim dot inside compact targets.
+            if (rw <= 90 && rh <= 60)
+            {
+                g.FillEllipse(aimBrush, rx + rw / 2f - 1.5f, ry + rh / 2f - 1.5f, 3f, 3f);
+            }
             g.FillRectangle(bgBrush, pill);
             g.DrawRectangle(pillPen, pill.X, pill.Y, pill.Width, pill.Height);
             g.DrawString(
@@ -1327,6 +1886,8 @@ internal static class Program
             // Capture native pixels so close-ups preserve sharp small text and icons.
             scale = 1.0;
         }
+        bool forceFresh = OptionalBool(payload, "forceFresh", true);
+        bool ruler = OptionalBool(payload, "ruler", true);
         JsonElement somEl = default;
         bool hasSom = !hasCrop &&
             payload.TryGetProperty("somTargets", out somEl) &&
@@ -1339,7 +1900,7 @@ internal static class Program
         string backend;
         lock (CaptureGate)
         {
-            data = CaptureFrame(scale, out width, out height, out fresh, out backend);
+            data = CaptureFrame(scale, out width, out height, out fresh, out backend, forceFresh ? 35 : 0);
         }
         if (width <= 0 || height <= 0 || data.Length < width * height * 4)
             throw new HelperException("capture_failed", "Captured frame is smaller than expected.");
@@ -1400,6 +1961,10 @@ internal static class Program
                 else if (hasSom)
                 {
                     DrawSomBadges(outputBitmap, outWidth, outHeight, somEl);
+                }
+                if (ruler)
+                {
+                    DrawCoordinateRuler(outputBitmap, outWidth, outHeight);
                 }
 
                 ImageCodecInfo? codec = Array.Find(
@@ -1550,14 +2115,15 @@ internal static class Program
         return sorted[index];
     }
 
-    private static byte[] CaptureFrame(double scale, out int width, out int height, out bool fresh, out string backend)
+    private static byte[] CaptureFrame(double scale, out int width, out int height, out bool fresh, out string backend, int freshWaitMs = 0)
     {
         EnsureDxgi();
         if (_dxgi is not null)
         {
             try
             {
-                byte[]? frame = _dxgi.CaptureFrame(scale, _dxgi.HasFrame ? 0 : 100, out fresh);
+                int waitMs = _dxgi.HasFrame ? Math.Max(0, freshWaitMs) : 100;
+                byte[]? frame = _dxgi.CaptureFrame(scale, waitMs, out fresh);
                 if (frame is not null && _dxgi.HasFrame)
                 {
                     width = _dxgi.OutputWidth;
@@ -1820,16 +2386,134 @@ internal static class Program
         };
     }
 
+    private static void PasteTextPreservingClipboard(string text)
+    {
+        string? previous = null;
+        bool hadText = false;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            if (!OpenClipboard(IntPtr.Zero)) { Thread.Sleep(12); continue; }
+            try
+            {
+                if (IsClipboardFormatAvailable(CF_UNICODETEXT))
+                {
+                    IntPtr h = GetClipboardData(CF_UNICODETEXT);
+                    if (h != IntPtr.Zero)
+                    {
+                        IntPtr ptr = GlobalLock(h);
+                        if (ptr != IntPtr.Zero)
+                        {
+                            try { previous = Marshal.PtrToStringUni(ptr); hadText = true; }
+                            finally { GlobalUnlock(h); }
+                        }
+                    }
+                }
+            }
+            finally { CloseClipboard(); }
+            break;
+        }
+        bool wrote = false;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            if (!OpenClipboard(IntPtr.Zero)) { Thread.Sleep(12); continue; }
+            IntPtr mem = IntPtr.Zero;
+            try
+            {
+                EmptyClipboard();
+                byte[] bytes = Encoding.Unicode.GetBytes(text + "\0");
+                mem = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes.Length);
+                if (mem != IntPtr.Zero)
+                {
+                    IntPtr ptr = GlobalLock(mem);
+                    if (ptr != IntPtr.Zero)
+                    {
+                        try { Marshal.Copy(bytes, 0, ptr, bytes.Length); }
+                        finally { GlobalUnlock(mem); }
+                        if (SetClipboardData(CF_UNICODETEXT, mem) != IntPtr.Zero)
+                        {
+                            mem = IntPtr.Zero;
+                            wrote = true;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (mem != IntPtr.Zero) GlobalFree(mem);
+                CloseClipboard();
+            }
+            break;
+        }
+        if (!wrote)
+        {
+            // Fallback to direct Unicode SendInput if clipboard was locked.
+            RawSend(BuildTextInputs(text));
+            return;
+        }
+        Thread.Sleep(15);
+        RawSend(BuildHotkeyInputs(new List<string> { "ctrl", "v" }));
+        Thread.Sleep(45);
+        if (hadText && previous is not null)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (!OpenClipboard(IntPtr.Zero)) { Thread.Sleep(12); continue; }
+                IntPtr mem = IntPtr.Zero;
+                try
+                {
+                    EmptyClipboard();
+                    byte[] bytes = Encoding.Unicode.GetBytes(previous + "\0");
+                    mem = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes.Length);
+                    if (mem != IntPtr.Zero)
+                    {
+                        IntPtr ptr = GlobalLock(mem);
+                        if (ptr != IntPtr.Zero)
+                        {
+                            try { Marshal.Copy(bytes, 0, ptr, bytes.Length); }
+                            finally { GlobalUnlock(mem); }
+                            if (SetClipboardData(CF_UNICODETEXT, mem) != IntPtr.Zero) mem = IntPtr.Zero;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (mem != IntPtr.Zero) GlobalFree(mem);
+                    CloseClipboard();
+                }
+                break;
+            }
+        }
+    }
+
     private static object WindowControl(JsonElement payload)
     {
         string op = RequiredString(payload, "op").Trim().ToLowerInvariant();
-        if (op is not ("minimize" or "maximize" or "restore" or "close" or "focus"))
-            throw new HelperException("invalid_action", "window op must be minimize, maximize, restore, close or focus.");
+        if (op is not (
+            "minimize" or "maximize" or "restore" or "close" or "focus" or
+            "move" or "resize" or "snap_left" or "snap_right" or
+            "snap_top_left" or "snap_top_right" or "snap_bottom_left" or "snap_bottom_right" or
+            "always_on_top"))
+        {
+            throw new HelperException("invalid_action", $"Unsupported window op: {op}");
+        }
         (IntPtr target, string title) = ResolveWindowTarget(payload, "window");
         if (_dryRun)
             return new { performed = false, dryRun = true, op, handle = WindowHandleHex(target), title };
         if (!IsArmed())
             throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before controlling windows.");
+
+        int sw = Math.Max(1, GetSystemMetrics(SM_CXSCREEN));
+        int sh = Math.Max(1, GetSystemMetrics(SM_CYSCREEN));
+        MONITORINFO mi = new() { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        IntPtr mon = MonitorFromWindow(target, 2 /* MONITOR_DEFAULTTONEAREST */);
+        RECT wa = new() { left = 0, top = 0, right = sw, bottom = sh };
+        if (mon != IntPtr.Zero && GetMonitorInfoW(mon, ref mi))
+        {
+            wa = mi.rcWork;
+        }
+        int waW = Math.Max(100, wa.right - wa.left);
+        int waH = Math.Max(100, wa.bottom - wa.top);
+
         bool performed;
         switch (op)
         {
@@ -1845,6 +2529,60 @@ internal static class Program
             case "close":
                 performed = PostMessageW(target, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                 break;
+            case "move":
+            {
+                if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                int nx = RequiredInt(payload, "x", 0, 1000);
+                int ny = RequiredInt(payload, "y", 0, 1000);
+                int px = wa.left + (int)Math.Round(nx * waW / 1000.0);
+                int py = wa.top + (int)Math.Round(ny * waH / 1000.0);
+                performed = SetWindowPos(target, IntPtr.Zero, px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
+                break;
+            }
+            case "resize":
+            {
+                if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                int nw = RequiredInt(payload, "w", 50, 1000);
+                int nh = RequiredInt(payload, "h", 50, 1000);
+                int pw = Math.Max(120, (int)Math.Round(nw * waW / 1000.0));
+                int ph = Math.Max(80, (int)Math.Round(nh * waH / 1000.0));
+                performed = SetWindowPos(target, IntPtr.Zero, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_SHOWWINDOW);
+                break;
+            }
+            case "snap_left":
+                if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                performed = SetWindowPos(target, IntPtr.Zero, wa.left, wa.top, waW / 2, waH, SWP_NOZORDER | SWP_SHOWWINDOW);
+                break;
+            case "snap_right":
+                if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                performed = SetWindowPos(target, IntPtr.Zero, wa.left + waW / 2, wa.top, waW - waW / 2, waH, SWP_NOZORDER | SWP_SHOWWINDOW);
+                break;
+            case "snap_top_left":
+                if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                performed = SetWindowPos(target, IntPtr.Zero, wa.left, wa.top, waW / 2, waH / 2, SWP_NOZORDER | SWP_SHOWWINDOW);
+                break;
+            case "snap_top_right":
+                if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                performed = SetWindowPos(target, IntPtr.Zero, wa.left + waW / 2, wa.top, waW - waW / 2, waH / 2, SWP_NOZORDER | SWP_SHOWWINDOW);
+                break;
+            case "snap_bottom_left":
+                if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                performed = SetWindowPos(target, IntPtr.Zero, wa.left, wa.top + waH / 2, waW / 2, waH - waH / 2, SWP_NOZORDER | SWP_SHOWWINDOW);
+                break;
+            case "snap_bottom_right":
+                if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+                performed = SetWindowPos(target, IntPtr.Zero, wa.left + waW / 2, wa.top + waH / 2, waW - waW / 2, waH - waH / 2, SWP_NOZORDER | SWP_SHOWWINDOW);
+                break;
+            case "always_on_top":
+            {
+                bool on = OptionalBool(payload, "on", true);
+                performed = SetWindowPos(
+                    target,
+                    on ? new IntPtr(-1) : new IntPtr(-2),
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                break;
+            }
             default:
                 performed = BringToForeground(target);
                 break;
@@ -1856,6 +2594,8 @@ internal static class Program
     {
         IntPtr foreground = GetForegroundWindow();
         string activeTitle = foreground != IntPtr.Zero ? ForegroundTitle(foreground) : string.Empty;
+        int sw = Math.Max(1, GetSystemMetrics(SM_CXSCREEN));
+        int sh = Math.Max(1, GetSystemMetrics(SM_CYSCREEN));
         List<object> windows = new();
         EnumWindows((hWnd, _) =>
         {
@@ -1866,7 +2606,34 @@ internal static class Program
             string title = ForegroundTitle(hWnd);
             if (string.IsNullOrWhiteSpace(title)) return true;
             if (title.Length > 160) title = title[..160];
-            windows.Add(new { id = WindowHandleHex(hWnd), title, active = hWnd == foreground });
+            GetWindowThreadProcessId(hWnd, out uint pid);
+            string procName = string.Empty;
+            if (pid > 0)
+            {
+                try { using Process p = Process.GetProcessById((int)pid); procName = p.ProcessName; } catch { }
+            }
+            string state = IsIconic(hWnd) ? "minimized" : IsZoomed(hWnd) ? "maximized" : "normal";
+            object? bounds = null;
+            if (GetWindowRect(hWnd, out RECT rect))
+            {
+                bounds = new
+                {
+                    x = Math.Round(Math.Clamp(rect.left * 1000.0 / sw, 0, 1000), 1),
+                    y = Math.Round(Math.Clamp(rect.top * 1000.0 / sh, 0, 1000), 1),
+                    width = Math.Round(Math.Clamp((rect.right - rect.left) * 1000.0 / sw, 0, 1000), 1),
+                    height = Math.Round(Math.Clamp((rect.bottom - rect.top) * 1000.0 / sh, 0, 1000), 1),
+                };
+            }
+            windows.Add(new
+            {
+                id = WindowHandleHex(hWnd),
+                title,
+                active = hWnd == foreground,
+                state,
+                pid = (int)pid,
+                processName = procName,
+                bounds,
+            });
             return true;
         }, IntPtr.Zero);
         return new { windows, activeWindow = activeTitle, count = windows.Count };
@@ -2749,6 +3516,343 @@ internal static class Program
         }
     }
 
+    private static object UiaAction(JsonElement payload)
+    {
+        string op = RequiredString(payload, "op").Trim().ToLowerInvariant();
+        if (op is not ("toggle" or "select" or "expand" or "collapse" or "focus" or "scroll_into_view"))
+            throw new HelperException("invalid_action", "uia_action op must be toggle, select, expand, collapse, focus or scroll_into_view.");
+        if (_dryRun) return new { performed = false, op, dryRun = true, name = string.Empty };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before UIA actions.");
+
+        (int px, int py) = PixelFromNormalized(payload);
+        AutomationElement? element;
+        try { element = AutomationElement.FromPoint(new System.Windows.Point(px, py)); }
+        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or ArgumentException)
+        {
+            throw new HelperException("uia_not_found", "No UI Automation control found at those coordinates.");
+        }
+        if (element is null)
+            throw new HelperException("uia_not_found", "No UI Automation control found at those coordinates.");
+
+        TreeWalker walker = TreeWalker.ControlViewWalker;
+        for (int depth = 0; depth <= UiaMaxAncestors && element is not null; depth++)
+        {
+            string name = SafeAutomationName(element);
+            try
+            {
+                if (op == "focus")
+                {
+                    element.SetFocus();
+                    return new { performed = true, op, name };
+                }
+                if (op == "toggle" && element.TryGetCurrentPattern(TogglePattern.Pattern, out object tp))
+                {
+                    ((TogglePattern)tp).Toggle();
+                    return new { performed = true, op, name };
+                }
+                if (op == "select" && element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object sp))
+                {
+                    ((SelectionItemPattern)sp).Select();
+                    return new { performed = true, op, name };
+                }
+                if ((op == "expand" || op == "collapse") && element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object ep))
+                {
+                    var ecp = (ExpandCollapsePattern)ep;
+                    if (op == "expand") ecp.Expand();
+                    else ecp.Collapse();
+                    return new { performed = true, op, name };
+                }
+                if (op == "scroll_into_view" && element.TryGetCurrentPattern(ScrollItemPattern.Pattern, out object sip))
+                {
+                    ((ScrollItemPattern)sip).ScrollIntoView();
+                    return new { performed = true, op, name };
+                }
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or ElementNotEnabledException or InvalidOperationException or COMException)
+            {
+                throw new HelperException("uia_action_failed", $"UIA {op} failed: {ex.Message}");
+            }
+            try { element = walker.GetParent(element); }
+            catch { element = null; }
+        }
+        throw new HelperException("uia_pattern_missing", $"Control does not support UIA {op}.");
+    }
+
+    private static double MeanPixelDiff(byte[] a, byte[] b)
+    {
+        int len = Math.Min(a.Length, b.Length);
+        if (len < 16) return 0.0;
+        long sum = 0;
+        int samples = 0;
+        for (int i = 0; i < len; i += 64)
+        {
+            sum += Math.Abs(a[i] - b[i]) + Math.Abs(a[i + 1] - b[i + 1]) + Math.Abs(a[i + 2] - b[i + 2]);
+            samples += 3;
+        }
+        return samples > 0 ? sum / (samples * 255.0) : 0.0;
+    }
+
+    private static object WaitFor(JsonElement payload)
+    {
+        string kind = RequiredString(payload, "kind").Trim().ToLowerInvariant();
+        int timeoutMs = (int)Math.Clamp(OptionalNumber(payload, "timeoutMs", 5000), 100, 30000);
+        double threshold = Math.Clamp(OptionalNumber(payload, "threshold", 0.008), 0.001, 0.5);
+        int stableMs = (int)Math.Clamp(OptionalNumber(payload, "stableMs", 220), 50, 5000);
+        Stopwatch sw = Stopwatch.StartNew();
+
+        if (kind == "window")
+        {
+            string needle = RequiredString(payload, "title", allowEmpty: false).Trim();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                bool found = false;
+                string matched = string.Empty;
+                EnumWindows((hWnd, _) =>
+                {
+                    if (!IsWindowVisible(hWnd)) return true;
+                    string t = ForegroundTitle(hWnd);
+                    if (t.Length > 0 && t.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = true;
+                        matched = t;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (found) return new { matched = true, kind, title = matched, elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1) };
+                Thread.Sleep(25);
+            }
+            return new { matched = false, kind, title = string.Empty, elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1) };
+        }
+
+        if (kind is not ("change" or "stable"))
+            throw new HelperException("invalid_action", "wait_for kind must be change, window or stable.");
+
+        byte[] prev;
+        lock (CaptureGate) prev = CaptureFrame(0.2, out _, out _, out _, out _, 0);
+
+        long lastChangeMs = sw.ElapsedMilliseconds;
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            Thread.Sleep(25);
+            byte[] curr;
+            lock (CaptureGate) curr = CaptureFrame(0.2, out _, out _, out _, out _, 20);
+            double diff = MeanPixelDiff(prev, curr);
+            if (kind == "change" && diff >= threshold)
+            {
+                return new { matched = true, kind, diff = Math.Round(diff, 4), elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1) };
+            }
+            if (kind == "stable")
+            {
+                if (diff >= threshold)
+                {
+                    lastChangeMs = sw.ElapsedMilliseconds;
+                    prev = curr;
+                }
+                else if (sw.ElapsedMilliseconds - lastChangeMs >= stableMs)
+                {
+                    return new { matched = true, kind, diff = Math.Round(diff, 4), elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1) };
+                }
+            }
+        }
+        return new { matched = false, kind, elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1) };
+    }
+
+    private static object SystemInfo()
+    {
+        int sw = Math.Max(1, GetSystemMetrics(SM_CXSCREEN));
+        int sh = Math.Max(1, GetSystemMetrics(SM_CYSCREEN));
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        GetCursorPos(out POINT cur);
+        IntPtr fg = GetForegroundWindow();
+        MEMORYSTATUSEX mem = new() { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+        bool hasMem = GlobalMemoryStatusEx(ref mem);
+        bool hasPwr = GetSystemPowerStatus(out SYSTEM_POWER_STATUS pwr);
+        object audio = SystemAudio.Status(_dryRun);
+        return new
+        {
+            primary = new { width = sw, height = sh },
+            @virtual = new { x = vx, y = vy, width = vw, height = vh },
+            cursor = new
+            {
+                x = cur.X,
+                y = cur.Y,
+                nx = Math.Round(Math.Clamp(cur.X * 1000.0 / Math.Max(1, sw - 1), 0, 1000), 1),
+                ny = Math.Round(Math.Clamp(cur.Y * 1000.0 / Math.Max(1, sh - 1), 0, 1000), 1),
+            },
+            activeWindow = fg != IntPtr.Zero ? ForegroundTitle(fg) : string.Empty,
+            memoryLoadPercent = hasMem ? (int)mem.dwMemoryLoad : -1,
+            totalMemoryMb = hasMem ? (long)(mem.ullTotalPhys / (1024 * 1024)) : -1,
+            freeMemoryMb = hasMem ? (long)(mem.ullAvailPhys / (1024 * 1024)) : -1,
+            batteryPercent = hasPwr && pwr.BatteryLifePercent <= 100 ? (int)pwr.BatteryLifePercent : -1,
+            acOnline = hasPwr && pwr.ACLineStatus == 1,
+            audio,
+        };
+    }
+
+    private static object VolumeControl(JsonElement payload)
+    {
+        string op = payload.TryGetProperty("op", out JsonElement opEl) && opEl.ValueKind == JsonValueKind.String
+            ? (opEl.GetString() ?? "get")
+            : "get";
+        double? level = payload.TryGetProperty("level", out JsonElement lvlEl) && lvlEl.ValueKind == JsonValueKind.Number
+            ? lvlEl.GetDouble()
+            : null;
+        double? delta = payload.TryGetProperty("delta", out JsonElement dltEl) && dltEl.ValueKind == JsonValueKind.Number
+            ? dltEl.GetDouble()
+            : null;
+        return SystemAudio.Control(op, level, delta, _dryRun);
+    }
+
+    private static object FsWrite(JsonElement payload)
+    {
+        string rawPath = RequiredString(payload, "path", allowEmpty: false);
+        string content = RequiredString(payload, "content", allowEmpty: true);
+        if (content.Length > 262144)
+            throw new HelperException("text_too_long", "File content exceeds 256 KB limit.");
+        bool append = OptionalBool(payload, "append", false);
+        string fullPath = ResolveUserPath(rawPath);
+        if (_dryRun)
+            return new { performed = false, path = fullPath, bytes = Encoding.UTF8.GetByteCount(content), append, dryRun = true };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before writing files.");
+        string? dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+        byte[] bytes = Encoding.UTF8.GetBytes(content);
+        if (append)
+        {
+            File.AppendAllText(fullPath, content, new UTF8Encoding(false));
+        }
+        else
+        {
+            string tmp = fullPath + ".skyfall-tmp";
+            File.WriteAllBytes(tmp, bytes);
+            File.Move(tmp, fullPath, overwrite: true);
+        }
+        return new { performed = true, path = fullPath, bytes = bytes.Length, append, dryRun = false };
+    }
+
+    private static object FsOps(JsonElement payload)
+    {
+        string op = RequiredString(payload, "op").Trim().ToLowerInvariant();
+        if (op is not ("mkdir" or "copy" or "move" or "rename" or "recycle"))
+            throw new HelperException("invalid_action", "file_ops op must be mkdir, copy, move, rename or recycle.");
+        string src = ResolveUserPath(RequiredString(payload, "path", allowEmpty: false));
+        string? dst = payload.TryGetProperty("dest", out JsonElement dEl) && dEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(dEl.GetString())
+            ? ResolveUserPath(dEl.GetString()!)
+            : null;
+        if (_dryRun)
+            return new { performed = false, op, path = src, dest = dst ?? string.Empty, dryRun = true };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before file operations.");
+        switch (op)
+        {
+            case "mkdir":
+                Directory.CreateDirectory(src);
+                break;
+            case "copy":
+                if (dst is null) throw new HelperException("invalid_action", "copy needs dest.");
+                if (Directory.Exists(src)) CopyDirectoryRecursive(src, dst);
+                else if (File.Exists(src))
+                {
+                    string? parent = Path.GetDirectoryName(dst);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    File.Copy(src, dst, overwrite: true);
+                }
+                else throw new HelperException("not_found", $"Source not found: {src}");
+                break;
+            case "move":
+            case "rename":
+                if (dst is null) throw new HelperException("invalid_action", $"{op} needs dest.");
+                if (Directory.Exists(src)) Directory.Move(src, dst);
+                else if (File.Exists(src))
+                {
+                    string? parent = Path.GetDirectoryName(dst);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    File.Move(src, dst, overwrite: true);
+                }
+                else throw new HelperException("not_found", $"Source not found: {src}");
+                break;
+            case "recycle":
+            {
+                if (!File.Exists(src) && !Directory.Exists(src))
+                    throw new HelperException("not_found", $"Path not found: {src}");
+                SHFILEOPSTRUCT opStruct = new()
+                {
+                    wFunc = 0x0003 /* FO_DELETE */,
+                    pFrom = src + "\0\0",
+                    fFlags = 0x0040 | 0x0010 | 0x0004 /* FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT */,
+                };
+                int rc = SHFileOperationW(ref opStruct);
+                if (rc != 0) throw new HelperException("recycle_failed", $"Recycle Bin delete failed (code {rc}).");
+                break;
+            }
+        }
+        return new { performed = true, op, path = src, dest = dst ?? string.Empty, dryRun = false };
+    }
+
+    private static void CopyDirectoryRecursive(string src, string dst)
+    {
+        Directory.CreateDirectory(dst);
+        foreach (string file in Directory.GetFiles(src))
+        {
+            File.Copy(file, Path.Combine(dst, Path.GetFileName(file)), overwrite: true);
+        }
+        foreach (string sub in Directory.GetDirectories(src))
+        {
+            CopyDirectoryRecursive(sub, Path.Combine(dst, Path.GetFileName(sub)));
+        }
+    }
+
+    private static object FsSearch(JsonElement payload)
+    {
+        string root = ResolveUserPath(RequiredString(payload, "path", allowEmpty: false));
+        string query = RequiredString(payload, "query", allowEmpty: false).Trim();
+        int maxResults = (int)Math.Clamp(OptionalNumber(payload, "maxResults", 50), 1, 200);
+        int maxMs = (int)Math.Clamp(OptionalNumber(payload, "maxMs", 2500), 100, 10000);
+        if (_dryRun)
+            return new { path = root, query, matches = Array.Empty<object>(), truncated = false, dryRun = true };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before searching files.");
+        if (!Directory.Exists(root))
+            throw new HelperException("not_found", $"Directory not found: {root}");
+
+        Stopwatch sw = Stopwatch.StartNew();
+        List<object> matches = new();
+        bool truncated = false;
+        Queue<string> dirs = new();
+        dirs.Enqueue(root);
+        while (dirs.Count > 0)
+        {
+            if (sw.ElapsedMilliseconds >= maxMs) { truncated = true; break; }
+            string cur = dirs.Dequeue();
+            try
+            {
+                foreach (string entry in Directory.EnumerateFileSystemEntries(cur))
+                {
+                    if (sw.ElapsedMilliseconds >= maxMs || matches.Count >= maxResults) { truncated = true; break; }
+                    string name = Path.GetFileName(entry);
+                    bool isDir = false;
+                    try { isDir = (File.GetAttributes(entry) & FileAttributes.Directory) != 0; } catch { continue; }
+                    if (name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    {
+                        long size = 0;
+                        if (!isDir) { try { size = new FileInfo(entry).Length; } catch { } }
+                        matches.Add(new { path = entry, name, isDir, size });
+                    }
+                    if (isDir && dirs.Count < 1000) dirs.Enqueue(entry);
+                }
+            }
+            catch { /* Skip inaccessible directories */ }
+            if (truncated) break;
+        }
+        return new { path = root, query, matches, truncated, elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1), dryRun = false };
+    }
+
     // ---------- Secure-field probe ----------
 
     private const int GWL_STYLE = -16;
@@ -3300,6 +4404,69 @@ internal static class Program
                 throw new HelperException("uia_failed", $"UI Automation scan failed: {ex.Message}");
             }
 
+            // Also scan the Windows Taskbar (Start/Search/pinned apps/tray) when
+            // the foreground window is not fullscreen and budget remains.
+            if (!truncated && targets.Count < maxTargets && stopwatch.ElapsedMilliseconds < maxMs - 30)
+            {
+                bool fgFullscreen = GetWindowRect(foreground, out RECT fgRect) &&
+                    fgRect.left <= 0 && fgRect.top <= 0 && fgRect.right >= screenWidth && fgRect.bottom >= screenHeight;
+                if (!fgFullscreen)
+                {
+                    IntPtr tray = FindWindowW("Shell_TrayWnd", null);
+                    if (tray != IntPtr.Zero && tray != foreground)
+                    {
+                        try
+                        {
+                            AutomationElement trayRoot = AutomationElement.FromHandle(tray);
+                            CacheRequest tCache = new();
+                            tCache.Add(AutomationElement.NameProperty);
+                            tCache.Add(AutomationElement.ControlTypeProperty);
+                            tCache.Add(AutomationElement.BoundingRectangleProperty);
+                            tCache.Add(AutomationElement.IsOffscreenProperty);
+                            tCache.Add(AutomationElement.IsEnabledProperty);
+                            TreeWalker tWalker = TreeWalker.ControlViewWalker;
+                            Queue<AutomationElement> tQueue = new();
+                            AutomationElement? tFirst = SafeFirstChild(tWalker, trayRoot, tCache);
+                            if (tFirst is not null) tQueue.Enqueue(tFirst);
+                            int tVisited = 0;
+                            while (tQueue.Count > 0 && tVisited < 180 && targets.Count < maxTargets && stopwatch.ElapsedMilliseconds < maxMs)
+                            {
+                                AutomationElement tn = tQueue.Dequeue();
+                                tVisited++;
+                                AutomationElement? tSib = SafeNextSibling(tWalker, tn, tCache);
+                                if (tSib is not null) tQueue.Enqueue(tSib);
+                                try
+                                {
+                                    string prog = tn.Cached.ControlType?.ProgrammaticName ?? string.Empty;
+                                    string role = prog.StartsWith("ControlType.", StringComparison.Ordinal) ? prog["ControlType.".Length..] : string.Empty;
+                                    bool off = tn.Cached.IsOffscreen;
+                                    var tr = tn.Cached.BoundingRectangle;
+                                    bool en = tn.Cached.IsEnabled;
+                                    string lbl = CollapseWhitespace(tn.Cached.Name);
+                                    if (!off && (ContainerRoles.Contains(role) || (!tr.IsEmpty && tr.Width >= 2 && tr.Height >= 2)))
+                                    {
+                                        AutomationElement? tc = SafeFirstChild(tWalker, tn, tCache);
+                                        if (tc is not null) tQueue.Enqueue(tc);
+                                    }
+                                    if (!ActionableRoles.Contains(role) || role == "Document" || off || !en || lbl.Length == 0 || tr.IsEmpty || tr.Width < 4 || tr.Height < 4) continue;
+                                    if (lbl.Length > 80) lbl = lbl[..80];
+                                    double nx = Math.Clamp(tr.Left * 1000.0 / screenWidth, 0.0, 1000.0);
+                                    double ny = Math.Clamp(tr.Top * 1000.0 / screenHeight, 0.0, 1000.0);
+                                    double nw = Math.Clamp(tr.Right * 1000.0 / screenWidth, 0.0, 1000.0) - nx;
+                                    double nh = Math.Clamp(tr.Bottom * 1000.0 / screenHeight, 0.0, 1000.0) - ny;
+                                    if (nw < 2 || nh < 2) continue;
+                                    string key = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{lbl}|{Math.Round(nx)}|{Math.Round(ny)}|{Math.Round(nw)}|{Math.Round(nh)}");
+                                    if (!seen.Add(key)) continue;
+                                    targets.Add(new { label = lbl, role, x = Math.Round(nx, 1), y = Math.Round(ny, 1), width = Math.Round(nw, 1), height = Math.Round(nh, 1) });
+                                }
+                                catch { }
+                            }
+                        }
+                        catch { /* Best effort taskbar scan */ }
+                    }
+                }
+            }
+
             return new
             {
                 targets,
@@ -3366,6 +4533,8 @@ internal static class Program
     private const int VK_LBUTTON = 0x01;
     private const int VK_RBUTTON = 0x02;
     private const int VK_MBUTTON = 0x04;
+    private const int VK_XBUTTON1 = 0x05;
+    private const int VK_XBUTTON2 = 0x06;
     private const int SW_HIDE = 0;
     private const int SW_SHOW = 5;
     private const int SW_MINIMIZE = 6;
@@ -3390,9 +4559,14 @@ internal static class Program
     private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
     private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
     private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+    private const uint MOUSEEVENTF_XDOWN = 0x0080;
+    private const uint MOUSEEVENTF_XUP = 0x0100;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
     private const uint MOUSEEVENTF_HWHEEL = 0x1000;
+    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
     private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+    private const uint XBUTTON1 = 0x0001;
+    private const uint XBUTTON2 = 0x0002;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_UNICODE = 0x0004;
     private const uint SRCCOPY = 0x00CC0020;
@@ -3745,4 +4919,69 @@ internal static class Program
 
     [DllImport("gdi32.dll")]
     private static extern int GetDIBits(IntPtr hdc, IntPtr hbm, uint start, uint cLines, byte[] lpvBits, ref BITMAPINFO lpbmi, uint usage);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHFILEOPSTRUCT
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        public string pFrom;
+        public string? pTo;
+        public ushort fFlags;
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public string? lpszProgressTitle;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SYSTEM_POWER_STATUS
+    {
+        public byte ACLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public int BatteryLifeTime;
+        public int BatteryFullLifeTime;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowW(string? lpClassName, string? lpWindowName);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperationW(ref SHFILEOPSTRUCT FileOp);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
 }
