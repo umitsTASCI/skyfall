@@ -29,6 +29,8 @@ export interface ProviderSummary {
   framesAllowed: boolean;
   blockers: { code: string; message: string }[];
   active: boolean;
+  modelsSource?: "fetched" | "catalog";
+  fetchError?: string;
   capability?: ProviderCapabilityResult;
 }
 
@@ -103,8 +105,17 @@ export interface VoiceLiveSummary {
   active: boolean;
   phase: VoicePhase;
   partial?: string;
-  backend?: "local" | "gemini";
+  backend?: "local" | "gemini" | "openai_realtime";
   muted: boolean;
+}
+
+export interface OpenAIRealtimeVoiceSummary {
+  keyConfigured: boolean;
+  permitted: boolean;
+  active: boolean;
+  model: string;
+  voice: string;
+  error?: string;
 }
 
 export interface GeminiVoiceSummary {
@@ -159,6 +170,7 @@ export interface VoiceSummary {
   replyMode: "voice" | "text";
   live: VoiceLiveSummary;
   gemini: GeminiVoiceSummary;
+  openaiRealtime?: OpenAIRealtimeVoiceSummary;
   whisper: WhisperSummary;
   stt: VoiceEngineSummary;
   tts: VoiceEngineSummary;
@@ -305,6 +317,14 @@ export type TestProviderResult =
   | { ok: true; capability: ProviderCapabilityResult; state: HostState }
   | { ok: false; errors: string[]; capability?: ProviderCapabilityResult; state?: HostState };
 
+export interface FetchModelsResponse {
+  ok: boolean;
+  providerId: string;
+  count: number;
+  error?: string;
+  state: HostState;
+}
+
 // The bearer token is returned only by explicit IPC calls and is never part of
 // HostState, events, config, logs or error messages.
 export type IntegrationTokenResult =
@@ -377,6 +397,7 @@ export interface SkyfallBridge {
   testProvider(providerId: string): Promise<TestProviderResult>;
   selectProvider(providerId: string): Promise<ConfigUpdateResult>;
   selectModel(providerId: string, modelId: string): Promise<ConfigUpdateResult>;
+  fetchProviderModels(providerId: string): Promise<FetchModelsResponse>;
   refreshCatalog(): Promise<CatalogRefreshResult>;
   getIntegrationToken(): Promise<IntegrationTokenResult>;
   rotateIntegrationToken(): Promise<IntegrationTokenResult>;

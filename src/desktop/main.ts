@@ -649,6 +649,7 @@ function createPanelWindow(): BrowserWindow {
     },
   });
   win.setAlwaysOnTop(true, "floating");
+  if (!SMOKE) win.setContentProtection(true);
   win.removeMenu();
   win.setMenuBarVisibility(false);
 
@@ -1332,6 +1333,18 @@ function registerIpc(): void {
     assertSender(event);
     if (!host) return { ok: false, errors: ["Host not ready."] };
     return host.selectModel(providerId, modelId);
+  });
+  ipcMain.handle("skyfall:fetch-provider-models", async (event, providerId: unknown) => {
+    assertSender(event);
+    if (!host) {
+      return {
+        ok: false,
+        providerId: typeof providerId === "string" ? providerId : "",
+        count: 0,
+        error: "Host not ready.",
+      };
+    }
+    return await host.fetchProviderModels(providerId);
   });
   ipcMain.handle("skyfall:refresh-catalog", async (event) => {
     assertSender(event);

@@ -4,9 +4,11 @@ export type SafetyDecision = "allow" | "ask" | "deny";
 
 export const DEFAULT_SAFETY_RULES: Record<ActionKind, SafetyDecision> = {
   look: "allow",
+  zoom: "allow",
   move: "allow",
   click: "allow",
   double_click: "allow",
+  triple_click: "allow",
   right_click: "allow",
   middle_click: "allow",
   drag: "allow",
@@ -24,6 +26,9 @@ export const DEFAULT_SAFETY_RULES: Record<ActionKind, SafetyDecision> = {
   invoke: "allow",
   set_value: "allow",
   list_windows: "allow",
+  run_shell: "ask",
+  list_dir: "ask",
+  read_file: "ask",
   say: "allow",
   done: "allow",
 };
@@ -40,6 +45,7 @@ const SECURE_FIELD_DENIED: ReadonlySet<ActionKind> = new Set<ActionKind>([
   "set_value",
   "clipboard_read",
   "clipboard_write",
+  "run_shell",
 ]);
 
 // Local policy, not model output, decides whether an action may run.

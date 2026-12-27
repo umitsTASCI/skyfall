@@ -22,7 +22,7 @@ internal sealed class HelperException : Exception
 
 internal static class Program
 {
-    private const string Version = "0.7.0";
+    private const string Version = "0.8.0";
     private const int WH_KEYBOARD_LL = 13;
     private const int WH_MOUSE_LL = 14;
     private const int WM_KEYDOWN = 0x0100;
@@ -320,6 +320,12 @@ internal static class Program
                 return UiaSetValue(payload);
             case "capture_image":
                 return CaptureImagePayload(payload);
+            case "shell_exec":
+                return await Task.Run(() => ShellExec(payload));
+            case "fs_list":
+                return await Task.Run(() => FsList(payload));
+            case "fs_read":
+                return await Task.Run(() => FsRead(payload));
             case "probe_secure_field":
                 return ProbeSecureField();
             case "uia_targets":
@@ -805,6 +811,7 @@ internal static class Program
             }
             case "click":
             case "double_click":
+            case "triple_click":
             case "right_click":
             case "middle_click":
             {
@@ -817,7 +824,14 @@ internal static class Program
                 Emit(MouseAbsMove(x, y), MouseButton(down), MouseButton(up));
                 if (kind == "double_click")
                 {
-                    Thread.Sleep(40);
+                    Thread.Sleep(35);
+                    Emit(MouseButton(down), MouseButton(up));
+                }
+                else if (kind == "triple_click")
+                {
+                    Thread.Sleep(35);
+                    Emit(MouseButton(down), MouseButton(up));
+                    Thread.Sleep(35);
                     Emit(MouseButton(down), MouseButton(up));
                 }
                 return new { performed = true, dryRun = _dryRun };
@@ -878,6 +892,15 @@ internal static class Program
                 string text = RequiredString(action, "text", allowEmpty: false);
                 if (text.Length > 100000)
                     throw new HelperException("text_too_long", "Text exceeds 100000 characters.");
+                bool clear = action.TryGetProperty("clear", out JsonElement clearEl) && clearEl.ValueKind == JsonValueKind.True;
+                bool submit = action.TryGetProperty("submit", out JsonElement submitEl) && submitEl.ValueKind == JsonValueKind.True;
+                if (clear)
+                {
+                    Emit(BuildHotkeyInputs(new List<string> { "ctrl", "a" }));
+                    if (!_dryRun) Thread.Sleep(25);
+                    Emit(KeyInput(0x08, down: true), KeyInput(0x08, down: false));
+                    if (!_dryRun) Thread.Sleep(25);
+                }
                 INPUT[] inputs = BuildTextInputs(text);
                 if (!_dryRun)
                 {
@@ -891,6 +914,11 @@ internal static class Program
                         Array.Copy(inputs, i, slice, 0, count);
                         RawSend(slice);
                     }
+                }
+                if (submit)
+                {
+                    if (!_dryRun) Thread.Sleep(25);
+                    Emit(KeyInput(0x0D, down: true), KeyInput(0x0D, down: false));
                 }
                 return new { performed = true, dryRun = _dryRun };
             }
@@ -1050,6 +1078,16 @@ internal static class Program
         ["f10"] = 0x79,
         ["f11"] = 0x7A,
         ["f12"] = 0x7B,
+        ["volume_mute"] = 0xAD,
+        ["volume_down"] = 0xAE,
+        ["volume_up"] = 0xAF,
+        ["media_next"] = 0xB0,
+        ["media_prev"] = 0xB1,
+        ["media_stop"] = 0xB2,
+        ["media_play_pause"] = 0xB3,
+        ["browser_back"] = 0xA6,
+        ["browser_forward"] = 0xA7,
+        ["browser_refresh"] = 0xA8,
     };
 
     private static ushort ResolveKey(string raw)
@@ -1199,10 +1237,101 @@ internal static class Program
         };
     }
 
+    private static void DrawSomBadges(Bitmap bitmap, int width, int height, JsonElement somTargets)
+    {
+        if (somTargets.ValueKind != JsonValueKind.Array) return;
+        int drawn = 0;
+        List<RectangleF> placed = new();
+        using Graphics g = Graphics.FromImage(bitmap);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        float fontSize = Math.Clamp(height / 76f, 8.5f, 12.5f);
+        using Font font = new("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        using SolidBrush bgBrush = new(Color.FromArgb(230, 10, 10, 10));
+        using SolidBrush textBrush = new(Color.FromArgb(255, 255, 255, 255));
+        using Pen boxPen = new(Color.FromArgb(145, 47, 140, 255), 1.25f);
+        using Pen pillPen = new(Color.FromArgb(235, 47, 140, 255), 1.0f);
+
+        foreach (JsonElement item in somTargets.EnumerateArray())
+        {
+            if (drawn >= 64) break;
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            if (!item.TryGetProperty("id", out JsonElement idEl) || idEl.ValueKind != JsonValueKind.String) continue;
+            string rawId = idEl.GetString() ?? string.Empty;
+            if (rawId.Length == 0) continue;
+            string label = rawId.StartsWith("e", StringComparison.OrdinalIgnoreCase) && rawId.Length > 1
+                ? rawId[1..]
+                : rawId;
+            if (label.Length > 6) label = label[..6];
+
+            double nx = OptionalNumber(item, "x", -1);
+            double ny = OptionalNumber(item, "y", -1);
+            double nw = OptionalNumber(item, "width", 0);
+            double nh = OptionalNumber(item, "height", 0);
+            if (nx < 0 || ny < 0 || nw < 2 || nh < 2) continue;
+
+            float rx = (float)(Math.Clamp(nx, 0, 1000) * width / 1000.0);
+            float ry = (float)(Math.Clamp(ny, 0, 1000) * height / 1000.0);
+            float rw = (float)(Math.Clamp(nw, 0, 1000 - nx) * width / 1000.0);
+            float rh = (float)(Math.Clamp(nh, 0, 1000 - ny) * height / 1000.0);
+            if (rw < 4 || rh < 4) continue;
+
+            SizeF measured = g.MeasureString(label, font);
+            float pw = Math.Max(14f, measured.Width + 5f);
+            float ph = Math.Max(12f, measured.Height + 1f);
+            float px = Math.Clamp(rx, 1f, Math.Max(1f, width - pw - 1f));
+            float py = Math.Clamp(ry - 1f, 1f, Math.Max(1f, height - ph - 1f));
+            RectangleF pill = new(px, py, pw, ph);
+
+            bool overlaps = false;
+            foreach (RectangleF prev in placed)
+            {
+                if (pill.IntersectsWith(prev))
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) continue;
+            placed.Add(pill);
+
+            g.DrawRectangle(boxPen, rx, ry, rw, rh);
+            g.FillRectangle(bgBrush, pill);
+            g.DrawRectangle(pillPen, pill.X, pill.Y, pill.Width, pill.Height);
+            g.DrawString(
+                label,
+                font,
+                textBrush,
+                new RectangleF(pill.X, pill.Y + 0.5f, pill.Width, pill.Height),
+                new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center });
+            drawn++;
+        }
+    }
+
     private static object CaptureImagePayload(JsonElement payload)
     {
         double scale = Math.Clamp(OptionalNumber(payload, "scale", 0.5), 0.05, 1.0);
         int quality = (int)Math.Clamp(OptionalNumber(payload, "quality", 70), 20, 95);
+        bool hasCrop = payload.TryGetProperty("crop", out JsonElement cropEl) && cropEl.ValueKind == JsonValueKind.Object;
+        int cropX = 0, cropY = 0, cropW = 0, cropH = 0;
+        if (hasCrop)
+        {
+            cropX = RequiredInt(cropEl, "x", 0, 990);
+            cropY = RequiredInt(cropEl, "y", 0, 990);
+            cropW = RequiredInt(cropEl, "w", 10, 1000);
+            cropH = RequiredInt(cropEl, "h", 10, 1000);
+            if (cropX + cropW > 1000) cropW = 1000 - cropX;
+            if (cropY + cropH > 1000) cropH = 1000 - cropY;
+            if (cropW < 10 || cropH < 10)
+                throw new HelperException("invalid_action", "crop dimensions are too small.");
+            // Capture native pixels so close-ups preserve sharp small text and icons.
+            scale = 1.0;
+        }
+        JsonElement somEl = default;
+        bool hasSom = !hasCrop &&
+            payload.TryGetProperty("somTargets", out somEl) &&
+            somEl.ValueKind == JsonValueKind.Array;
+
         byte[] data;
         int width;
         int height;
@@ -1218,8 +1347,8 @@ internal static class Program
             throw new HelperException("encode_failed", "No JPEG encoder available.");
         try
         {
-            using Bitmap bitmap = new(width, height, PixelFormat.Format32bppArgb);
-            BitmapData locked = bitmap.LockBits(
+            using Bitmap fullBitmap = new(width, height, PixelFormat.Format32bppArgb);
+            BitmapData locked = fullBitmap.LockBits(
                 new Rectangle(0, 0, width, height),
                 ImageLockMode.WriteOnly,
                 PixelFormat.Format32bppArgb);
@@ -1233,29 +1362,86 @@ internal static class Program
             }
             finally
             {
-                bitmap.UnlockBits(locked);
+                fullBitmap.UnlockBits(locked);
             }
-            ImageCodecInfo? codec = Array.Find(
-                ImageCodecInfo.GetImageEncoders(),
-                item => item.FormatID == ImageFormat.Jpeg.Guid);
-            if (codec is null)
+
+            Bitmap outputBitmap = fullBitmap;
+            Bitmap? croppedBitmap = null;
+            Bitmap? scaledBitmap = null;
+            int outWidth = width;
+            int outHeight = height;
+
+            try
             {
-                _jpegCodecMissing = true;
-                throw new HelperException("encode_failed", "No JPEG encoder available.");
+                if (hasCrop)
+                {
+                    int px = Math.Clamp((int)Math.Floor(cropX * width / 1000.0), 0, Math.Max(0, width - 1));
+                    int py = Math.Clamp((int)Math.Floor(cropY * height / 1000.0), 0, Math.Max(0, height - 1));
+                    int pw = Math.Clamp((int)Math.Ceiling(cropW * width / 1000.0), 1, width - px);
+                    int ph = Math.Clamp((int)Math.Ceiling(cropH * height / 1000.0), 1, height - py);
+                    croppedBitmap = fullBitmap.Clone(new Rectangle(px, py, pw, ph), PixelFormat.Format32bppArgb);
+                    outputBitmap = croppedBitmap;
+                    outWidth = pw;
+                    outHeight = ph;
+                    if (outWidth > 1280 || outHeight > 720)
+                    {
+                        double factor = Math.Min(1280.0 / outWidth, 720.0 / outHeight);
+                        int sw = Math.Max(1, (int)Math.Round(outWidth * factor));
+                        int sh = Math.Max(1, (int)Math.Round(outHeight * factor));
+                        scaledBitmap = new Bitmap(sw, sh, PixelFormat.Format32bppArgb);
+                        using Graphics sg = Graphics.FromImage(scaledBitmap);
+                        sg.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        sg.DrawImage(croppedBitmap, 0, 0, sw, sh);
+                        outputBitmap = scaledBitmap;
+                        outWidth = sw;
+                        outHeight = sh;
+                    }
+                }
+                else if (hasSom)
+                {
+                    DrawSomBadges(outputBitmap, outWidth, outHeight, somEl);
+                }
+
+                ImageCodecInfo? codec = Array.Find(
+                    ImageCodecInfo.GetImageEncoders(),
+                    item => item.FormatID == ImageFormat.Jpeg.Guid);
+                if (codec is null)
+                {
+                    _jpegCodecMissing = true;
+                    throw new HelperException("encode_failed", "No JPEG encoder available.");
+                }
+                using MemoryStream stream = new();
+                using EncoderParameters parameters = new(1);
+                parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                outputBitmap.Save(stream, codec, parameters);
+                if (hasCrop)
+                {
+                    return new
+                    {
+                        mimeType = "image/jpeg",
+                        dataBase64 = Convert.ToBase64String(stream.ToArray()),
+                        width = outWidth,
+                        height = outHeight,
+                        backend,
+                        fresh,
+                        crop = new { x = cropX, y = cropY, w = cropW, h = cropH },
+                    };
+                }
+                return new
+                {
+                    mimeType = "image/jpeg",
+                    dataBase64 = Convert.ToBase64String(stream.ToArray()),
+                    width = outWidth,
+                    height = outHeight,
+                    backend,
+                    fresh,
+                };
             }
-            using MemoryStream stream = new();
-            using EncoderParameters parameters = new(1);
-            parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-            bitmap.Save(stream, codec, parameters);
-            return new
+            finally
             {
-                mimeType = "image/jpeg",
-                dataBase64 = Convert.ToBase64String(stream.ToArray()),
-                width,
-                height,
-                backend,
-                fresh,
-            };
+                scaledBitmap?.Dispose();
+                croppedBitmap?.Dispose();
+            }
         }
         catch (HelperException)
         {
@@ -2704,14 +2890,199 @@ internal static class Program
         };
     }
 
+    // ---------- Opt-in shell and filesystem commands ----------
+
+    private static string ClipOutput(string value, int maxChars)
+    {
+        if (string.IsNullOrEmpty(value)) return string.Empty;
+        return value.Length <= maxChars ? value : value[..maxChars] + "\n[truncated]";
+    }
+
+    private static object ShellExec(JsonElement payload)
+    {
+        string command = RequiredString(payload, "command", allowEmpty: false);
+        if (command.Length > 8000)
+            throw new HelperException("invalid_action", "command exceeds 8000 characters.");
+        int timeoutMs = (int)Math.Clamp(OptionalNumber(payload, "timeoutMs", 15000), 500, 60000);
+        if (_dryRun)
+            return new { performed = false, dryRun = true, exitCode = 0, stdout = string.Empty, stderr = string.Empty, timedOut = false };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before running commands.");
+
+        string sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string psPath = Path.Combine(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+        if (!File.Exists(psPath)) psPath = "powershell.exe";
+        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+
+        ProcessStartInfo psi = new()
+        {
+            FileName = psPath,
+            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        };
+        using Process process = Process.Start(psi)
+            ?? throw new HelperException("shell_failed", "Failed to start PowerShell process.");
+
+        StringBuilder stdout = new();
+        StringBuilder stderr = new();
+        object outBufLock = new();
+        const int maxBuffer = 16384;
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data == null) return;
+            lock (outBufLock)
+            {
+                if (stdout.Length < maxBuffer) stdout.AppendLine(e.Data);
+            }
+        };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data == null) return;
+            lock (outBufLock)
+            {
+                if (stderr.Length < maxBuffer) stderr.AppendLine(e.Data);
+            }
+        };
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        bool exited = process.WaitForExit(timeoutMs);
+        bool timedOut = false;
+        int exitCode = -1;
+        if (!exited)
+        {
+            timedOut = true;
+            try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+        }
+        else
+        {
+            try { process.WaitForExit(200); } catch { }
+            exitCode = process.ExitCode;
+        }
+        string outText;
+        string errText;
+        lock (outBufLock)
+        {
+            outText = ClipOutput(stdout.ToString().TrimEnd(), 8192);
+            errText = ClipOutput(stderr.ToString().TrimEnd(), 8192);
+        }
+        return new
+        {
+            performed = true,
+            dryRun = false,
+            exitCode,
+            stdout = outText,
+            stderr = errText,
+            timedOut,
+        };
+    }
+
+    private static string ResolveUserPath(string raw)
+    {
+        string expanded = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
+        if (expanded.Length == 0 || expanded.Any(char.IsControl))
+            throw new HelperException("invalid_action", "path is invalid.");
+        return Path.GetFullPath(expanded);
+    }
+
+    private static object FsList(JsonElement payload)
+    {
+        string rawPath = RequiredString(payload, "path", allowEmpty: false);
+        string fullPath = ResolveUserPath(rawPath);
+        if (_dryRun)
+            return new { path = fullPath, entries = Array.Empty<object>(), truncated = false, dryRun = true };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before listing directories.");
+        if (!Directory.Exists(fullPath))
+            throw new HelperException("not_found", $"Directory not found: {fullPath}");
+
+        List<object> entries = new();
+        bool truncated = false;
+        foreach (string entryPath in Directory.EnumerateFileSystemEntries(fullPath))
+        {
+            if (entries.Count >= 150)
+            {
+                truncated = true;
+                break;
+            }
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(entryPath);
+                bool isDir = (attrs & FileAttributes.Directory) != 0;
+                long size = 0;
+                if (!isDir)
+                {
+                    size = new FileInfo(entryPath).Length;
+                }
+                entries.Add(new
+                {
+                    name = Path.GetFileName(entryPath),
+                    isDir,
+                    size,
+                });
+            }
+            catch
+            {
+                // Skip unreadable entries (ACL/reparse point).
+            }
+        }
+        return new { path = fullPath, entries, truncated, dryRun = false };
+    }
+
+    private static object FsRead(JsonElement payload)
+    {
+        string rawPath = RequiredString(payload, "path", allowEmpty: false);
+        int maxChars = (int)Math.Clamp(OptionalNumber(payload, "maxChars", 8192), 64, 16384);
+        string fullPath = ResolveUserPath(rawPath);
+        if (_dryRun)
+            return new { path = fullPath, content = string.Empty, truncated = false, dryRun = true };
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before reading files.");
+        if (!File.Exists(fullPath))
+            throw new HelperException("not_found", $"File not found: {fullPath}");
+
+        int maxBytes = Math.Min(65536, maxChars * 4);
+        byte[] buffer = new byte[maxBytes + 1];
+        int read;
+        using (FileStream fs = new(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            read = fs.Read(buffer, 0, buffer.Length);
+        }
+        bool truncated = read > maxBytes;
+        int usable = Math.Min(read, maxBytes);
+        for (int i = 0; i < usable; i++)
+        {
+            if (buffer[i] == 0)
+                throw new HelperException("binary_file", "File appears to be binary and cannot be read as text.");
+        }
+        string text = Encoding.UTF8.GetString(buffer, 0, usable);
+        if (text.Length > maxChars)
+        {
+            text = text[..maxChars];
+            truncated = true;
+        }
+        return new { path = fullPath, content = text, truncated, dryRun = false };
+    }
+
     // ---------- Read-only UI Automation target scan ----------
 
     private static readonly object UiaScanGate = new();
     private static readonly HashSet<string> ActionableRoles = new(StringComparer.Ordinal)
     {
-        "Button", "Hyperlink", "Edit", "ComboBox", "CheckBox", "RadioButton",
+        "Button", "Hyperlink", "Link", "Edit", "ComboBox", "CheckBox", "RadioButton",
         "MenuItem", "TabItem", "ListItem", "TreeItem", "Slider", "Spinner",
-        "SplitButton", "DataItem",
+        "SplitButton", "DataItem", "Document",
+    };
+    private static readonly HashSet<string> ContainerRoles = new(StringComparer.Ordinal)
+    {
+        "Document", "Pane", "Window", "Group", "Custom", "List", "Tree", "Tab",
+        "ToolBar", "MenuBar", "Menu", "DataGrid", "Table", "Header",
     };
 
     private static string CollapseWhitespace(string? value)
@@ -2788,9 +3159,11 @@ internal static class Program
     {
         bool hasPayload = payload.ValueKind == JsonValueKind.Object;
         int maxTargets = (int)Math.Clamp(
-            hasPayload ? OptionalNumber(payload, "maxTargets", 64) : 64, 1, 128);
+            hasPayload ? OptionalNumber(payload, "maxTargets", 96) : 96, 1, 200);
         int maxNodes = (int)Math.Clamp(
-            hasPayload ? OptionalNumber(payload, "maxNodes", 350) : 350, 1, 1500);
+            hasPayload ? OptionalNumber(payload, "maxNodes", 1200) : 1200, 1, 3000);
+        int maxMs = (int)Math.Clamp(
+            hasPayload ? OptionalNumber(payload, "maxMs", 350) : 350, 50, 3000);
 
         Stopwatch stopwatch = Stopwatch.StartNew();
         lock (UiaScanGate)
@@ -2825,13 +3198,18 @@ internal static class Program
 
                 TreeWalker walker = TreeWalker.ControlViewWalker;
                 int visited = 0;
-                Stack<AutomationElement> pending = new();
+                Queue<AutomationElement> pending = new();
                 AutomationElement? first = SafeFirstChild(walker, root, cache);
-                if (first is not null) pending.Push(first);
+                if (first is not null) pending.Enqueue(first);
 
                 while (pending.Count > 0)
                 {
-                    AutomationElement node = pending.Pop();
+                    if (stopwatch.ElapsedMilliseconds >= maxMs)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    AutomationElement node = pending.Dequeue();
                     visited++;
                     if (visited > maxNodes)
                     {
@@ -2839,10 +3217,11 @@ internal static class Program
                         break;
                     }
 
+                    // Queue siblings first so BFS visits every top-level pane
+                    // (including Chrome/Edge web Document content) before deep
+                    // toolbar subtrees.
                     AutomationElement? sibling = SafeNextSibling(walker, node, cache);
-                    AutomationElement? child = SafeFirstChild(walker, node, cache);
-                    if (sibling is not null) pending.Push(sibling);
-                    if (child is not null) pending.Push(child);
+                    if (sibling is not null) pending.Enqueue(sibling);
 
                     string programmatic = string.Empty;
                     string role = string.Empty;
@@ -2853,15 +3232,12 @@ internal static class Program
                     try
                     {
                         programmatic = node.Cached.ControlType?.ProgrammaticName ?? string.Empty;
-                        if (!programmatic.StartsWith("ControlType.", StringComparison.Ordinal))
-                            continue;
-                        role = programmatic["ControlType.".Length..];
-                        if (!ActionableRoles.Contains(role)) continue;
+                        role = programmatic.StartsWith("ControlType.", StringComparison.Ordinal)
+                            ? programmatic["ControlType.".Length..]
+                            : string.Empty;
                         offscreen = node.Cached.IsOffscreen;
-                        if (offscreen) continue;
-                        enabled = node.Cached.IsEnabled;
-                        if (!enabled) continue;
                         rect = node.Cached.BoundingRectangle;
+                        enabled = node.Cached.IsEnabled;
                         label = CollapseWhitespace(node.Cached.Name);
                     }
                     catch (ElementNotAvailableException)
@@ -2873,6 +3249,20 @@ internal static class Program
                         continue;
                     }
 
+                    bool isContainer = ContainerRoles.Contains(role);
+                    // Skip children of offscreen or collapsed non-container nodes.
+                    if (!offscreen && (isContainer || (!rect.IsEmpty && rect.Width >= 2 && rect.Height >= 2)))
+                    {
+                        AutomationElement? child = SafeFirstChild(walker, node, cache);
+                        if (child is not null) pending.Enqueue(child);
+                    }
+
+                    if (role.Length == 0 || !ActionableRoles.Contains(role)) continue;
+                    // Document nodes serve as containers; skip emitting giant
+                    // full-page Document boxes as clickable targets unless named.
+                    if (role == "Document" && rect.Width > screenWidth * 0.85 && rect.Height > screenHeight * 0.7)
+                        continue;
+                    if (offscreen || !enabled) continue;
                     if (label.Length == 0 || rect.IsEmpty) continue;
                     if (label.Length > 80) label = label[..80];
                     if (rect.Width < 4 || rect.Height < 4) continue;

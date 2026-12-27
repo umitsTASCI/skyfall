@@ -79,6 +79,7 @@ export const GEMINI_DESKTOP_TOOL: GeminiLiveToolSpec = {
                 "move",
                 "click",
                 "double_click",
+                "triple_click",
                 "right_click",
                 "middle_click",
                 "drag",
@@ -96,13 +97,22 @@ export const GEMINI_DESKTOP_TOOL: GeminiLiveToolSpec = {
                 "list_windows",
                 "focus_window",
                 "window",
+                "run_shell",
+                "list_dir",
+                "read_file",
               ],
             },
             x: coordinate,
             y: coordinate,
             text: { type: "string" },
+            clear: { type: "boolean" },
+            submit: { type: "boolean" },
             key: { type: "string" },
             keys: { type: "array", items: { type: "string" } },
+            command: { type: "string" },
+            path: { type: "string" },
+            timeoutMs: { type: "integer", minimum: 500, maximum: 60000 },
+            maxChars: { type: "integer", minimum: 64, maximum: 16384 },
             direction: { type: "string", enum: ["up", "down", "left", "right"] },
             amount: { type: "integer", minimum: 1, maximum: 10000 },
             at: {
@@ -153,6 +163,7 @@ function normalizeStep(raw: Record<string, unknown>): Record<string, unknown> {
     target &&
     (kind === "click" ||
       kind === "double_click" ||
+      kind === "triple_click" ||
       kind === "right_click" ||
       kind === "middle_click" ||
       kind === "invoke" ||
@@ -198,6 +209,7 @@ function ensureCoordinateRefs(action: Action): Action {
   switch (action.action) {
     case "click":
     case "double_click":
+    case "triple_click":
     case "right_click":
     case "middle_click":
     case "invoke":

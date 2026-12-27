@@ -6,7 +6,14 @@ import {
   type OpenCodeRunner,
 } from "./opencode-cli.ts";
 import type { ProviderProfile } from "../config/schema.ts";
-import { ProviderError, type PlannerProvider, type ProviderImage, type ProviderPrompt } from "./types.ts";
+import {
+  ProviderError,
+  type PlannerProvider,
+  type ProviderImage,
+  type ProviderPrompt,
+  type ProviderTurnRequest,
+  type ProviderTurnResult,
+} from "./types.ts";
 
 // OpenCode addresses providers by their own ids; the built-in opencode-zen
 // profile is the direct HTTP preset, whose gateway equivalent is `opencode`.
@@ -439,6 +446,67 @@ export class AutoTransportPlannerProvider implements PlannerProvider {
       if (!fallbackMessage) {
         throw fallbackError;
       }
+      throw new ProviderError(`${fallbackMessage} · doğrudan istek: ${primaryMessage}`, {
+        ...(fallbackError instanceof ProviderError && fallbackError.status !== undefined
+          ? { status: fallbackError.status }
+          : {}),
+        cause: primaryError,
+      });
+    }
+  }
+
+  async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
+    const systemMsg = request.messages.find((m) => m.role === "system")?.content ?? "";
+    if (typeof this.primary.turn !== "function") {
+      const lastUser = [...request.messages].reverse().find((m) => m.role === "user");
+      let text = "";
+      for await (const chunk of this.stream({
+        system: systemMsg,
+        user: lastUser?.content ?? "",
+        ...(lastUser?.images ? { images: lastUser.images } : {}),
+        ...(request.signal ? { signal: request.signal } : {}),
+      })) {
+        text += chunk;
+      }
+      return { text, toolCalls: [], finishReason: "stop" };
+    }
+    let primaryError: unknown;
+    try {
+      return await this.primary.turn(request);
+    } catch (error) {
+      if (!shouldFallbackToGateway(error, request.signal)) throw error;
+      primaryError = error;
+    }
+    if (request.signal?.aborted) return { text: "", toolCalls: [], finishReason: "stop" };
+    const lastUser = [...request.messages].reverse().find((m) => m.role === "user");
+    const lastImages = [...request.messages]
+      .reverse()
+      .find((m) => m.images && m.images.length > 0)?.images;
+    const summaryParts: string[] = [];
+    for (const msg of request.messages.slice(-6)) {
+      if (msg.role === "system") continue;
+      if (msg.role === "tool" && msg.content) summaryParts.push(`Tool result: ${msg.content}`);
+      else if (msg.role === "assistant" && msg.content) summaryParts.push(`Assistant: ${msg.content}`);
+      else if (msg.role === "user" && msg.content) summaryParts.push(msg.content);
+    }
+    const prompt: ProviderPrompt = {
+      system: systemMsg,
+      user: summaryParts.join("\n\n") || lastUser?.content || "",
+      ...(lastImages ? { images: lastImages } : {}),
+      ...(request.signal ? { signal: request.signal } : {}),
+    };
+    try {
+      let text = "";
+      for await (const chunk of this.fallback().stream(prompt)) {
+        text += chunk;
+      }
+      return { text, toolCalls: [], finishReason: "stop" };
+    } catch (fallbackError) {
+      const primaryMessage =
+        primaryError instanceof Error ? primaryError.message : String(primaryError ?? "unknown error");
+      const fallbackMessage =
+        fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+      if (!fallbackMessage) throw fallbackError;
       throw new ProviderError(`${fallbackMessage} · doğrudan istek: ${primaryMessage}`, {
         ...(fallbackError instanceof ProviderError && fallbackError.status !== undefined
           ? { status: fallbackError.status }

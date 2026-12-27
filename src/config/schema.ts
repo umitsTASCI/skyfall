@@ -53,6 +53,7 @@ export interface SkyfallConfig {
   };
   vision: {
     somEnabled: boolean;
+    somOverlay: boolean;
     somMaxTargets: number;
     ocrEnabled: boolean;
     ocrBackend: "windows" | "tesseract" | "off";
@@ -79,12 +80,14 @@ export interface SkyfallConfig {
     ttsVoice: string;
     ttsRate: number;
     ttsVolume: number;
-    // "auto" prefers Gemini Live when it is fully permitted and configured,
+    // "auto" prefers Gemini Live when permitted & keyed, then OpenAI Realtime,
     // otherwise the local whisper.cpp loop. "local_whisper" never uses cloud
-    // audio. "gemini" falls back to local when setup fails.
-    liveBackend: "auto" | "local_whisper" | "gemini";
+    // audio. "gemini" / "openai_realtime" bind directly to their realtime APIs.
+    liveBackend: "auto" | "local_whisper" | "gemini" | "openai_realtime";
     geminiModel: string;
     geminiVoice: string;
+    openaiRealtimeModel: string;
+    openaiRealtimeVoice: string;
     // When false, automatic replies from agent runs stay silent while manual
     // speak() and spoken Live replies still work.
     speakReplies: boolean;
@@ -192,7 +195,16 @@ export interface SkyfallConfig {
 }
 
 export const PROVIDER_PRESETS: Record<
-  "opencode-zen" | "deepseek" | "ollama" | "google",
+  | "opencode-zen"
+  | "deepseek"
+  | "ollama"
+  | "google"
+  | "openai"
+  | "anthropic"
+  | "openrouter"
+  | "nvidia"
+  | "groq"
+  | "lmstudio",
   Omit<ProviderProfile, "preset" | "consentToSendFrames">
 > = {
   "opencode-zen": {
@@ -201,7 +213,7 @@ export const PROVIDER_PRESETS: Record<
     model: "deepseek-v4.1-flash-free",
     local: false,
     vision: true,
-    maxTokens: 1024,
+    maxTokens: 4096,
     temperature: 0.2,
   },
   deepseek: {
@@ -210,7 +222,7 @@ export const PROVIDER_PRESETS: Record<
     model: "deepseek-flash",
     local: false,
     vision: true,
-    maxTokens: 1024,
+    maxTokens: 4096,
     temperature: 0.2,
   },
   ollama: {
@@ -219,7 +231,16 @@ export const PROVIDER_PRESETS: Record<
     model: "qwen2.5vl:7b",
     local: true,
     vision: true,
-    maxTokens: 1024,
+    maxTokens: 4096,
+    temperature: 0.2,
+  },
+  lmstudio: {
+    transport: "direct",
+    baseUrl: "http://127.0.0.1:1234/v1",
+    model: "",
+    local: true,
+    vision: true,
+    maxTokens: 4096,
     temperature: 0.2,
   },
   google: {
@@ -228,7 +249,52 @@ export const PROVIDER_PRESETS: Record<
     model: "gemini-flash-latest",
     local: false,
     vision: true,
-    maxTokens: 1024,
+    maxTokens: 4096,
+    temperature: 0.2,
+  },
+  openai: {
+    transport: "direct",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+  },
+  anthropic: {
+    transport: "direct",
+    baseUrl: "https://api.anthropic.com/v1",
+    model: "claude-sonnet-4-20250514",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+  },
+  openrouter: {
+    transport: "direct",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "openai/gpt-4o-mini",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+  },
+  nvidia: {
+    transport: "direct",
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+  },
+  groq: {
+    transport: "direct",
+    baseUrl: "https://api.groq.com/openai/v1",
+    model: "meta-llama/llama-4-scout-17b-16e-instruct",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
     temperature: 0.2,
   },
 };
@@ -294,7 +360,8 @@ export function createDefaultConfig(): SkyfallConfig {
     },
     vision: {
       somEnabled: true,
-      somMaxTargets: 64,
+      somOverlay: true,
+      somMaxTargets: 96,
       ocrEnabled: false,
       ocrBackend: "windows",
       analyzeHz: 2,
@@ -323,6 +390,8 @@ export function createDefaultConfig(): SkyfallConfig {
       liveBackend: "auto",
       geminiModel: "gemini-4-live",
       geminiVoice: "Zephyr",
+      openaiRealtimeModel: "gpt-realtime",
+      openaiRealtimeVoice: "alloy",
       speakReplies: false,
       duck: {
         enabled: true,
@@ -339,7 +408,7 @@ export function createDefaultConfig(): SkyfallConfig {
     mouse: {
       enabled: true,
       smoothMove: true,
-      moveDurationMs: 180,
+      moveDurationMs: 95,
       slowMode: false,
       slowFactor: 3,
       calibration: {
@@ -351,7 +420,7 @@ export function createDefaultConfig(): SkyfallConfig {
         screenWidth: 0,
         screenHeight: 0,
       },
-      restoreCursor: true,
+      restoreCursor: false,
       guardUserDrag: true,
       takeoverDistancePx: 200,
       wheelRestMs: 100,
@@ -367,8 +436,8 @@ export function createDefaultConfig(): SkyfallConfig {
     agent: {
       mode: "dry_run",
       plannerHz: 1,
-      maxTurns: 12,
-      maxStepsPerTask: 80,
+      maxTurns: 25,
+      maxStepsPerTask: 120,
       stepTimeoutMs: 90000,
       verifyAfterAction: true,
       confirmIrreversible: true,
@@ -406,6 +475,11 @@ export function createDefaultConfig(): SkyfallConfig {
         "opencode.ai",
         "api.deepseek.com",
         "generativelanguage.googleapis.com",
+        "api.openai.com",
+        "api.anthropic.com",
+        "openrouter.ai",
+        "integrate.api.nvidia.com",
+        "api.groq.com",
         "127.0.0.1",
         "localhost",
       ],
@@ -462,7 +536,7 @@ const providerProfileSpec = obj({
   local: bool(),
   vision: bool(),
   consentToSendFrames: bool(),
-  maxTokens: num(64, 32768, true),
+  maxTokens: num(64, 65536, true),
   temperature: num(0, 2),
 });
 
@@ -496,6 +570,7 @@ const CONFIG_SPEC = obj({
   }),
   vision: obj({
     somEnabled: bool(),
+    somOverlay: bool(),
     somMaxTargets: num(1, 500, true),
     ocrEnabled: bool(),
     ocrBackend: str(["windows", "tesseract", "off"]),
@@ -522,9 +597,11 @@ const CONFIG_SPEC = obj({
     ttsVoice: str(),
     ttsRate: num(-10, 10, true),
     ttsVolume: num(0, 100, true),
-    liveBackend: str(["auto", "local_whisper", "gemini"]),
+    liveBackend: str(["auto", "local_whisper", "gemini", "openai_realtime"]),
     geminiModel: str(),
     geminiVoice: str(),
+    openaiRealtimeModel: str(),
+    openaiRealtimeVoice: str(),
     speakReplies: bool(),
     duck: obj({
       enabled: bool(),
@@ -569,8 +646,8 @@ const CONFIG_SPEC = obj({
   agent: obj({
     mode: str(["dry_run", "guide", "background", "drive", "live"]),
     plannerHz: num(0.1, 10),
-    maxTurns: num(1, 20, true),
-    maxStepsPerTask: num(1, 200, true),
+    maxTurns: num(1, 100, true),
+    maxStepsPerTask: num(1, 500, true),
     stepTimeoutMs: num(100, 300000, true),
     verifyAfterAction: bool(),
     confirmIrreversible: bool(),

@@ -8,6 +8,7 @@ import type {
   ConfigFileExportResult,
   ConfigFileImportResult,
   ConfigUpdateResult,
+  FetchModelsResponse,
   HostState,
   IntegrationTokenResult,
   LiveAudioEvent,
@@ -44,6 +45,8 @@ const api: SkyfallBridge = {
     invoke("skyfall:select-provider", providerId) as Promise<ConfigUpdateResult>,
   selectModel: (providerId: string, modelId: string) =>
     invoke("skyfall:select-model", providerId, modelId) as Promise<ConfigUpdateResult>,
+  fetchProviderModels: (providerId: string) =>
+    invoke("skyfall:fetch-provider-models", providerId) as Promise<FetchModelsResponse>,
   refreshCatalog: () =>
     invoke("skyfall:refresh-catalog") as Promise<CatalogRefreshResult>,
   getIntegrationToken: () =>

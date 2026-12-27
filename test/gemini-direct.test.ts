@@ -141,7 +141,7 @@ test("gemini direct: preset, default profile, consent and allowlist are privacy-
     model: "gemini-flash-latest",
     local: false,
     vision: true,
-    maxTokens: 1024,
+    maxTokens: 4096,
     temperature: 0.2,
   });
   assert.equal(GEMINI_DIRECT_BASE_URL, "https://generativelanguage.googleapis.com/v1beta/openai");

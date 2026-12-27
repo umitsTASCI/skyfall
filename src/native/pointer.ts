@@ -52,6 +52,11 @@ export interface SkyfallPointerOptions {
    * the way and a missed target is a hard pointer failure, not a user yield.
    */
   isUserInputLocked?: () => boolean;
+  /**
+   * Notified right before/after Skyfall presses a mouse button so the desktop
+   * ring cursor flashes blue even while physical input is locked.
+   */
+  onPressChange?: (pressed: boolean) => void;
 }
 
 export interface PointerPoint {
@@ -73,7 +78,7 @@ interface PointerMoveResult {
 }
 
 const DEFAULT_OPTIONS: Required<
-  Omit<SkyfallPointerOptions, "sleep" | "calibration" | "isUserInputLocked">
+  Omit<SkyfallPointerOptions, "sleep" | "calibration" | "isUserInputLocked" | "onPressChange">
 > = {
   smoothMove: true,
   moveDurationMs: 180,
@@ -145,16 +150,18 @@ function distance(a: PointerPoint, b: PointerPoint): number {
 export class SkyfallPointer {
   private readonly client: PointerClient;
   private readonly options: Required<
-    Omit<SkyfallPointerOptions, "sleep" | "calibration" | "isUserInputLocked">
+    Omit<SkyfallPointerOptions, "sleep" | "calibration" | "isUserInputLocked" | "onPressChange">
   > & {
     calibration: PointerCorrection | null;
   };
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly isUserInputLocked: () => boolean;
+  private readonly onPressChange: ((pressed: boolean) => void) | undefined;
 
   constructor(client: PointerClient, options: SkyfallPointerOptions = {}) {
     this.client = client;
     this.isUserInputLocked = options.isUserInputLocked ?? (() => false);
+    this.onPressChange = options.onPressChange;
     this.options = {
       smoothMove: options.smoothMove ?? DEFAULT_OPTIONS.smoothMove,
       moveDurationMs: Math.max(20, Math.min(3000, options.moveDurationMs ?? DEFAULT_OPTIONS.moveDurationMs)),
@@ -270,7 +277,7 @@ export class SkyfallPointer {
     button: PointerButtonName = "left",
     count = 1,
   ): Promise<PointerPoint> {
-    const clicks = count === 2 ? 2 : 1;
+    const clicks = count >= 3 ? 3 : count === 2 ? 2 : 1;
     const borrow = this.options.restoreCursor;
     let origin: PointerStateResult | null = null;
     if (borrow) {
@@ -293,17 +300,22 @@ export class SkyfallPointer {
           throw new PointerError("user_takeover", "User input detected; Skyfall yielded the pointer.");
         }
       }
-      for (let index = 0; index < clicks; index++) {
-        if (index > 0) {
-          if (this.options.guardUserDrag && !this.inputLocked()) {
-            const buttons = await this.pressing();
-            if (buttons.any) {
-              throw new PointerError("user_takeover", "User input detected; Skyfall yielded the pointer.");
+      this.notifyPress(true);
+      try {
+        for (let index = 0; index < clicks; index++) {
+          if (index > 0) {
+            if (this.options.guardUserDrag && !this.inputLocked()) {
+              const buttons = await this.pressing();
+              if (buttons.any) {
+                throw new PointerError("user_takeover", "User input detected; Skyfall yielded the pointer.");
+              }
             }
+            await this.sleep(this.stretched(45));
           }
-          await this.sleep(this.stretched(45));
+          await this.call("pointer_button", { button, op: "click" }, 3000);
         }
-        await this.call("pointer_button", { button, op: "click" }, 3000);
+      } finally {
+        this.notifyPress(false);
       }
     } catch (error) {
       if (error instanceof PointerError && error.code === "user_takeover") restore = false;
@@ -331,10 +343,12 @@ export class SkyfallPointer {
     }
     let down = false;
     try {
+      this.notifyPress(true);
       await this.call("pointer_button", { button: "left", op: "down" }, 3000);
       down = true;
       await this.moveTo(to, { durationMs, allowPressed: true });
     } finally {
+      this.notifyPress(false);
       if (down) {
         try {
           await this.call("pointer_button", { button: "left", op: "up" }, 3000);
@@ -386,6 +400,15 @@ export class SkyfallPointer {
       return this.isUserInputLocked() === true;
     } catch {
       return false;
+    }
+  }
+
+  private notifyPress(pressed: boolean): void {
+    if (!this.onPressChange) return;
+    try {
+      this.onPressChange(pressed);
+    } catch {
+      // Visual cursor feedback must never break input execution.
     }
   }
 

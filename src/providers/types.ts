@@ -3,6 +3,42 @@ export interface ProviderImage {
   dataBase64: string;
 }
 
+export interface ProviderToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ProviderToolCall {
+  id: string;
+  name: string;
+  argumentsJson: string;
+  extraContent?: unknown;
+}
+
+export interface ProviderMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content?: string | null;
+  images?: ProviderImage[];
+  toolCalls?: ProviderToolCall[];
+  toolCallId?: string;
+  name?: string;
+}
+
+export interface ProviderTurnRequest {
+  messages: ProviderMessage[];
+  tools?: ProviderToolSpec[];
+  signal?: AbortSignal;
+  onTextDelta?: (delta: string) => void;
+}
+
+export interface ProviderTurnResult {
+  text: string;
+  reasoning?: string;
+  toolCalls: ProviderToolCall[];
+  finishReason?: string | null;
+}
+
 export interface ProviderPrompt {
   system: string;
   user: string;
@@ -16,6 +52,9 @@ export interface PlannerProvider {
   readonly model: string;
   readonly supportsVision: boolean;
   stream(prompt: ProviderPrompt): AsyncIterable<string>;
+  // Optional native multi-turn + tool-calling transport used by AgentSession
+  // when available (OpenAI-compatible & Anthropic native adapters).
+  turn?(request: ProviderTurnRequest): Promise<ProviderTurnResult>;
 }
 
 export class ProviderError extends Error {

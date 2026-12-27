@@ -1,8 +1,10 @@
 export const ACTION_KINDS = [
   "look",
+  "zoom",
   "move",
   "click",
   "double_click",
+  "triple_click",
   "right_click",
   "middle_click",
   "drag",
@@ -20,6 +22,9 @@ export const ACTION_KINDS = [
   "invoke",
   "set_value",
   "list_windows",
+  "run_shell",
+  "list_dir",
+  "read_file",
   "say",
   "done",
 ] as const;
@@ -33,9 +38,10 @@ export type WindowOp = (typeof WINDOW_OPS)[number];
 
 export type Action =
   | { action: "look" }
+  | { action: "zoom"; x: number; y: number; w: number; h: number }
   | { action: "move"; x: number; y: number }
   | {
-      action: "click" | "double_click" | "right_click" | "middle_click";
+      action: "click" | "double_click" | "triple_click" | "right_click" | "middle_click";
       target: TargetRef;
     }
   | { action: "drag"; from: TargetRef; to: TargetRef; durationMs?: number }
@@ -45,7 +51,7 @@ export type Action =
       amount: number;
       at?: Point;
     }
-  | { action: "type"; text: string }
+  | { action: "type"; text: string; clear?: boolean; submit?: boolean }
   | { action: "press"; key: string }
   | { action: "hotkey"; keys: string[] }
   | { action: "wait"; ms: number }
@@ -58,6 +64,9 @@ export type Action =
   | { action: "invoke"; target: TargetRef }
   | { action: "set_value"; target: TargetRef; text: string }
   | { action: "list_windows" }
+  | { action: "run_shell"; command: string; timeoutMs?: number }
+  | { action: "list_dir"; path: string }
+  | { action: "read_file"; path: string; maxChars?: number }
   | { action: "say"; text: string }
   | { action: "done"; message?: string };
 
@@ -65,11 +74,25 @@ export type Action =
 export function redactAction(action: Action): Action {
   switch (action.action) {
     case "type":
-      return { action: "type", text: `[redacted:${action.text.length} chars]` };
+      return {
+        action: "type",
+        text: `[redacted:${action.text.length} chars]`,
+        ...(action.clear === true ? { clear: true } : {}),
+        ...(action.submit === true ? { submit: true } : {}),
+      };
     case "set_value":
       return { action: "set_value", target: action.target, text: `[redacted:${action.text.length} chars]` };
     case "clipboard_write":
       return { action: "clipboard_write", text: `[redacted:${action.text.length} chars]` };
+    case "run_shell":
+      return {
+        action: "run_shell",
+        command:
+          action.command.length > 400
+            ? `${action.command.slice(0, 400)}…`
+            : action.command,
+        ...(action.timeoutMs === undefined ? {} : { timeoutMs: action.timeoutMs }),
+      };
     default:
       return action;
   }
@@ -157,7 +180,13 @@ function parseTarget(value: unknown, name = "target"): TargetRef {
   const hasY = obj.y !== undefined;
   if (hasId && (hasX || hasY))
     fail("Target must use either id or x/y, not both.");
-  if (hasId) return { id: nonEmptyText(obj.id, "id") };
+  if (hasId) {
+    if (typeof obj.id === "number" && Number.isInteger(obj.id) && obj.id >= 1) {
+      return { id: `e${obj.id}` };
+    }
+    const rawId = nonEmptyText(obj.id, "id");
+    return { id: /^\d+$/.test(rawId) ? `e${rawId}` : rawId };
+  }
   if (hasX || hasY)
     return {
       x: coordinate(obj.x, "x"),
@@ -204,6 +233,14 @@ function normalizeJsonAction(input: unknown): Action {
   switch (kind) {
     case "look":
       return { action: "look" };
+    case "zoom": {
+      const x = integerInRange(obj.x, "x", 0, 990);
+      const y = integerInRange(obj.y, "y", 0, 990);
+      const w = integerInRange(obj.w, "w", 10, 600);
+      const h = integerInRange(obj.h, "h", 10, 600);
+      if (x + w > 1000 || y + h > 1000) fail("zoom region must fit inside 0-1000.");
+      return { action: "zoom", x, y, w, h };
+    }
     case "move":
       return {
         action: "move",
@@ -212,6 +249,7 @@ function normalizeJsonAction(input: unknown): Action {
       };
     case "click":
     case "double_click":
+    case "triple_click":
     case "right_click":
     case "middle_click":
       return { action: kind, target: parseTarget(obj) };
@@ -244,11 +282,16 @@ function normalizeJsonAction(input: unknown): Action {
         ...(at === undefined ? {} : { at }),
       };
     }
-    case "type":
+    case "type": {
+      const clear = obj.clear === true;
+      const submit = obj.submit === true;
       return {
         action: "type",
         text: boundedText(obj.text, "text", false, 100000),
+        ...(clear ? { clear: true } : {}),
+        ...(submit ? { submit: true } : {}),
       };
+    }
     case "press":
       return { action: "press", key: nonEmptyText(obj.key, "key") };
     case "hotkey":
@@ -296,6 +339,37 @@ function normalizeJsonAction(input: unknown): Action {
       };
     case "list_windows":
       return { action: "list_windows" };
+    case "run_shell": {
+      const command = boundedText(obj.command, "command", false, 8000).trim();
+      if (!command) fail("command must be a non-empty string.");
+      const timeoutMs =
+        obj.timeoutMs === undefined
+          ? undefined
+          : integerInRange(obj.timeoutMs, "timeoutMs", 500, 60000);
+      return {
+        action: "run_shell",
+        command,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      };
+    }
+    case "list_dir": {
+      const path = boundedText(obj.path, "path", false, 2048).trim();
+      if (!path || /[\u0000-\u001f\u007f]/.test(path)) fail("path is invalid.");
+      return { action: "list_dir", path };
+    }
+    case "read_file": {
+      const path = boundedText(obj.path, "path", false, 2048).trim();
+      if (!path || /[\u0000-\u001f\u007f]/.test(path)) fail("path is invalid.");
+      const maxChars =
+        obj.maxChars === undefined
+          ? undefined
+          : integerInRange(obj.maxChars, "maxChars", 64, 16384);
+      return {
+        action: "read_file",
+        path,
+        ...(maxChars === undefined ? {} : { maxChars }),
+      };
+    }
     case "say":
       return { action: "say", text: rawText(obj.text, "text") };
     case "done": {
@@ -336,12 +410,23 @@ function parseDslLine(line: string): Action {
     case "look":
       if (rest) fail("look takes no arguments.");
       return { action: "look" };
+    case "zoom": {
+      const parts = rest.split(/[\s,]+/).filter(Boolean);
+      if (parts.length !== 4) fail("zoom needs: x y w h (integers in 0-1000).");
+      const x = integerInRange(Number(parts[0]), "x", 0, 990);
+      const y = integerInRange(Number(parts[1]), "y", 0, 990);
+      const w = integerInRange(Number(parts[2]), "w", 10, 600);
+      const h = integerInRange(Number(parts[3]), "h", 10, 600);
+      if (x + w > 1000 || y + h > 1000) fail("zoom region must fit inside 0-1000.");
+      return { action: "zoom", x, y, w, h };
+    }
     case "move": {
       const point = parseCoordinatePair(rest, "move");
       return { action: "move", x: point.x, y: point.y };
     }
     case "click":
     case "double_click":
+    case "triple_click":
     case "right_click":
     case "middle_click":
       return { action: command, target: parseDslTarget(rest) };
@@ -443,6 +528,15 @@ function parseDslLine(line: string): Action {
     case "list_windows":
       if (rest) fail("list_windows takes no arguments.");
       return { action: "list_windows" };
+    case "run_shell":
+      if (!rest) fail("run_shell needs a command.");
+      return { action: "run_shell", command: rest };
+    case "list_dir":
+      if (!rest) fail("list_dir needs a path.");
+      return { action: "list_dir", path: rest };
+    case "read_file":
+      if (!rest) fail("read_file needs a path.");
+      return { action: "read_file", path: rest };
     case "say":
       if (!rest) fail("say needs text.");
       return { action: "say", text: rest };
@@ -477,9 +571,10 @@ const TARGET_TOKEN = `(?:#\\S+|${POINT_TOKEN})`;
 // range-checked by parseDslLine.
 const DSL_STREAM_PATTERNS: readonly RegExp[] = [
   /^(?:look|list_windows|clipboard_read)$/i,
+  /^zoom\s+\d+[\s,]+\d+[\s,]+\d+[\s,]+\d+$/i,
   /^wait\s+\d+$/i,
   new RegExp(`^move\\s+${POINT_TOKEN}$`, "i"),
-  new RegExp(`^(?:click|double_click|right_click|middle_click|invoke)\\s+${TARGET_TOKEN}$`, "i"),
+  new RegExp(`^(?:click|double_click|triple_click|right_click|middle_click|invoke)\\s+${TARGET_TOKEN}$`, "i"),
   new RegExp(`^drag\\s+${TARGET_TOKEN}\\s+${TARGET_TOKEN}(?:\\s+\\d+)?$`, "i"),
   /^scroll\s+(?:up|down|left|right)(?:\s+\d+)?$/i,
   /^press\s+\S+$/i,
@@ -490,6 +585,9 @@ const DSL_STREAM_PATTERNS: readonly RegExp[] = [
   /^open\s+\S+$/i,
   /^launch_app\s+\S+$/i,
   /^clipboard_write\s+[\s\S]+$/i,
+  /^run_shell\s+[\s\S]+$/i,
+  /^list_dir\s+[\s\S]+$/i,
+  /^read_file\s+[\s\S]+$/i,
   new RegExp(`^set_value\\s+${TARGET_TOKEN}(?:\\s+[\\s\\S]*)?$`, "i"),
   /^focus_window\s+(?:#\S+|"[\s\S]+")$/i,
   /^window\s+(?:minimize|maximize|restore|close|focus)\s+(?:#\S+|"[\s\S]+"|[\s\S]+)$/i,
@@ -610,12 +708,18 @@ export class ActionStreamParser {
       this.pendingJson = joined;
       return;
     }
-    if (!trimmed || trimmed.startsWith("```")) return;
-    if (looksLikeDslAction(trimmed)) {
-      actions.push(parseDslLine(trimmed));
+    if (!trimmed || trimmed.startsWith("```") || /^<\/?tool_call>$/i.test(trimmed)) return;
+    // Strip inline <tool_call>...</tool_call> wrappers used by Qwen/DeepSeek-style models.
+    const unwrapped = trimmed
+      .replace(/^<tool_call>\s*/i, "")
+      .replace(/\s*<\/tool_call>$/i, "")
+      .trim();
+    if (!unwrapped) return;
+    if (looksLikeDslAction(unwrapped)) {
+      actions.push(parseDslLine(unwrapped));
       return;
     }
-    let rest = trimmed;
+    let rest = unwrapped;
     while (rest.length > 0) {
       const start = firstJsonStart(rest);
       if (start < 0) return;
@@ -655,6 +759,30 @@ export class ActionStreamParser {
       }
       return;
     }
-    if (isRecord(parsed) && "action" in parsed) actions.push(normalizeJsonAction(parsed));
+    if (isRecord(parsed)) {
+      if ("action" in parsed) {
+        actions.push(normalizeJsonAction(parsed));
+        return;
+      }
+      // Accept Qwen/DeepSeek text-emitted tool call envelopes:
+      // {"name":"desktop","arguments":{"steps":[...]}} or {"steps":[...]}
+      if (Array.isArray(parsed.steps)) {
+        for (const item of parsed.steps) {
+          if (isRecord(item) && "action" in item) actions.push(normalizeJsonAction(item));
+        }
+        return;
+      }
+      if (parsed.name === "desktop" && parsed.arguments !== undefined) {
+        const args =
+          typeof parsed.arguments === "string"
+            ? (JSON.parse(parsed.arguments) as unknown)
+            : parsed.arguments;
+        if (isRecord(args) && Array.isArray(args.steps)) {
+          for (const item of args.steps) {
+            if (isRecord(item) && "action" in item) actions.push(normalizeJsonAction(item));
+          }
+        }
+      }
+    }
   }
 }

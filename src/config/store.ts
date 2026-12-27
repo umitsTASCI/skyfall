@@ -69,7 +69,7 @@ function normalizeRawConfig(raw: unknown): unknown {
       ? PROVIDER_PRESETS[preset as keyof typeof PROVIDER_PRESETS]
       : null;
     const fallback: Partial<ProviderProfile> = presetDef
-      ? { ...presetDef }
+      ? { consentToSendFrames: false, ...presetDef }
       : {
           transport: defaultTransportFor(preset),
           baseUrl: "",

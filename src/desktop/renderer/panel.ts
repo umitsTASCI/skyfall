@@ -78,6 +78,7 @@ let lastOutcome: { label: string; detail?: string; tone: "ok" | "warn" | "danger
 let lastKillTs = 0;
 let lastSubmittedTask = "";
 let lastError = "";
+let lastLiveStep = "";
 let liveCaption = "";
 // Last written reply (final or streaming) from the live voice assistant.
 let liveReplyText = "";
@@ -226,8 +227,12 @@ function render(): void {
     line = "Onay bekleniyor — eylem askıda.";
     lineTone = "warn";
   } else if (busy) {
-    const task = state.agent.currentTask ?? lastSubmittedTask;
-    line = task ? `Çalışıyor: ${truncate(task, 96)}` : "Görev çalışıyor…";
+    if (lastLiveStep) {
+      line = lastLiveStep;
+    } else {
+      const task = state.agent.currentTask ?? lastSubmittedTask;
+      line = task ? `Çalışıyor: ${truncate(task, 96)}` : "Görev çalışıyor…";
+    }
     lineTone = "active";
   } else if (lastOutcome) {
     line = `${lastOutcome.label}${lastOutcome.detail ? ` · ${truncate(lastOutcome.detail, 110)}` : ""}`;
@@ -346,9 +351,11 @@ function render(): void {
   const backendLabel =
     state.config.voice.liveBackend === "gemini"
       ? "Gemini Live"
-      : state.config.voice.liveBackend === "local_whisper"
-        ? "Yerel Whisper"
-        : "Otomatik";
+      : state.config.voice.liveBackend === "openai_realtime"
+        ? "OpenAI Realtime"
+        : state.config.voice.liveBackend === "local_whisper"
+          ? "Yerel Whisper"
+          : "Otomatik";
   menuVoiceValue.textContent = !voice.enabled
     ? "Kapalı"
     : live.active
@@ -440,6 +447,7 @@ function handleAgentEvent(event: AgentEventView): void {
       lastSubmittedTask = event.task;
       lastOutcome = null;
       lastError = "";
+      lastLiveStep = "";
       pendingApproval = null;
       render();
       return;
@@ -468,6 +476,7 @@ function handleAgentEvent(event: AgentEventView): void {
       return;
     case "finished": {
       busy = false;
+      lastLiveStep = "";
       pendingApproval = null;
       approveButton.disabled = false;
       denyButton.disabled = false;
@@ -496,6 +505,32 @@ function handleAgentEvent(event: AgentEventView): void {
       const inner = event.event;
       if (inner.type === "error") {
         lastOutcome = { label: "Hata", detail: inner.message, tone: "danger" };
+        render();
+      } else if (inner.type === "action") {
+        const a = inner.record.action;
+        const labels: Record<string, string> = {
+          look: "Ekran okunuyor…",
+          zoom: "Bölgeye yakınlaşılıyor…",
+          move: "İşaretçi taşınıyor…",
+          click: "Tıklanıyor…",
+          double_click: "Çift tıklanıyor…",
+          triple_click: "Üçlü tıklanıyor…",
+          right_click: "Sağ tıklanıyor…",
+          middle_click: "Orta tıklanıyor…",
+          drag: "Sürükleniyor…",
+          scroll: "Kaydırılıyor…",
+          type: "Yazılıyor…",
+          press: "Tuşa basılıyor…",
+          hotkey: "Kısayol gönderiliyor…",
+          wait: "Bekleniyor…",
+          launch_app: "Uygulama açılıyor…",
+          open: "Açılıyor…",
+          run_shell: "Kabuk komutu çalışıyor…",
+          list_dir: "Klasör okunuyor…",
+          read_file: "Dosya okunuyor…",
+          done: "Tamamlanıyor…",
+        };
+        lastLiveStep = labels[a.action] ?? `Adım: ${a.action}`;
         render();
       }
       return;

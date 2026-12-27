@@ -192,7 +192,7 @@ test("capability probe reports streaming text, vision support and model listing"
   };
   assert.equal(textBody.model, "test-model");
   assert.equal(textBody.stream, true);
-  assert.equal(textBody.max_tokens, 128);
+  assert.equal(textBody.max_tokens, 512);
   assert.equal(textBody.messages.length, 2);
   assert.equal(textBody.messages[0]?.role, "system");
 

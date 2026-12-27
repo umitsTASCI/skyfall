@@ -201,9 +201,11 @@ const MODE_INFO: Record<AgentMode, { label: string; desc: string; confirm?: stri
 
 const ACTION_KINDS: ActionKind[] = [
   "look",
+  "zoom",
   "move",
   "click",
   "double_click",
+  "triple_click",
   "right_click",
   "middle_click",
   "drag",
@@ -221,15 +223,20 @@ const ACTION_KINDS: ActionKind[] = [
   "invoke",
   "set_value",
   "list_windows",
+  "run_shell",
+  "list_dir",
+  "read_file",
   "say",
   "done",
 ];
 
 const DEFAULT_RULES: Record<ActionKind, "allow" | "ask" | "deny"> = {
   look: "allow",
+  zoom: "allow",
   move: "allow",
   click: "allow",
   double_click: "allow",
+  triple_click: "allow",
   right_click: "allow",
   middle_click: "allow",
   drag: "allow",
@@ -247,6 +254,9 @@ const DEFAULT_RULES: Record<ActionKind, "allow" | "ask" | "deny"> = {
   invoke: "allow",
   set_value: "allow",
   list_windows: "allow",
+  run_shell: "ask",
+  list_dir: "ask",
+  read_file: "ask",
   say: "allow",
   done: "allow",
 };
@@ -290,6 +300,7 @@ let integrationBusy = false;
 let modelSearchQuery = "";
 let modelQueryProvider: string | null = null;
 let catalogRefreshing = false;
+let modelsFetchingFor: string | null = null;
 let settingsSearch = "";
 let settingsBuildAllLevels = false;
 let configTransferNotice: { text: string; tone: "ok" | "error" } | null = null;
@@ -2496,9 +2507,11 @@ const AUTHORITY_DECISION_LABELS: Record<AuthorityDecision, string> = {
 
 const AUTHORITY_KIND_LABELS: Record<ActionKind, string> = {
   look: "Ekranı ve hedefleri oku",
+  zoom: "Bölgeye yakınlaştır (zoom)",
   move: "İşaretçiyi taşı",
   click: "Sol tıkla",
   double_click: "Çift tıkla",
+  triple_click: "Üçlü tıkla",
   right_click: "Sağ tıkla",
   middle_click: "Orta tıkla",
   drag: "Sürükle",
@@ -2516,6 +2529,9 @@ const AUTHORITY_KIND_LABELS: Record<ActionKind, string> = {
   invoke: "Arayüz öğesini çalıştır",
   set_value: "Arayüz öğesine değer yaz",
   list_windows: "Pencereleri listele",
+  run_shell: "Kabuk komutu çalıştır (PowerShell)",
+  list_dir: "Klasör içeriğini listele",
+  read_file: "Dosya oku (salt okunur)",
   say: "Sesli yanıt oluştur",
   done: "Görevi bitir",
 };
@@ -2523,7 +2539,7 @@ const AUTHORITY_KIND_LABELS: Record<ActionKind, string> = {
 const AUTHORITY_RULE_GROUPS: Array<{ title: string; kinds: ActionKind[] }> = [
   {
     title: "FARE VE İŞARETÇİ",
-    kinds: ["move", "click", "double_click", "right_click", "middle_click", "drag", "scroll"],
+    kinds: ["move", "click", "double_click", "triple_click", "right_click", "middle_click", "drag", "scroll"],
   },
   { title: "KLAVYE", kinds: ["type", "press", "hotkey"] },
   {
@@ -2540,8 +2556,9 @@ const AUTHORITY_RULE_GROUPS: Array<{ title: string; kinds: ActionKind[] }> = [
       "set_value",
     ],
   },
-  { title: "EKRAN", kinds: ["look"] },
+  { title: "EKRAN", kinds: ["look", "zoom"] },
   { title: "DİĞER EYLEMLER", kinds: ["wait", "say", "done"] },
+  { title: "SİSTEM VE DOSYA", kinds: ["run_shell", "list_dir", "read_file"] },
 ];
 
 const AUTHORITY_DUCK_REASONS: Record<HostState["voice"]["duck"]["reason"], string> = {
@@ -3402,7 +3419,8 @@ function renderAuthority(force = false): void {
     ),
   );
 
-  // 9. Remaining control actions
+  // 9. System / file tools + remaining control actions
+  groups.push(ruleGroup("SİSTEM VE DOSYA", AUTHORITY_RULE_GROUPS[5]!.kinds));
   groups.push(ruleGroup("DİĞER EYLEMLER", AUTHORITY_RULE_GROUPS[4]!.kinds));
 
   // 10. Kill switch and helper
@@ -4127,7 +4145,7 @@ function buildProviderTab(panel: HTMLElement): void {
   if (!state) return;
   addIntro(
     panel,
-    "Sağlayıcılar OpenCode kurulumundan otomatik alınır: sağlayıcı seçin, API anahtarını girin, ardından yalnızca görüntü girdisini destekleyen modeli seçin. Bulut planlayıcı yalnızca metin durum ve görev alır; 45–60 FPS kare akışı asla bulut modele gönderilmez.",
+    "OpenAI, Anthropic, Google Gemini, OpenRouter, NVIDIA, Groq, DeepSeek, Ollama, LM Studio veya özel Base URL ile doğrudan çalışır (OpenCode isteğe bağlıdır). API anahtarınızı kaydedin ve 'Modelleri çek' ile görüntü destekli modelleri canlı olarak listeleyin.",
   );
 
   const catalog = state.catalog;
@@ -4670,7 +4688,15 @@ function buildProviderTab(panel: HTMLElement): void {
   panel.append(keyGroup);
 
   const modelGroup = h("section", "settings-group");
-  modelGroup.append(
+  const modelBar = h("div", "catalog-bar");
+  const modelBarText = h("div", "catalog-bar-text");
+  const modelsSourceLabel =
+    active.modelsSource === "fetched"
+      ? "canlı API"
+      : active.modelsSource === "catalog"
+        ? "katalog"
+        : "";
+  modelBarText.append(
     h(
       "div",
       "settings-group-title",
@@ -4678,7 +4704,52 @@ function buildProviderTab(panel: HTMLElement): void {
         ? `GÖRÜNTÜ DESTEKLİ MODELLER · ${discovered.models.length}`
         : "GÖRÜNTÜ DESTEKLİ MODELLER",
     ),
+    h(
+      "span",
+      "catalog-meta",
+      discovered
+        ? `${modelsSourceLabel ? `${modelsSourceLabel} · ` : ""}${discovered.models.length} model`
+        : "Doğrudan sağlayıcı API'sinden güncel modelleri çekin.",
+    ),
   );
+  const fetchingModels = modelsFetchingFor === active.id;
+  const fetchModelsButton = h(
+    "button",
+    "btn btn-sm catalog-refresh",
+    fetchingModels ? "Çekiliyor…" : "Modelleri çek",
+  );
+  fetchModelsButton.type = "button";
+  fetchModelsButton.id = "provider-fetch-models";
+  fetchModelsButton.disabled = fetchingModels;
+  fetchModelsButton.addEventListener("click", () => {
+    void (async () => {
+      modelsFetchingFor = active.id;
+      setSaveStatus(`${active.name} modelleri çekiliyor…`, null);
+      renderSettingsTab(true);
+      try {
+        const result = await skyfall.fetchProviderModels(active.id);
+        applyState(result.state);
+        if (!result.ok) {
+          setSaveStatus(result.error ?? "Modeller çekilemedi.", "error");
+        } else {
+          setSaveStatus(`${result.count} görüntü destekli model alındı.`, "ok");
+        }
+      } catch (error) {
+        setSaveStatus(
+          error instanceof Error ? error.message : "Modeller çekilemedi.",
+          "error",
+        );
+      } finally {
+        modelsFetchingFor = null;
+        renderSettingsTab(true);
+      }
+    })();
+  });
+  modelBar.append(modelBarText, fetchModelsButton);
+  modelGroup.append(modelBar);
+  if (active.fetchError) {
+    modelGroup.append(h("p", "tab-note integration-error", active.fetchError));
+  }
   if (!discovered) {
     if (active.preset === "custom") {
       modelGroup.append(
@@ -5083,6 +5154,10 @@ function buildVisionTab(panel: HTMLElement): void {
       level: "advanced",
       help: "Hedeflere e1, e2… kimlikleri atanır; tıklamalar taze karede yeniden doğrulanır.",
     }),
+    fToggle("Görsel hedef etiketleri (Set-of-Mark)", "vision.somOverlay", {
+      level: "advanced",
+      help: "Ekran görüntüsüne yüksek kontrastlı numara rozetleri çizerek modelin doğru düğmeyi seçmesini hızlandırır.",
+    }),
     fNumber("Azami hedef sayısı", "vision.somMaxTargets", { level: "expert", min: 1, max: 500, step: 1 }),
   ], { level: "advanced" });
   addGroup(panel, "YEREL METİN TANIMA", [
@@ -5379,17 +5454,18 @@ function buildVoiceTab(panel: HTMLElement): void {
     ),
   ]);
 
-  addGroup(panel, "GEMINI LIVE (BULUT SES)", [
+  addGroup(panel, "CANLI SES (GEMINI LIVE · OPENAI REALTIME)", [
     fSelect(
       "Canlı ses arka ucu",
       "voice.liveBackend",
       [
-        { value: "auto", label: "Otomatik — Gemini hazırsa bulut, değilse yerel Whisper" },
+        { value: "auto", label: "Otomatik — Gemini Live → OpenAI Realtime → Yerel Whisper" },
         { value: "local_whisper", label: "Yalnızca yerel Whisper — ses buluta gitmez" },
         { value: "gemini", label: "Gemini Live — bulut ses" },
+        { value: "openai_realtime", label: "OpenAI Realtime — bulut ses" },
       ],
       {
-        help: "Gemini Live yalnızca API anahtarı, 'Bulutla ses paylaş' izni ve Google/Gemini sağlayıcı izni birlikte açıkken çalışır. Gemini başlatılamazsa yerel Whisper'a düşülür; yerel seçili değilse oturum başlamaz. Ekran kareleri bu izinden ayrıdır ve yalnızca 'Bulutla kare paylaş' da açıksa gönderilir.",
+        help: "Bulut canlı ses yalnızca API anahtarı, 'Bulutla ses paylaş' ve ilgili sağlayıcı izni açıkken çalışır. Başlatılamazsa yerel Whisper'a düşülür. Ekran kareleri yalnızca 'Bulutla kare paylaş' da açıksa gönderilir.",
       },
     ),
     fText("Gemini Live modeli", "voice.geminiModel", {
@@ -5401,6 +5477,16 @@ function buildVoiceTab(panel: HTMLElement): void {
       level: "advanced",
       placeholder: "Zephyr",
       help: "Gemini Live seslendirme sesi (örn. Zephyr, Puck, Charon, Kore, Fenrir, Aoede).",
+    }),
+    fText("OpenAI Realtime modeli", "voice.openaiRealtimeModel", {
+      level: "advanced",
+      placeholder: "gpt-realtime",
+      help: "OpenAI Realtime oturumunda kullanılan model kimliği.",
+    }),
+    fText("OpenAI Realtime sesi", "voice.openaiRealtimeVoice", {
+      level: "advanced",
+      placeholder: "alloy",
+      help: "OpenAI Realtime seslendirme sesi (örn. alloy, ash, ballad, coral, echo, sage, shimmer, verse).",
     }),
   ]);
 

@@ -109,29 +109,30 @@ export function perceptionOptionsFromConfig(
   overrides: PerceptionOverrides = {},
 ): PerceptionOptions {
   const analyzeHz = clamp(config.vision.analyzeHz, 0.1, 30);
-  const base: PerceptionOptions = {
-    targetFps: clamp(Math.round(config.capture.targetFps), 1, 120),
-    frameBudgetMs: config.capture.frameBudgetMs,
-    diffThreshold: config.capture.diffThreshold,
-    ringBufferFrames: config.capture.ringBufferFrames,
-    analyzeHz,
-    somEnabled: config.vision.somEnabled,
-    somMaxTargets: config.vision.somMaxTargets,
-    scanMaxNodes: 350,
-    scanTimeoutMs: 1800,
-    ocrEnabled: config.vision.ocrEnabled && config.vision.ocrBackend !== "off",
-    ocrIntervalMs: Math.max(150, Math.round(1000 / analyzeHz)),
-    ocrTimeoutMs: 3500,
-    ocrWaitMs: 900,
-    staleOcrMs: Math.max(1000, Math.round(1500 / Math.max(0.1, analyzeHz))),
-    previewLongSide: DEFAULT_PREVIEW_LONG_SIDE,
-    firstFrameWaitMs: 800,
-    scanWaitMs: 800,
-    staleScanMs: Math.max(1000, Math.round(1000 / analyzeHz)),
-    updateIntervalMs: 250,
-    retryDelayMs: 120,
-    now: () => Date.now(),
-  };
+    const scanMaxNodes = 1200;
+    const base: PerceptionOptions = {
+      targetFps: clamp(Math.round(config.capture.targetFps), 1, 120),
+      frameBudgetMs: config.capture.frameBudgetMs,
+      diffThreshold: config.capture.diffThreshold,
+      ringBufferFrames: config.capture.ringBufferFrames,
+      analyzeHz,
+      somEnabled: config.vision.somEnabled,
+      somMaxTargets: config.vision.somMaxTargets,
+      scanMaxNodes,
+      scanTimeoutMs: 1200,
+      ocrEnabled: config.vision.ocrEnabled && config.vision.ocrBackend !== "off",
+      ocrIntervalMs: Math.max(150, Math.round(1000 / analyzeHz)),
+      ocrTimeoutMs: 3500,
+      ocrWaitMs: 350,
+      staleOcrMs: Math.max(1000, Math.round(1500 / Math.max(0.1, analyzeHz))),
+      previewLongSide: DEFAULT_PREVIEW_LONG_SIDE,
+      firstFrameWaitMs: 500,
+      scanWaitMs: 350,
+      staleScanMs: Math.max(800, Math.round(1000 / analyzeHz)),
+      updateIntervalMs: 250,
+      retryDelayMs: 120,
+      now: () => Date.now(),
+    };
   return { ...base, ...overrides };
 }
 
@@ -345,6 +346,28 @@ export class PerceptionWorker {
     return this.running;
   }
 
+  // Adjusts the capture loop cadence in-place without restarting DXGI or
+  // resetting the ring buffer, preview scale, or Set-of-Mark target tracker.
+  setTargetFps(fps: number): void {
+    const next = clamp(Math.round(fps), 1, 120);
+    if (this.options.targetFps === next) return;
+    this.options.targetFps = next;
+    this.nextFrameAt = this.options.now();
+    if (this.running && this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+      this.scheduleNext(this.runId, 0);
+    }
+  }
+
+  setScanWaitMs(waitMs: number): void {
+    this.options.scanWaitMs = clamp(Math.round(waitMs), 50, 2000);
+  }
+
+  setOcrWaitMs(waitMs: number): void {
+    this.options.ocrWaitMs = clamp(Math.round(waitMs), 0, 2000);
+  }
+
   start(): void {
     if (this.running) return;
     if (typeof this.source.capture !== "function") {
@@ -393,7 +416,10 @@ export class PerceptionWorker {
     // UIA target scan and local OCR are independent; refreshing both together
     // cuts the worst-case wait before a planner turn in half.
     if (options.fresh) {
-      await Promise.all([this.ensureFreshScan(runId), this.ensureFreshOcr(runId)]);
+      const tasks: Array<Promise<void>> = [this.ensureFreshScan(runId)];
+      if (this.options.ocrWaitMs > 0) tasks.push(this.ensureFreshOcr(runId));
+      else this.maybeStartScheduledOcr(runId);
+      await Promise.all(tasks);
     }
     if (!this.running || runId !== this.runId) return null;
     return this.world;
@@ -401,6 +427,10 @@ export class PerceptionWorker {
 
   latestFrame(): ReturnType<FrameRingBuffer["latest"]> {
     return this.ring.latest();
+  }
+
+  latestWorld(): WorldState | null {
+    return this.world;
   }
 
   getStats(): PerceptionStats {

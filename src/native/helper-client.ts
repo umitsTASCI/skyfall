@@ -126,6 +126,21 @@ export interface WindowControlResult {
   dryRun?: boolean;
 }
 
+export interface CaptureImageCrop {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface CaptureSomTarget {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface CaptureImageResult {
   mimeType: "image/jpeg";
   dataBase64: string;
@@ -133,6 +148,36 @@ export interface CaptureImageResult {
   height: number;
   backend?: string;
   fresh?: boolean;
+  crop?: CaptureImageCrop;
+}
+
+export interface ShellExecResult {
+  performed: boolean;
+  dryRun?: boolean;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+}
+
+export interface FsListEntry {
+  name: string;
+  isDir: boolean;
+  size: number;
+}
+
+export interface FsListResult {
+  path: string;
+  entries: FsListEntry[];
+  truncated?: boolean;
+  dryRun?: boolean;
+}
+
+export interface FsReadResult {
+  path: string;
+  content: string;
+  truncated?: boolean;
+  dryRun?: boolean;
 }
 
 export interface UiaActionResult {
@@ -576,8 +621,32 @@ export class NativeHelperClient {
     return this.request("launch_app", { name });
   }
 
-  async captureImage(options: { scale?: number; quality?: number } = {}): Promise<CaptureImageResult> {
+  async captureImage(
+    options: {
+      scale?: number;
+      quality?: number;
+      crop?: CaptureImageCrop;
+      somTargets?: CaptureSomTarget[];
+    } = {},
+  ): Promise<CaptureImageResult> {
     return this.request<CaptureImageResult>("capture_image", { ...options }, 5000);
+  }
+
+  async shellExec(command: string, timeoutMs = 15000): Promise<ShellExecResult> {
+    const safeTimeout = Math.max(500, Math.min(60000, Math.round(timeoutMs)));
+    return this.request<ShellExecResult>(
+      "shell_exec",
+      { command, timeoutMs: safeTimeout },
+      safeTimeout + 5000,
+    );
+  }
+
+  async listDir(path: string): Promise<FsListResult> {
+    return this.request<FsListResult>("fs_list", { path }, 10000);
+  }
+
+  async readFile(path: string, maxChars = 8192): Promise<FsReadResult> {
+    return this.request<FsReadResult>("fs_read", { path, maxChars }, 10000);
   }
 
   async windowControl(payload: {
@@ -613,7 +682,7 @@ export class NativeHelperClient {
   }
 
   async scanTargets(
-    options: { maxTargets?: number; maxNodes?: number; timeoutMs?: number } = {},
+    options: { maxTargets?: number; maxNodes?: number; maxMs?: number; timeoutMs?: number } = {},
   ): Promise<TargetScanResult> {
     const { timeoutMs, ...payload } = options;
     return this.request<TargetScanResult>("uia_targets", { ...payload }, timeoutMs ?? 4000);

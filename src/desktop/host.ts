@@ -21,7 +21,7 @@ import { VaultDecryptError, type SecretVault } from "../config/vault.ts";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { SafetyGate } from "../core/safety.ts";
-import { AgentSession, type ActionRecord } from "../core/session.ts";
+import { AgentSession, type ActionRecord, type CaptureFrameRequest } from "../core/session.ts";
 import {
   buildMemoryPromptContext,
   extractPreference,
@@ -57,6 +57,11 @@ import {
   type PointerRect,
 } from "../native/helper-client.ts";
 import { OpenAICompatibleProvider } from "../providers/openai-compatible.ts";
+import { AnthropicProvider } from "../providers/anthropic.ts";
+import {
+  fetchProviderModels as fetchLiveProviderModels,
+  type FetchedModel,
+} from "../providers/model-fetcher.ts";
 import {
   probeProviderCapabilities,
   type ProviderCapabilityResult,
@@ -128,10 +133,20 @@ import {
   type GeminiToolResponseInput,
 } from "../voice/gemini-live.ts";
 import { runGeminiActions, type GeminiActionRecord } from "../voice/gemini-actions.ts";
+import {
+  OPENAI_REALTIME_DEFAULT_MODEL,
+  OPENAI_REALTIME_DEFAULT_VOICE,
+  OpenAIRealtimeClient,
+  OpenAIRealtimeError,
+  parseOpenAIRealtimeSteps,
+  type OpenAIRealtimeIncoming,
+  type OpenAIRealtimeSocketFactory,
+} from "../voice/openai-realtime.ts";
 import type {
   AgentEventView,
   CatalogRefreshResult,
   ConfigUpdateResult,
+  FetchModelsResponse,
   GeminiVoiceSummary,
   HelperSummary,
   HostChannel,
@@ -141,6 +156,7 @@ import type {
   LiveAudioEvent,
   MemorySessionView,
   MemorySummary,
+  OpenAIRealtimeVoiceSummary,
   PerceptionSummary,
   ProviderSummary,
   RunAccepted,
@@ -236,6 +252,8 @@ export interface AgentHostVoiceFactories {
   createWhisper?: (options: WhisperFactoryOptions) => WhisperLike;
   /** Test seam for the Gemini Live WebSocket; omitted uses the global WebSocket. */
   geminiSocketFactory?: GeminiLiveSocketFactory;
+  /** Test seam for the OpenAI Realtime WebSocket; omitted uses the global WebSocket. */
+  openaiRealtimeSocketFactory?: OpenAIRealtimeSocketFactory;
 }
 
 // Desktop cursor overlay state. `active` means the OS cursor is hidden and
@@ -380,8 +398,20 @@ function defaultProviderFactory(
 ): PlannerProvider {
   const { id, profile, config, apiKey } = input;
   const stepTimeoutMs = Math.max(1000, config.agent.stepTimeoutMs);
-  const createDirect = (): PlannerProvider =>
-    new OpenAICompatibleProvider({
+  const createDirect = (): PlannerProvider => {
+    if (profile.preset === "anthropic" || id === "anthropic") {
+      return new AnthropicProvider({
+        id,
+        baseUrl: profile.baseUrl,
+        model: profile.model,
+        ...(apiKey === undefined ? {} : { apiKey }),
+        supportsVision: profile.vision,
+        temperature: profile.temperature,
+        maxTokens: profile.maxTokens,
+        timeoutMs: stepTimeoutMs,
+      });
+    }
+    return new OpenAICompatibleProvider({
       id,
       baseUrl: profile.baseUrl,
       model: profile.model,
@@ -391,6 +421,7 @@ function defaultProviderFactory(
       maxTokens: profile.maxTokens,
       timeoutMs: stepTimeoutMs,
     });
+  };
   const createGateway = (): PlannerProvider =>
     new GatewayPlannerProvider({
       id: gatewayProviderId(id, profile),
@@ -508,6 +539,9 @@ export class AgentHost {
   private readonly createCaptureFactory: (() => VoiceCaptureController | null) | null;
   private readonly createWhisper: (options: WhisperFactoryOptions) => WhisperLike;
   private readonly geminiSocketFactory: GeminiLiveSocketFactory | undefined;
+  private readonly openaiRealtimeSocketFactory: OpenAIRealtimeSocketFactory | undefined;
+  private readonly fetchedModels = new Map<string, FetchedModel[]>();
+  private readonly fetchedModelErrors = new Map<string, string>();
   private readonly hasCaptureFactory: boolean;
   private captureController: VoiceCaptureController | null = null;
   private whisperService: WhisperLike | null = null;
@@ -525,8 +559,18 @@ export class AgentHost {
   private livePartialBusy = false;
   private livePartialAbort: AbortController | null = null;
   private liveFinalAborts = new Set<AbortController>();
-  private liveBackend: "local" | "gemini" | null = null;
+  private liveBackend: "local" | "gemini" | "openai_realtime" | null = null;
   private geminiClient: GeminiLiveClient | null = null;
+  private openaiRealtimeClient: OpenAIRealtimeClient | null = null;
+  private openaiRealtimeError: string | undefined;
+  private openaiRealtimePlayback: "idle" | "pending" | "playing" = "idle";
+  private openaiRealtimePlaybackTimer: NodeJS.Timeout | null = null;
+  private openaiRealtimeHeard = "";
+  private openaiRealtimeTaskText = "";
+  private openaiRealtimeReply = "";
+  private openaiRealtimeSeenCalls = new Set<string>();
+  private openaiRealtimeToolQueue: Promise<void> = Promise.resolve();
+  private openaiRealtimeToolRun: { controller: AbortController } | null = null;
   private geminiResumptionHandle: string | undefined;
   private geminiHeard = "";
   private geminiHeardRecorded = false;
@@ -572,6 +616,7 @@ export class AgentHost {
   private perception: PerceptionWorker | null = null;
   private perceptionStats: PerceptionStats | null = null;
   private ocrEngine: OcrEngine | null = null;
+  private ocrEngineBackend: SkyfallConfig["vision"]["ocrBackend"] | null = null;
   private running = false;
   private currentTask: string | undefined;
   private currentAbort: AbortController | null = null;
@@ -643,6 +688,7 @@ export class AgentHost {
     this.createWhisper =
       options.voice?.createWhisper ?? ((whisperOptions) => new WhisperService(whisperOptions));
     this.geminiSocketFactory = options.voice?.geminiSocketFactory;
+    this.openaiRealtimeSocketFactory = options.voice?.openaiRealtimeSocketFactory;
 
     try {
       this.config = loadConfig(this.configPath);
@@ -701,7 +747,9 @@ export class AgentHost {
     const ducker = this.audioDucker;
     if (!ducker) return;
     const geminiSpeaking = this.liveActive && this.liveBackend === "gemini" && this.geminiPlayback !== "idle";
-    const speaking = this.pendingSpeaks > 0 || geminiSpeaking;
+    const openaiSpeaking =
+      this.liveActive && this.liveBackend === "openai_realtime" && this.openaiRealtimePlayback !== "idle";
+    const speaking = this.pendingSpeaks > 0 || geminiSpeaking || openaiSpeaking;
     const liveListening =
       this.liveActive &&
       !this.voiceMuted &&
@@ -715,6 +763,7 @@ export class AgentHost {
         this.livePhase === "thinking" ||
         this.running ||
         this.geminiToolRun !== null ||
+        this.openaiRealtimeToolRun !== null ||
         speaking);
     ducker.sync({
       listening: liveListening || legacyListening,
@@ -783,6 +832,9 @@ export class AgentHost {
   private persistConfig(previous: SkyfallConfig, next: SkyfallConfig): HostState {
     saveConfig(next, this.configPath);
     this.config = next;
+    if (previous.vision.ocrBackend !== next.vision.ocrBackend) {
+      this.disposeOcrEngine();
+    }
     this.invalidateChangedCapabilities(previous, next);
     this.syncVoiceOnConfigChange(previous, next);
     this.syncMemoryLimits();
@@ -888,6 +940,8 @@ export class AgentHost {
     }
     this.apiKeys.delete(providerId);
     this.capabilityResults.delete(providerId);
+    this.fetchedModels.delete(providerId);
+    this.fetchedModelErrors.delete(providerId);
     const state = this.buildState();
     this.emit("skyfall:state", state);
     return { ok: true, state };
@@ -1057,6 +1111,8 @@ export class AgentHost {
     }
     this.apiKeys.delete(providerId);
     this.capabilityResults.delete(providerId);
+    this.fetchedModels.delete(providerId);
+    this.fetchedModelErrors.delete(providerId);
     try {
       const state = this.persistConfig(previous, next);
       return { ok: true, state };
@@ -1564,6 +1620,12 @@ export class AgentHost {
   }
 
   private catalogModelBlocker(providerId: string, profile: ProviderProfile): RunBlocker | null {
+    const fetched = this.fetchedModels.get(providerId);
+    if (fetched && fetched.length > 0) {
+      // Directly fetched models are authoritative for this provider even when
+      // OpenCode's catalog is missing or stale.
+      return null;
+    }
     const discovered = this.findCatalogProvider(providerId, profile);
     if (!discovered) return null;
     if (!Array.isArray(discovered.models) || discovered.models.length === 0) {
@@ -1579,6 +1641,78 @@ export class AgentHost {
       };
     }
     return null;
+  }
+
+  async fetchProviderModels(providerId: unknown): Promise<FetchModelsResponse> {
+    const id = typeof providerId === "string" ? providerId.trim() : "";
+    if (!id || !Object.hasOwn(this.config.providers.profiles, id)) {
+      return {
+        ok: false,
+        providerId: id,
+        count: 0,
+        error: "Bilinmeyen sağlayıcı profili.",
+        state: this.buildState(),
+      };
+    }
+    await this.ensureVaultLoaded();
+    const profile = this.config.providers.profiles[id];
+    if (!profile) {
+      return {
+        ok: false,
+        providerId: id,
+        count: 0,
+        error: "Bilinmeyen sağlayıcı profili.",
+        state: this.buildState(),
+      };
+    }
+    const apiKey = this.apiKeys.get(id);
+    const effectiveProfile: ProviderProfile =
+      (id === "anthropic" || id === "google" || id === "ollama") && profile.preset !== id
+        ? { ...profile, preset: id }
+        : profile;
+    const result = await fetchLiveProviderModels({
+      providerId: id,
+      profile: effectiveProfile,
+      ...(apiKey === undefined ? {} : { apiKey }),
+      ...(this.capabilityFetchImpl === undefined ? {} : { fetchImpl: this.capabilityFetchImpl }),
+    });
+    if (this.disposed) {
+      return {
+        ok: false,
+        providerId: id,
+        count: 0,
+        error: "Host is disposed.",
+        state: this.buildState(),
+      };
+    }
+    if (!result.ok) {
+      const error = result.error ?? "Modeller alınamadı.";
+      this.fetchedModelErrors.set(id, error);
+      const state = this.buildState();
+      this.emit("skyfall:state", state);
+      return { ok: false, providerId: id, count: 0, error, state };
+    }
+    this.fetchedModels.set(id, result.models);
+    this.fetchedModelErrors.delete(id);
+    const currentProfile = this.config.providers.profiles[id];
+    if (currentProfile && !currentProfile.model.trim() && result.models.length > 0) {
+      const preferred = result.models.find((m) => m.visionVerified) ?? result.models[0]!;
+      const next = structuredClone(this.config);
+      const target = next.providers.profiles[id];
+      if (target) {
+        target.model = preferred.id;
+        target.vision = true;
+        try {
+          saveConfig(next, this.configPath);
+          this.config = next;
+        } catch {
+          // Non-fatal: still return the fetched models.
+        }
+      }
+    }
+    const state = this.buildState();
+    this.emit("skyfall:state", state);
+    return { ok: true, providerId: id, count: result.models.length, state };
   }
 
   private commitConfig(next: SkyfallConfig): ConfigUpdateResult {
@@ -1711,29 +1845,43 @@ export class AgentHost {
     }
     const profile = this.config.providers.profiles[providerId];
     if (!profile) return { ok: false, errors: ["Unknown provider profile."] };
-    const discovered = this.findCatalogProvider(providerId, profile);
-    if (discovered) {
-      if (!Array.isArray(discovered.models) || discovered.models.length === 0) {
-        return {
-          ok: false,
-          errors: ["Bu sağlayıcıda görüntü destekli model bulunmuyor."],
-        };
+    const fetched = this.fetchedModels.get(providerId);
+    if (fetched && fetched.length > 0) {
+      if (!fetched.some((model) => model.id === profile.model)) {
+        const preferred = fetched.find((model) => model.visionVerified) ?? fetched[0]!;
+        const next = structuredClone(this.config);
+        const nextProfile = next.providers.profiles[providerId];
+        if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
+        next.providers.active = providerId;
+        nextProfile.model = preferred.id;
+        nextProfile.vision = true;
+        return this.commitConfig(next);
       }
-      if (!discovered.models.some((model) => model.id === profile.model)) {
-        const firstModel = discovered.models[0];
-        if (!firstModel) {
+    } else {
+      const discovered = this.findCatalogProvider(providerId, profile);
+      if (discovered) {
+        if (!Array.isArray(discovered.models) || discovered.models.length === 0) {
           return {
             ok: false,
             errors: ["Bu sağlayıcıda görüntü destekli model bulunmuyor."],
           };
         }
-        const next = structuredClone(this.config);
-        const nextProfile = next.providers.profiles[providerId];
-        if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
-        next.providers.active = providerId;
-        nextProfile.model = firstModel.id;
-        nextProfile.vision = true;
-        return this.commitConfig(next);
+        if (!discovered.models.some((model) => model.id === profile.model)) {
+          const firstModel = discovered.models[0];
+          if (!firstModel) {
+            return {
+              ok: false,
+              errors: ["Bu sağlayıcıda görüntü destekli model bulunmuyor."],
+            };
+          }
+          const next = structuredClone(this.config);
+          const nextProfile = next.providers.profiles[providerId];
+          if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
+          next.providers.active = providerId;
+          nextProfile.model = firstModel.id;
+          nextProfile.vision = true;
+          return this.commitConfig(next);
+        }
       }
     }
     if (this.config.providers.active === providerId) {
@@ -1764,6 +1912,25 @@ export class AgentHost {
       const nextProfile = next.providers.profiles[providerId];
       if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
       nextProfile.model = id;
+      return this.commitConfig(next);
+    }
+    const fetched = this.fetchedModels.get(providerId);
+    if (fetched && fetched.length > 0) {
+      if (id.length > 200) return { ok: false, errors: ["Model adı çok uzun."] };
+      if (!fetched.some((model) => model.id === id)) {
+        return {
+          ok: false,
+          errors: ["Bu model çekilen görüntü destekli modeller arasında değil."],
+        };
+      }
+      if (profile.model === id && profile.vision === true) {
+        return { ok: true, state: this.buildState() };
+      }
+      const next = structuredClone(this.config);
+      const nextProfile = next.providers.profiles[providerId];
+      if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
+      nextProfile.model = id;
+      nextProfile.vision = true;
       return this.commitConfig(next);
     }
     const discovered = this.findCatalogProvider(providerId, profile);
@@ -2188,6 +2355,10 @@ export class AgentHost {
     // vision-capable AND every provider reachable through fallback for this
     // run (primary + eligible fallbacks) is allowed frame egress and vision.
     const framesAllowed = this.sessionFramesAllowed(providerId, config) && perception !== null;
+    if (framesAllowed && perception) {
+      // Do not block turn 1 on local OCR when live screenshots go to the vision model.
+      perception.setOcrWaitMs(0);
+    }
     const session = new AgentSession({
       provider: planner,
       executor,
@@ -2199,9 +2370,21 @@ export class AgentHost {
       signal: controller.signal,
       ...(framesAllowed
         ? {
-            captureFrame: async (): Promise<ProviderImage | null> => {
+            captureFrame: async (options?: CaptureFrameRequest): Promise<ProviderImage | null> => {
               if (!this.helper || this.perception !== perception || !perception) return null;
               try {
+                const quality = Math.round(
+                  Math.min(90, Math.max(35, config.capture.jpegQuality)),
+                );
+                if (options?.crop) {
+                  const cropped = await this.helper.captureImage({
+                    scale: 1,
+                    quality,
+                    crop: options.crop,
+                  });
+                  if (!cropped || cropped.mimeType !== "image/jpeg" || !cropped.dataBase64) return null;
+                  return { mimeType: cropped.mimeType, dataBase64: cropped.dataBase64 };
+                }
                 const latest = perception.latestFrame();
                 const previewScale = perception.getStats().previewScale;
                 let scale = 1;
@@ -2214,12 +2397,24 @@ export class AgentHost {
                     config.capture.maxHeight / Math.max(1, sourceHeight),
                   );
                 }
-                const quality = Math.round(
-                  Math.min(90, Math.max(35, config.capture.jpegQuality)),
-                );
+                let somTargets: Array<{ id: string; x: number; y: number; width: number; height: number }> | undefined;
+                if (config.vision.somEnabled && config.vision.somOverlay) {
+                  const world = perception.latestWorld();
+                  if (world && world.targets.length > 0) {
+                    const cap = Math.min(64, Math.max(1, config.vision.somMaxTargets));
+                    somTargets = world.targets.slice(0, cap).map((t) => ({
+                      id: t.id,
+                      x: t.x,
+                      y: t.y,
+                      width: t.width,
+                      height: t.height,
+                    }));
+                  }
+                }
                 const image = await this.helper.captureImage({
                   scale: Math.min(1, Math.max(0.05, scale)),
                   quality,
+                  ...(somTargets && somTargets.length > 0 ? { somTargets } : {}),
                 });
                 if (!image || image.mimeType !== "image/jpeg" || !image.dataBase64) return null;
                 return { mimeType: image.mimeType, dataBase64: image.dataBase64 };
@@ -2325,7 +2520,6 @@ export class AgentHost {
       })
       .finally(() => {
         perception?.stop();
-        this.disposeOcrEngine();
         if (this.perception === perception) {
           this.perceptionStats = perception?.getStats() ?? this.perceptionStats;
           this.perception = null;
@@ -2365,6 +2559,12 @@ export class AgentHost {
       takeoverDistancePx: mouse.takeoverDistancePx,
       wheelRestMs: mouse.wheelRestMs,
       isUserInputLocked: () => this.pointerLockActive,
+      onPressChange: (pressed) => {
+        this.cursorOverlayPressed = pressed;
+        if (this.cursorOverlayActive) {
+          this.emitCursorOverlay({ active: true, pressed });
+        }
+      },
     });
   }
 
@@ -2750,6 +2950,9 @@ export class AgentHost {
     if (!helper || typeof helper.pointerPressing !== "function") return;
     this.cursorOverlayTimer = setInterval(() => {
       if (token !== this.cursorOverlayToken || !this.cursorOverlayActive) return;
+      // While the mouse hook locks physical input, pointer.onPressChange is the
+      // authoritative source for the blue click ring flash.
+      if (this.pointerLockActive) return;
       if (this.cursorOverlayPolling) return;
       this.cursorOverlayPolling = true;
       void helper
@@ -2757,12 +2960,12 @@ export class AgentHost {
         .then((buttons) => {
           this.cursorOverlayPolling = false;
           if (token !== this.cursorOverlayToken || !this.cursorOverlayActive) return;
+          if (this.pointerLockActive) return;
           const pressed =
-            !this.pointerLockActive &&
-            (buttons?.any === true ||
-              buttons?.left === true ||
-              buttons?.right === true ||
-              buttons?.middle === true);
+            buttons?.any === true ||
+            buttons?.left === true ||
+            buttons?.right === true ||
+            buttons?.middle === true;
           if (pressed === this.cursorOverlayPressed) return;
           this.cursorOverlayPressed = pressed;
           this.emitCursorOverlay({ active: true, pressed });
@@ -2803,7 +3006,9 @@ export class AgentHost {
   cancel(): void {
     this.stopSpeakingInternal();
     this.stopGeminiPlayback(true);
+    this.stopOpenAIRealtimePlayback(true);
     if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    if (this.openaiRealtimeToolRun) this.openaiRealtimeToolRun.controller.abort();
     // Stopping must hand the mouse back immediately; Esc x2 does the same in
     // the helper before the host even sees the kill-switch event.
     this.pointerLockWanted = false;
@@ -2887,6 +3092,23 @@ export class AgentHost {
     const mode = this.config.voice.stt;
     if (this.listening || this.liveActive) return { ok: true };
     const desiredBackend = this.requestedLiveBackend();
+    if (desiredBackend === "openai_realtime") {
+      const blocker = this.openaiRealtimeStartBlocker();
+      if (blocker) {
+        this.sttError = blocker.message;
+        this.emitVoiceError("stt", blocker.code, blocker.message);
+        this.emitState();
+        return { ok: false, code: blocker.code, message: blocker.message };
+      }
+      if (!this.liveCaptureAvailable()) {
+        return {
+          ok: false,
+          code: "mic_unavailable",
+          message: "Mikrofon yakalama kullanılamıyor.",
+        };
+      }
+      return this.startLiveSession(source);
+    }
     if (desiredBackend === "gemini") {
       const blocker = this.geminiStartBlocker();
       if (blocker) {
@@ -3124,20 +3346,75 @@ export class AgentHost {
 
   /* ---------- Continuous live voice loop ---------- */
 
+  private resolveOpenAIKey(): string | undefined {
+    const direct = this.apiKeys.get("openai");
+    if (direct && direct.trim()) return direct.trim();
+    for (const [id, profile] of Object.entries(this.config.providers.profiles)) {
+      if (profile.preset === "openai") {
+        const key = this.apiKeys.get(id);
+        if (key && key.trim()) return key.trim();
+      }
+    }
+    return undefined;
+  }
+
+  private openaiRealtimePermitted(config: SkyfallConfig = this.config): boolean {
+    if (config.privacy.localOnly) return false;
+    if (!config.privacy.shareAudioWithCloud) return false;
+    return (
+      config.privacy.providerConsent.openai === true ||
+      config.privacy.providerConsent["openai-realtime"] === true
+    );
+  }
+
+  private openaiRealtimeCanRun(config: SkyfallConfig = this.config): boolean {
+    return this.openaiRealtimePermitted(config) && this.resolveOpenAIKey() !== undefined;
+  }
+
+  private openaiRealtimeStartBlocker(): { code: string; message: string } | null {
+    if (!this.openaiRealtimePermitted()) {
+      const message = this.config.privacy.localOnly
+        ? "Yalnızca yerel mod açıkken OpenAI Realtime kullanılamaz (Ayarlar → Gizlilik)."
+        : "OpenAI Realtime için bulut ses paylaşımı ve OpenAI izni gerekli (Ayarlar → Gizlilik).";
+      return { code: "openai_realtime_not_permitted", message };
+    }
+    if (this.resolveOpenAIKey() === undefined) {
+      return {
+        code: "openai_key_missing",
+        message: "OpenAI API anahtarı gerekli (Ayarlar → Sağlayıcılar).",
+      };
+    }
+    return null;
+  }
+
+  private openaiRealtimeFramesAllowed(config: SkyfallConfig = this.config): boolean {
+    return this.openaiRealtimePermitted(config) && config.privacy.shareFramesWithCloud === true;
+  }
+
+  private openaiRealtimeModelName(): string {
+    return this.config.voice.openaiRealtimeModel.trim() || OPENAI_REALTIME_DEFAULT_MODEL;
+  }
+
+  private openaiRealtimeVoiceName(): string {
+    return this.config.voice.openaiRealtimeVoice.trim() || OPENAI_REALTIME_DEFAULT_VOICE;
+  }
+
   private geminiCanRun(config: SkyfallConfig = this.config): boolean {
     return this.geminiPermitted(config) && this.resolveGeminiKey() !== undefined;
   }
 
-  // Which live backend a new session should use. Explicit "gemini" is returned
-  // even when blocked so startListening can report the exact missing setting.
-  private requestedLiveBackend(): "gemini" | "local" | null {
+  // Which live backend a new session should use. Explicit cloud backends are
+  // returned even when blocked so startListening can report the exact gap.
+  private requestedLiveBackend(): "gemini" | "openai_realtime" | "local" | null {
     const voice = this.config.voice;
     if (!voice.liveMode) return null;
     if (voice.liveBackend === "gemini") return "gemini";
+    if (voice.liveBackend === "openai_realtime") return "openai_realtime";
     if (voice.liveBackend === "local_whisper") {
       return voice.stt === "local_whisper" ? "local" : null;
     }
     if (this.geminiCanRun()) return "gemini";
+    if (this.openaiRealtimeCanRun()) return "openai_realtime";
     return voice.stt === "local_whisper" ? "local" : null;
   }
 
@@ -3187,16 +3464,30 @@ export class AgentHost {
       bargeIn: voice.bargeIn,
       effects: voice.effects,
     };
-    // Gemini consumes raw 16 kHz mono PCM; local Whisper keeps the exact WAV/VAD settings.
-    return this.liveBackend === "gemini" ? { ...base, streamAudio: true } : base;
+    // Cloud live APIs consume raw PCM; local Whisper keeps the exact WAV/VAD settings.
+    return this.liveBackend === "gemini" || this.liveBackend === "openai_realtime"
+      ? { ...base, streamAudio: true }
+      : base;
   }
 
   private startLiveSession(source: "hotkey" | "button"): VoiceActionResult {
     const token = ++this.liveSessionToken;
-    this.liveBackend = this.requestedLiveBackend() === "gemini" ? "gemini" : "local";
+    const desired = this.requestedLiveBackend();
+    this.liveBackend =
+      desired === "gemini"
+        ? "gemini"
+        : desired === "openai_realtime"
+          ? "openai_realtime"
+          : "local";
     this.closeGeminiClient();
+    this.closeOpenAIRealtimeClient();
     this.resetGeminiTurnState(true);
     this.geminiError = undefined;
+    this.openaiRealtimeError = undefined;
+    this.openaiRealtimeHeard = "";
+    this.openaiRealtimeTaskText = "";
+    this.openaiRealtimeReply = "";
+    this.openaiRealtimeSeenCalls.clear();
     this.liveActive = true;
     this.voiceMuted = false;
     this.livePartial = undefined;
@@ -3209,6 +3500,44 @@ export class AgentHost {
   }
 
   private async prepareLiveSession(token: number): Promise<void> {
+    if (this.liveBackend === "openai_realtime") {
+      try {
+        await this.prepareOpenAIRealtimeSession(token);
+        return;
+      } catch (error) {
+        if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+        const code =
+          error instanceof OpenAIRealtimeError
+            ? error.code
+            : error instanceof VoiceError
+              ? error.code
+              : "openai_realtime_failed";
+        const message =
+          error instanceof Error ? error.message : "OpenAI Realtime başlatılamadı.";
+        this.openaiRealtimeError = message;
+        this.sttError = message;
+        this.emitVoiceError("stt", code, message);
+        this.closeOpenAIRealtimeClient();
+        this.stopOpenAIRealtimePlayback(true);
+        this.resetCaptureForSetupRetry();
+        if (this.config.voice.stt === "local_whisper" && this.liveCaptureAvailable()) {
+          this.liveBackend = "local";
+          try {
+            await this.prepareLocalLiveSession(token);
+            if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+            this.sttError = undefined;
+            this.emitState();
+            return;
+          } catch (localError) {
+            if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+            this.handleLiveSetupFailure(localError);
+            return;
+          }
+        }
+        this.handleLiveSetupFailure(error, true);
+        return;
+      }
+    }
     if (this.liveBackend === "gemini") {
       try {
         await this.prepareGeminiLiveSession(token);
@@ -3319,6 +3648,356 @@ export class AgentHost {
       onClose: () => this.handleGeminiSocketClosed(token),
     };
     return new GeminiLiveClient(options);
+  }
+
+  private async prepareOpenAIRealtimeSession(token: number): Promise<void> {
+    const blocker = this.openaiRealtimeStartBlocker();
+    if (blocker) throw new OpenAIRealtimeError(blocker.code, blocker.message);
+    const apiKey = this.resolveOpenAIKey();
+    if (!apiKey) {
+      throw new OpenAIRealtimeError("openai_key_missing", "OpenAI API anahtarı gerekli.");
+    }
+    if (!this.hasCaptureFactory) {
+      throw new OpenAIRealtimeError("mic_unavailable", "Mikrofon yakalama kullanılamıyor.");
+    }
+    const client = new OpenAIRealtimeClient({
+      apiKey,
+      model: this.openaiRealtimeModelName(),
+      voice: this.openaiRealtimeVoiceName(),
+      systemInstruction: this.geminiSystemInstruction(),
+      silenceDurationMs: this.config.voice.silenceMs,
+      ...(this.openaiRealtimeSocketFactory === undefined
+        ? {}
+        : { socketFactory: this.openaiRealtimeSocketFactory }),
+      onMessage: (event) => this.handleOpenAIRealtimeEvent(token, event),
+      onError: (message, code) => {
+        if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+        if (this.liveBackend !== "openai_realtime") return;
+        this.openaiRealtimeError = message;
+        this.sttError = message;
+        this.emitVoiceError("stt", code, message);
+        this.stopLiveSession("rejected");
+      },
+      onClose: () => {
+        if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+        if (this.liveBackend !== "openai_realtime") return;
+        this.openaiRealtimeError = "OpenAI Realtime bağlantısı kapandı.";
+        this.stopLiveSession("stopped");
+      },
+    });
+    this.openaiRealtimeClient = client;
+    try {
+      await client.connect();
+    } catch (error) {
+      if (this.openaiRealtimeClient === client) this.openaiRealtimeClient = null;
+      try {
+        client.close();
+      } catch {
+        // Best effort close.
+      }
+      throw error;
+    }
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) {
+      try {
+        client.close();
+      } catch {
+        // Best effort.
+      }
+      if (this.openaiRealtimeClient === client) this.openaiRealtimeClient = null;
+      return;
+    }
+    if (this.liveBackend !== "openai_realtime") return;
+    const capture = this.captureController;
+    if (!capture) {
+      throw new OpenAIRealtimeError("mic_unavailable", "Mikrofon yakalama kullanılamıyor.");
+    }
+    const started = this.awaitCaptureStarted();
+    capture.start(this.captureSettings());
+    await started;
+    if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
+    this.setLivePhase("listening", token);
+  }
+
+  private closeOpenAIRealtimeClient(): void {
+    const client = this.openaiRealtimeClient;
+    this.openaiRealtimeClient = null;
+    if (!client) return;
+    try {
+      client.close();
+    } catch {
+      // Best effort close.
+    }
+  }
+
+  private clearOpenAIRealtimePlaybackTimer(): void {
+    if (this.openaiRealtimePlaybackTimer) {
+      clearTimeout(this.openaiRealtimePlaybackTimer);
+      this.openaiRealtimePlaybackTimer = null;
+    }
+  }
+
+  private stopOpenAIRealtimePlayback(sendStop = true): void {
+    this.clearOpenAIRealtimePlaybackTimer();
+    const wasActive = this.openaiRealtimePlayback !== "idle";
+    this.openaiRealtimePlayback = "idle";
+    if (sendStop && wasActive) this.emit("skyfall:live-audio", { kind: "stop" });
+    if (wasActive) this.notifyTtsSpeaking(false);
+  }
+
+  private handleOpenAIRealtimePlaybackEvent(playing: boolean): void {
+    if (this.disposed || !this.liveActive || this.liveBackend !== "openai_realtime") return;
+    const token = this.liveSessionToken;
+    if (playing) {
+      this.openaiRealtimePlayback = "playing";
+      this.clearOpenAIRealtimePlaybackTimer();
+      this.notifyTtsSpeaking(true);
+      if (!this.openaiRealtimeToolRun) this.setLivePhase("speaking", token);
+      return;
+    }
+    const wasActive = this.openaiRealtimePlayback !== "idle";
+    this.clearOpenAIRealtimePlaybackTimer();
+    this.openaiRealtimePlayback = "idle";
+    if (!wasActive) return;
+    this.notifyTtsSpeaking(false);
+    if (this.openaiRealtimeToolRun) this.setLivePhase("thinking", token);
+    else if (this.livePhase === "speaking" || this.livePhase === "thinking") {
+      this.setLivePhase("listening", token);
+    }
+  }
+
+  private handleOpenAIRealtimeEvent(token: number, event: OpenAIRealtimeIncoming): void {
+    if (
+      this.disposed ||
+      !this.liveActive ||
+      token !== this.liveSessionToken ||
+      this.liveBackend !== "openai_realtime"
+    ) {
+      return;
+    }
+    if (event.error) {
+      this.openaiRealtimeError = event.error;
+      this.emitVoiceError("stt", "openai_realtime_error", event.error);
+      this.emitState();
+    }
+    if (event.speechStarted) {
+      this.stopOpenAIRealtimePlayback(true);
+      if (this.openaiRealtimeToolRun) this.openaiRealtimeToolRun.controller.abort();
+      this.openaiRealtimeHeard = "";
+      this.setLivePhase("hearing", token);
+    }
+    if (event.inputTranscript) {
+      this.openaiRealtimeHeard += event.inputTranscript;
+      this.livePartial = clipGeminiText(this.openaiRealtimeHeard, 200);
+      this.emitAgent({
+        type: "voice",
+        event: { kind: "partial", text: this.livePartial },
+        at: this.now(),
+      });
+      this.emitState();
+    }
+    if (event.speechEnded && this.openaiRealtimeHeard.trim()) {
+      const text = this.openaiRealtimeHeard.trim();
+      this.openaiRealtimeTaskText = text;
+      this.openaiRealtimeHeard = "";
+      this.livePartial = undefined;
+      this.recordMemory("user", text);
+      this.emitAgent({
+        type: "voice",
+        event: { kind: "transcript", text, wake: false },
+        at: this.now(),
+      });
+      if (!this.openaiRealtimeToolRun) this.setLivePhase("thinking", token);
+    }
+    if (event.outputTranscript) {
+      this.openaiRealtimeReply += event.outputTranscript;
+      this.emitAgent({
+        type: "voice",
+        event: { kind: "reply_partial", text: this.openaiRealtimeReply },
+        at: this.now(),
+      });
+    }
+    if (event.audio.length > 0 && this.config.voice.speakReplies) {
+      if (this.openaiRealtimePlayback === "idle") {
+        this.openaiRealtimePlayback = "pending";
+        this.notifyTtsSpeaking(true);
+        if (!this.openaiRealtimeToolRun) this.setLivePhase("speaking", token);
+      }
+      this.clearOpenAIRealtimePlaybackTimer();
+      this.openaiRealtimePlaybackTimer = setTimeout(() => {
+        this.openaiRealtimePlaybackTimer = null;
+        if (this.liveBackend === "openai_realtime" && this.openaiRealtimePlayback !== "idle") {
+          this.openaiRealtimePlayback = "idle";
+          this.notifyTtsSpeaking(false);
+          if (this.livePhase === "speaking") this.setLivePhase("listening", token);
+        }
+      }, GEMINI_PLAYBACK_FALLBACK_MS);
+      this.openaiRealtimePlaybackTimer.unref?.();
+      for (const data of event.audio) {
+        this.emit("skyfall:live-audio", {
+          kind: "audio",
+          data,
+          mimeType: GEMINI_LIVE_OUTPUT_MIME,
+        });
+      }
+    }
+    if (event.toolCalls.length > 0) {
+      const fresh = event.toolCalls.filter((call) => {
+        if (!call.id || this.openaiRealtimeSeenCalls.has(call.id)) return false;
+        if (this.openaiRealtimeSeenCalls.size >= MAX_GEMINI_SEEN_CALLS) {
+          const oldest = this.openaiRealtimeSeenCalls.values().next().value;
+          if (typeof oldest === "string") this.openaiRealtimeSeenCalls.delete(oldest);
+        }
+        this.openaiRealtimeSeenCalls.add(call.id);
+        return true;
+      });
+      if (fresh.length > 0) {
+        this.openaiRealtimeToolQueue = this.openaiRealtimeToolQueue
+          .then(() => this.runOpenAIRealtimeToolBatch(token, fresh))
+          .catch(() => {});
+      }
+    }
+    if (event.turnComplete) {
+      const reply = this.openaiRealtimeReply.trim();
+      this.openaiRealtimeReply = "";
+      if (reply) {
+        this.recordMemory("assistant", reply);
+        this.emitAgent({ type: "voice", event: { kind: "reply", text: reply }, at: this.now() });
+      }
+      if (this.openaiRealtimePlayback === "idle" && !this.openaiRealtimeToolRun) {
+        this.setLivePhase("listening", token);
+      }
+    }
+  }
+
+  private async runOpenAIRealtimeToolBatch(
+    token: number,
+    calls: Array<{ id: string; name: string; args: unknown }>,
+  ): Promise<void> {
+    if (
+      this.disposed ||
+      !this.liveActive ||
+      token !== this.liveSessionToken ||
+      this.liveBackend !== "openai_realtime"
+    ) {
+      return;
+    }
+    const client = this.openaiRealtimeClient;
+    if (!client || !client.isReady) return;
+    if (this.running && !this.openaiRealtimeToolRun) {
+      for (const call of calls) {
+        client.sendToolOutput(call.id, "Şu anda başka bir görev çalışıyor; işlem yapılmadı.");
+      }
+      return;
+    }
+    const controller = new AbortController();
+    const run = { controller };
+    this.openaiRealtimeToolRun = run;
+    this.running = true;
+    this.syncAudioDuck();
+    const task = normalizeSpeechText(this.openaiRealtimeTaskText || "Sesli komut", 400) || "Sesli komut";
+    this.currentTask = task;
+    this.currentAbort = controller;
+    const mode = this.config.agent.mode;
+    const dryRun = mode === "dry_run" || mode === "guide";
+    const pointer = this.createPointer();
+    const executor = new NativeExecutor(this.helper ?? NO_HELPER, pointer ? { pointer } : {});
+    this.activePointer = pointer;
+    this.setLivePhase("thinking", token);
+    this.emitAgent({
+      type: "run_started",
+      task,
+      mode,
+      providerId: "openai-realtime",
+      model: this.openaiRealtimeModelName(),
+      at: this.now(),
+    });
+    this.emitState();
+    this.beginCursorOverlay(mode);
+    const lockReady = this.beginRunPointerLock(mode);
+    let executed = 0;
+    let turns = 0;
+    let blocked = false;
+    let failed = false;
+    let failureNote: string | undefined;
+    try {
+      const locked = lockReady ? await lockReady.catch(() => false) : true;
+      const lockFailed = !locked && !controller.signal.aborted;
+      if (lockFailed) {
+        failed = true;
+        failureNote = "Fare kilidi etkinleştirilemedi.";
+      }
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i]!;
+        const isLast = i === calls.length - 1;
+        if (lockFailed || controller.signal.aborted) {
+          client.sendToolOutput(call.id, lockFailed ? "Fare kilidi etkinleştirilemedi." : "İptal edildi.");
+          continue;
+        }
+        let actions: Action[];
+        try {
+          actions = parseOpenAIRealtimeSteps(call.args, 8);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : "Geçersiz çağrı.";
+          client.sendToolOutput(call.id, `Geçersiz çağrı: ${clipGeminiText(msg, 300)}`);
+          continue;
+        }
+        const result = await runGeminiActions(actions, {
+          safety: new SafetyGate(this.config.safety.rules),
+          executor,
+          task,
+          dryRun,
+          signal: controller.signal,
+          ...(this.helper
+            ? { probeSecureField: async () => (await this.helper!.probeSecureField()).secure === true }
+            : {}),
+          approve: (action) => this.requestApproval(action, controller.signal),
+        });
+        executed += result.executed;
+        turns += 1;
+        this.emitGeminiActionEvents(result.records);
+        if (result.status === "blocked") blocked = true;
+        else if (result.status === "failed") {
+          failed = true;
+          failureNote = clipGeminiText(result.output, 240);
+        }
+        let jpeg: string | null = null;
+        if (isLast && !controller.signal.aborted && this.openaiRealtimeFramesAllowed()) {
+          jpeg = await this.captureGeminiFrame();
+        }
+        client.sendToolOutput(call.id, result.output || "Executed", jpeg);
+      }
+    } finally {
+      this.endRunPointerLock();
+      const aborted = controller.signal.aborted;
+      const status: "done" | "blocked" | "failed" | "aborted" = aborted
+        ? "aborted"
+        : blocked
+          ? "blocked"
+          : failed
+            ? "failed"
+            : "done";
+      const error = aborted
+        ? "Aborted."
+        : blocked
+          ? "Action denied by safety policy or not approved."
+          : failureNote;
+      const at = this.now();
+      this.lastFinished = { status, executed, turns, ...(error ? { error } : {}), at };
+      this.emitAgent({ type: "finished", status, executed, turns, ...(error ? { error } : {}), at });
+      if (this.openaiRealtimeToolRun === run) {
+        this.openaiRealtimeToolRun = null;
+        if (this.currentAbort === controller) {
+          this.running = false;
+          this.currentTask = undefined;
+          this.currentAbort = null;
+          this.activePointer = null;
+          this.endCursorOverlay();
+        }
+        for (const pending of [...this.pendingApprovals.values()]) pending.cancel();
+        this.pendingApprovals.clear();
+        this.emitState();
+      }
+    }
   }
 
   private async prepareGeminiLiveSession(token: number): Promise<void> {
@@ -4240,11 +4919,20 @@ export class AgentHost {
     if (this.liveBackend === "gemini") {
       this.stopGeminiPlayback(true);
     }
-    // Keep the geminiToolRun reference so the batch's finally block still
-    // clears running/currentAbort and emits the terminal "finished" event.
+    if (this.liveBackend === "openai_realtime") {
+      this.stopOpenAIRealtimePlayback(true);
+    }
+    // Keep tool-run references so their finally blocks clear running/currentAbort
+    // and emit the terminal "finished" event.
     if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    if (this.openaiRealtimeToolRun) this.openaiRealtimeToolRun.controller.abort();
     this.closeGeminiClient();
+    this.closeOpenAIRealtimeClient();
     this.resetGeminiTurnState(true);
+    this.openaiRealtimeHeard = "";
+    this.openaiRealtimeTaskText = "";
+    this.openaiRealtimeReply = "";
+    this.openaiRealtimeSeenCalls.clear();
     this.liveBackend = null;
     this.liveActive = false;
     this.voiceMuted = false;
@@ -4311,6 +4999,11 @@ export class AgentHost {
       this.notifyTtsSpeaking(speaking);
       return;
     }
+    if (this.liveActive && this.liveBackend === "openai_realtime") {
+      const speaking = this.pendingSpeaks > 0 || this.openaiRealtimePlayback !== "idle";
+      this.notifyTtsSpeaking(speaking);
+      return;
+    }
     const speaking = this.pendingSpeaks > 0;
     this.notifyTtsSpeaking(speaking);
     if (!this.liveActive || this.disposed) return;
@@ -4324,7 +5017,7 @@ export class AgentHost {
   private onRunSettled(): void {
     this.syncAudioDuck();
     if (!this.liveActive || this.disposed) return;
-    if (this.liveBackend === "gemini") return;
+    if (this.liveBackend === "gemini" || this.liveBackend === "openai_realtime") return;
     if (this.pendingSpeaks > 0) {
       this.setLivePhase("speaking");
       return;
@@ -4367,20 +5060,32 @@ export class AgentHost {
     if (type === "playback") {
       if (this.liveActive && this.liveBackend === "gemini") {
         this.handleGeminiPlaybackEvent(event.playing === true);
+      } else if (this.liveActive && this.liveBackend === "openai_realtime") {
+        this.handleOpenAIRealtimePlaybackEvent(event.playing === true);
       }
       return;
     }
     if (type === "audio") {
       if (this.voiceMuted) return;
-      if (!this.liveActive || this.liveBackend !== "gemini" || this.livePhase === "starting") return;
-      const client = this.geminiClient;
+      if (!this.liveActive || this.livePhase === "starting") return;
       const data = event.pcmBase64;
-      if (!client || !client.isReady) return;
       if (typeof data !== "string" || data.length < 4 || data.length > 65536) return;
-      try {
-        client.sendAudio(data);
-      } catch {
-        // A dropped microphone frame must never break capture.
+      if (this.liveBackend === "gemini") {
+        const client = this.geminiClient;
+        if (!client || !client.isReady) return;
+        try {
+          client.sendAudio(data);
+        } catch {
+          // A dropped microphone frame must never break capture.
+        }
+      } else if (this.liveBackend === "openai_realtime") {
+        const client = this.openaiRealtimeClient;
+        if (!client || !client.isReady) return;
+        try {
+          client.sendAudio(data);
+        } catch {
+          // A dropped microphone frame must never break capture.
+        }
       }
       return;
     }
@@ -4404,6 +5109,16 @@ export class AgentHost {
         this.handleGeminiSpeechStarted(this.liveSessionToken);
         return;
       }
+      if (this.liveBackend === "openai_realtime") {
+        if (this.openaiRealtimePlayback !== "idle") {
+          this.openaiRealtimeClient?.cancelResponse();
+          this.stopOpenAIRealtimePlayback(true);
+        }
+        if (this.openaiRealtimeToolRun) this.openaiRealtimeToolRun.controller.abort();
+        this.emitAgent({ type: "voice", event: { kind: "barge_in" }, at: this.now() });
+        this.setLivePhase("hearing");
+        return;
+      }
       const voice = this.config.voice;
       if (!voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) return;
       if (voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) {
@@ -4419,7 +5134,14 @@ export class AgentHost {
     }
     if (type === "partial") {
       if (this.voiceMuted) return;
-      if (!this.liveActive || this.liveBackend === "gemini" || !this.config.voice.livePartials) return;
+      if (
+        !this.liveActive ||
+        this.liveBackend === "gemini" ||
+        this.liveBackend === "openai_realtime" ||
+        !this.config.voice.livePartials
+      ) {
+        return;
+      }
       if (this.livePhase !== "hearing" && this.livePhase !== "listening") return;
       if (this.livePendingFinals > 0 || this.livePartialBusy) return;
       const wav = decodeAudioPayload(event.wavBase64);
@@ -4429,7 +5151,9 @@ export class AgentHost {
     }
     if (type === "utterance") {
       if (this.voiceMuted) return;
-      if (!this.liveActive || this.liveBackend === "gemini") return;
+      if (!this.liveActive || this.liveBackend === "gemini" || this.liveBackend === "openai_realtime") {
+        return;
+      }
       if (this.livePhase === "starting" || this.livePhase === "off") return;
       if (!this.config.voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) return;
       const wav = decodeAudioPayload(event.wavBase64);
@@ -4817,14 +5541,27 @@ export class AgentHost {
         (prevVoice.geminiModel !== nextVoice.geminiModel ||
           prevVoice.geminiVoice !== nextVoice.geminiVoice ||
           privacyChanged);
-      const localUnsupported = backend !== "gemini" && nextVoice.stt !== "local_whisper";
+      const openaiPrivacyChanged =
+        previous.privacy.localOnly !== next.privacy.localOnly ||
+        previous.privacy.shareAudioWithCloud !== next.privacy.shareAudioWithCloud ||
+        previous.privacy.providerConsent.openai !== next.privacy.providerConsent.openai ||
+        previous.privacy.providerConsent["openai-realtime"] !==
+          next.privacy.providerConsent["openai-realtime"];
+      const openaiSettingsChanged =
+        backend === "openai_realtime" &&
+        (prevVoice.openaiRealtimeModel !== nextVoice.openaiRealtimeModel ||
+          prevVoice.openaiRealtimeVoice !== nextVoice.openaiRealtimeVoice ||
+          openaiPrivacyChanged);
+      const isCloudLive = backend === "gemini" || backend === "openai_realtime";
+      const localUnsupported = !isCloudLive && nextVoice.stt !== "local_whisper";
       const liveStopped =
         disabledNow ||
         !nextVoice.liveMode ||
         prevVoice.liveMode !== nextVoice.liveMode ||
         prevVoice.liveBackend !== nextVoice.liveBackend ||
-        (prevVoice.stt !== nextVoice.stt && backend !== "gemini") ||
+        (prevVoice.stt !== nextVoice.stt && !isCloudLive) ||
         geminiSettingsChanged ||
+        openaiSettingsChanged ||
         localUnsupported;
       if (liveStopped) {
         this.stopLiveSession(disabledNow ? "disabled" : "stopped");
@@ -4930,15 +5667,29 @@ export class AgentHost {
       this.hasCaptureFactory &&
       (voice.liveBackend === "gemini"
         ? this.geminiCanRun()
-        : voice.liveBackend === "local_whisper"
-          ? voice.stt === "local_whisper"
-          : voice.stt === "local_whisper" || this.geminiCanRun());
+        : voice.liveBackend === "openai_realtime"
+          ? this.openaiRealtimeCanRun()
+          : voice.liveBackend === "local_whisper"
+            ? voice.stt === "local_whisper"
+            : voice.stt === "local_whisper" || this.geminiCanRun() || this.openaiRealtimeCanRun());
     const geminiSpeaking =
       this.liveActive && this.liveBackend === "gemini" && this.geminiPlayback !== "idle";
+    const openaiSpeaking =
+      this.liveActive &&
+      this.liveBackend === "openai_realtime" &&
+      this.openaiRealtimePlayback !== "idle";
+    const openaiRealtime: OpenAIRealtimeVoiceSummary = {
+      keyConfigured: this.resolveOpenAIKey() !== undefined,
+      permitted: this.openaiRealtimePermitted(),
+      active: this.liveActive && this.liveBackend === "openai_realtime",
+      model: this.openaiRealtimeModelName(),
+      voice: this.openaiRealtimeVoiceName(),
+      ...(this.openaiRealtimeError === undefined ? {} : { error: this.openaiRealtimeError }),
+    };
     return {
       enabled: voice.enabled,
       listening: this.listening || this.liveActive,
-      speaking: this.pendingSpeaks > 0 || geminiSpeaking,
+      speaking: this.pendingSpeaks > 0 || geminiSpeaking || openaiSpeaking,
       hotkey: voice.hotkey,
       pushToTalk: voice.pushToTalk,
       wakeWord: voice.wakeWord,
@@ -4964,6 +5715,7 @@ export class AgentHost {
         model: this.geminiModelName(),
         ...(this.geminiError === undefined ? {} : { error: this.geminiError }),
       },
+      openaiRealtime,
       whisper: this.whisperSummary(),
       stt: {
         mode: voice.stt,
@@ -5046,18 +5798,26 @@ export class AgentHost {
     const helper = this.helper;
     const options = perceptionOptionsFromConfig(this.config, this.perceptionOverrides);
     let source: PerceptionSource = helper;
-    this.disposeOcrEngine();
     if (options.ocrEnabled) {
-      const engine = createOcrEngine(this.config.vision.ocrBackend);
-      if (engine) {
-        this.ocrEngine = engine;
-        const ocr = createOcrSource(helper, engine);
+      const backend = this.config.vision.ocrBackend;
+      if (!this.ocrEngine || this.ocrEngineBackend !== backend) {
+        this.disposeOcrEngine();
+        const engine = createOcrEngine(backend);
+        if (engine) {
+          this.ocrEngine = engine;
+          this.ocrEngineBackend = backend;
+        }
+      }
+      if (this.ocrEngine) {
+        const ocr = createOcrSource(helper, this.ocrEngine);
         source = {
           capture: (captureOptions) => helper.capture(captureOptions),
           scanTargets: (scanOptions) => helper.scanTargets(scanOptions),
           recognizeText: (request) => ocr.recognizeText(request),
         };
       }
+    } else if (this.ocrEngine) {
+      this.disposeOcrEngine();
     }
     const worker = new PerceptionWorker(source, options);
     worker.onUpdate((stats) => {
@@ -5071,6 +5831,7 @@ export class AgentHost {
     if (!this.ocrEngine) return;
     this.ocrEngine.dispose();
     this.ocrEngine = null;
+    this.ocrEngineBackend = null;
   }
 
   private requestApproval(action: Action, signal: AbortSignal): Promise<boolean> {
@@ -5179,7 +5940,9 @@ export class AgentHost {
     this.stopListeningSilently();
     this.stopSpeakingInternal();
     this.stopGeminiPlayback(true);
+    this.stopOpenAIRealtimePlayback(true);
     if (this.geminiToolRun) this.geminiToolRun.controller.abort();
+    if (this.openaiRealtimeToolRun) this.openaiRealtimeToolRun.controller.abort();
     this.cancelInternal();
     this.audioDucker?.panic();
     this.emit("skyfall:kill-switch", { ts });
@@ -5199,41 +5962,88 @@ export class AgentHost {
 
   private buildState(): HostState {
     const config = this.config;
+    const providerNames: Record<string, string> = {
+      "opencode-zen": "OpenCode Zen",
+      deepseek: "DeepSeek",
+      ollama: "Ollama (yerel)",
+      lmstudio: "LM Studio (yerel)",
+      google: "Google Gemini",
+      openai: "OpenAI",
+      anthropic: "Anthropic",
+      openrouter: "OpenRouter",
+      nvidia: "NVIDIA",
+      groq: "Groq",
+    };
+    const mergedCatalogProviders = [...this.catalog.providers];
     const providers: ProviderSummary[] = Object.entries(config.providers.profiles).map(
       ([id, profile]) => {
         const local = isLocalProfile(profile);
         const apiKeyConfigured = this.apiKeys.has(id);
         const capability = this.capabilityResults.get(id);
         const discovered = this.findCatalogProvider(id, profile);
-        const discoveredModels = discovered && Array.isArray(discovered.models) ? discovered.models : [];
+        const fetched = this.fetchedModels.get(id);
+        const fetchError = this.fetchedModelErrors.get(id);
+        const usingFetched = fetched !== undefined && fetched.length > 0;
+        if (usingFetched) {
+          const catalogId =
+            profile.preset === "opencode-zen" && !discovered ? "opencode" : (discovered?.id ?? id);
+          const mergedModels = fetched.map((m) => ({
+            id: m.id,
+            name: m.name,
+            free: m.free,
+          }));
+          const existingIdx = mergedCatalogProviders.findIndex((p) => p.id === catalogId);
+          const entry: DiscoveredProvider = {
+            id: catalogId,
+            name:
+              discovered?.name ??
+              providerNames[id] ??
+              providerNames[profile.preset] ??
+              id,
+            baseUrl: profile.baseUrl,
+            local,
+            gatewayOnly: false,
+            online: true,
+            totalModels: mergedModels.length,
+            models: mergedModels,
+          };
+          if (existingIdx >= 0) mergedCatalogProviders[existingIdx] = entry;
+          else mergedCatalogProviders.push(entry);
+        }
+        const discoveredModels = usingFetched
+          ? fetched
+          : discovered && Array.isArray(discovered.models)
+            ? discovered.models
+            : [];
         const blockers = getProviderBlockers(id, config, apiKeyConfigured);
         const modelBlocker = this.catalogModelBlocker(id, profile);
         if (modelBlocker) blockers.push(modelBlocker);
+        const modelsSource: "fetched" | "catalog" | undefined = usingFetched
+          ? "fetched"
+          : discovered
+            ? "catalog"
+            : undefined;
         return {
           id,
           name:
-            id === "opencode-zen"
-              ? "OpenCode Zen"
-              : discovered?.name ??
-                (id === "deepseek"
-                  ? "DeepSeek"
-                  : id === "ollama"
-                    ? "Ollama (yerel)"
-                    : id === "google" || profile.preset === "google"
-                      ? "Google Gemini"
-                      : id),
+            providerNames[id] ??
+            discovered?.name ??
+            providerNames[profile.preset] ??
+            id,
           preset: profile.preset,
           transport: profile.transport,
           model: profile.model,
           baseUrl: profile.baseUrl,
           local,
           vision: profile.vision,
-          discovered: discovered !== undefined,
-          online: discovered ? discovered.online : null,
+          discovered: discovered !== undefined || usingFetched,
+          online: usingFetched ? true : discovered ? discovered.online : null,
           imageModels: discoveredModels.length,
-          modelImageCapable: discovered
-            ? discoveredModels.some((model) => model.id === profile.model)
-            : null,
+          modelImageCapable: usingFetched
+            ? fetched.some((model) => model.id === profile.model)
+            : discovered
+              ? discovered.models.some((model) => model.id === profile.model)
+              : null,
           apiKeyConfigured,
           requiresKey: providerRequiresKey(profile, local),
           consentRequired: !local,
@@ -5241,6 +6051,8 @@ export class AgentHost {
           framesAllowed: canSendFramesToProvider(id, config),
           blockers,
           active: id === config.providers.active,
+          ...(modelsSource === undefined ? {} : { modelsSource }),
+          ...(fetchError === undefined ? {} : { fetchError }),
           ...(capability === undefined ? {} : { capability }),
         };
       },
@@ -5251,7 +6063,7 @@ export class AgentHost {
       configPath: this.configPath,
       config,
       providers,
-      catalog: this.catalog,
+      catalog: { ...this.catalog, providers: mergedCatalogProviders },
       helper: { ...this.helperInfo, pointerLocked: this.pointerLockActive },
       modes: AGENT_MODES,
       agent: {

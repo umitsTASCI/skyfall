@@ -34,7 +34,15 @@ export interface GeminiActionRunResult {
 }
 
 const MAX_FEEDBACK_CHARS = 6000;
-const SECURE_DENIED = new Set(["type", "press", "hotkey", "set_value", "clipboard_read", "clipboard_write"]);
+const SECURE_DENIED = new Set([
+  "type",
+  "press",
+  "hotkey",
+  "set_value",
+  "clipboard_read",
+  "clipboard_write",
+  "run_shell",
+]);
 
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
@@ -150,6 +158,7 @@ export async function runGeminiActions(
           break;
         case "click":
         case "double_click":
+        case "triple_click":
         case "right_click":
         case "middle_click":
         case "invoke":

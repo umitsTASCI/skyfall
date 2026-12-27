@@ -2,13 +2,28 @@ import type { AgentMode } from "../config/schema.ts";
 import {
   ActionParseError,
   ActionStreamParser,
+  parseActionLine,
   redactAction,
   type Action,
   type Point,
   type TargetRef,
 } from "../protocol/actions.ts";
-import { buildPlannerPrompt, type PlannerPromptContext } from "../providers/prompt.ts";
-import { ProviderError, type PlannerProvider, type ProviderImage } from "../providers/types.ts";
+import {
+  DESKTOP_TOOL_SPEC,
+  TOOL_SYSTEM_PROMPT,
+  buildPlannerPrompt,
+  buildToolTaskMessage,
+  buildWorldSummaryText,
+  type PlannerPromptContext,
+} from "../providers/prompt.ts";
+import {
+  ProviderError,
+  type PlannerProvider,
+  type ProviderImage,
+  type ProviderMessage,
+  type ProviderToolCall,
+  type ProviderTurnResult,
+} from "../providers/types.ts";
 import { planReflex } from "../reflex/reflex.ts";
 import type { ActionExecutor } from "./executor.ts";
 import { SafetyGate, type SafetyDecision } from "./safety.ts";
@@ -53,50 +68,56 @@ export interface SessionResult {
   source?: "provider" | "reflex";
 }
 
+export interface CaptureFrameRequest {
+  crop?: { x: number; y: number; w: number; h: number };
+}
+
 export interface SessionOptions {
   provider: PlannerProvider;
   executor: ActionExecutor;
   safetyGate?: SafetyGate;
   getWorld?: (options: { fresh: boolean }) => Promise<WorldState | null> | WorldState | null;
-  // Latest screen image for vision-capable providers. Called at most once per
-  // planner turn, never per capture frame, and only when policy allows egress.
-  captureFrame?: () => Promise<ProviderImage | null> | ProviderImage | null;
+  // Latest screen image for vision-capable providers. Optional `crop` produces
+  // a native-resolution close-up for `zoom` actions.
+  captureFrame?: (
+    options?: CaptureFrameRequest,
+  ) => Promise<ProviderImage | null> | ProviderImage | null;
   mode?: AgentMode;
   maxSteps?: number;
   maxTurns?: number;
   approve?: (action: Action) => Promise<boolean>;
-  // Re-checks the focused control right before typing, key presses, hotkeys
-  // or setting a field value so a password field focused mid-task blocks input.
   probeSecureField?: () => Promise<boolean> | boolean;
-  // Tries the deterministic local reflex fast path before any provider call.
   reflex?: boolean;
   onEvent?: (event: SessionEvent) => void;
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
-  // Local memory, persistent session transcript and pointer capability hints
-  // supplied by the host for the planner prompt.
   getContext?: () => PlannerPromptContext | null;
 }
+
+type ZoomRegion = { x: number; y: number; w: number; h: number };
 
 type Outcome =
   | { kind: "continue" }
   | { kind: "done"; message?: string }
   | { kind: "look" }
+  | { kind: "zoom"; region: ZoomRegion }
   | { kind: "halt"; status: SessionStatus; error?: string; message?: string };
 
 type TerminalOutcome = Exclude<Outcome, { kind: "continue" }>;
 
 const MAX_HISTORY = 40;
 const MAX_ACTION_FEEDBACK = 1800;
+const MAX_CONSECUTIVE_ERROR_TURNS = 4;
+const MAX_ZOOM_PER_SESSION = 6;
+
+const FATAL_ERROR_RE =
+  /(kill_switch|user.?takeover|pointer_cancelled|pointer did not follow|helper_not_running|helper_stopped|helper_exited|helper_missing|mouse lock)/i;
 
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 }
 
-// A vision-capable model can still reject image input at runtime (provider
-// screening outage, unsupported image, gateway quirk). Only auth/billing
-// rejections and malformed model output are never worth retrying text-only.
 function shouldRetryWithoutImages(error: unknown): boolean {
   if (error instanceof ActionParseError) return false;
   if (error instanceof ProviderError) {
@@ -105,11 +126,58 @@ function shouldRetryWithoutImages(error: unknown): boolean {
   return true;
 }
 
-// Records are already redacted before they reach history; never redact twice
-// or the placeholder length would change.
 function describeAction(action: Action, target: Point | null): string {
   const base = JSON.stringify(action);
   return target ? `${base} @(${Math.round(target.x)},${Math.round(target.y)})` : base;
+}
+
+function translateZoomPoint(point: Point, zoom: ZoomRegion): Point {
+  return {
+    x: Math.min(1000, Math.max(0, zoom.x + (point.x * zoom.w) / 1000)),
+    y: Math.min(1000, Math.max(0, zoom.y + (point.y * zoom.h) / 1000)),
+  };
+}
+
+function pruneOldImages(messages: ProviderMessage[]): void {
+  for (const msg of messages) {
+    if (msg.role === "user" && msg.images && msg.images.length > 0) {
+      delete msg.images;
+    }
+  }
+}
+
+function actionSignature(action: Action, target: Point | null): string {
+  const p = target ? `${Math.round(target.x)},${Math.round(target.y)}` : "";
+  const id =
+    "target" in action && typeof action.target === "object" && action.target !== null && "id" in action.target
+      ? String(action.target.id)
+      : "";
+  return `${action.action}:${p}:${id}`;
+}
+
+function parseToolCallSteps(call: ProviderToolCall): { actions: Action[]; error?: string } {
+  let parsed: unknown;
+  try {
+    parsed = call.argumentsJson ? JSON.parse(call.argumentsJson) : {};
+  } catch {
+    return { actions: [], error: `Invalid JSON arguments for tool ${call.name}.` };
+  }
+  const obj = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
+  if (!obj) return { actions: [], error: "Tool arguments must be a JSON object." };
+  const rawSteps = Array.isArray(obj.steps) ? obj.steps : "action" in obj ? [obj] : null;
+  if (!rawSteps || rawSteps.length === 0) {
+    return { actions: [], error: "desktop tool requires a non-empty steps array." };
+  }
+  const actions: Action[] = [];
+  for (const item of rawSteps.slice(0, 8)) {
+    try {
+      actions.push(parseActionLine(JSON.stringify(item)));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Invalid action step.";
+      return { actions, error: msg };
+    }
+  }
+  return { actions };
 }
 
 interface HandlerContext {
@@ -119,13 +187,10 @@ interface HandlerContext {
   getWorld: () => WorldState | null;
   setWorld: (world: WorldState | null) => void;
   observations: string[];
+  activeZoom: ZoomRegion | null;
+  recoverableErrors: boolean;
 }
 
-// Observe -> decide -> safety gate -> resolve target -> execute -> verify.
-// A provider response is streamed line by line; each completed action runs
-// before the next line is consumed. When a turn ends without `done` the session
-// automatically observes the result and calls the planner again with redacted
-// action history and observations until `done` or a budget limit.
 export class AgentSession {
   private readonly options: SessionOptions;
   private readonly safety: SafetyGate;
@@ -144,9 +209,7 @@ export class AgentSession {
     let stepCount = 0;
     const nextStep = () => ++stepCount;
 
-    // Deterministic local reflex path: handles direct single commands without
-    // any provider round-trip. Every action still goes through the same safety
-    // gate, approval flow, fresh target resolution and executor.
+    // 1. Deterministic local reflex fast path (zero LLM latency).
     if (this.options.reflex) {
       let reflexWorld: WorldState | null = null;
       if (this.options.getWorld) {
@@ -171,6 +234,8 @@ export class AgentSession {
             reflexWorld = world;
           },
           observations: [],
+          activeZoom: null,
+          recoverableErrors: false,
         };
         let outcome: TerminalOutcome | null = null;
         for (const action of plan.actions) {
@@ -192,7 +257,7 @@ export class AgentSession {
           return { status: "aborted", records, turns, error: "Aborted.", source: "reflex" };
         }
         if (outcome) {
-          if (outcome.kind === "done" || outcome.kind === "look") {
+          if (outcome.kind === "done" || outcome.kind === "look" || outcome.kind === "zoom") {
             this.emit({ type: "done", message: plan.message });
             return { status: "done", records, turns, message: plan.message, source: "reflex" };
           }
@@ -211,7 +276,6 @@ export class AgentSession {
       }
     }
 
-    const history: string[] = [];
     let promptContext: PlannerPromptContext | null = null;
     if (this.options.getContext) {
       try {
@@ -221,46 +285,388 @@ export class AgentSession {
       }
     }
 
-    // A runtime image rejection disables screenshots for the rest of this run
-    // so later turns keep working from text targets instead of failing again.
+    // 2. Native multi-turn tool-calling path (OpenAI-compatible & Anthropic).
+    if (typeof this.options.provider.turn === "function") {
+      return await this.runToolLoop(task, records, maxTurns, maxSteps, nextStep, promptContext);
+    }
+
+    // 3. Streaming JSONL/DSL fallback path (ScriptedProvider & GatewayPlannerProvider).
+    return await this.runStreamLoop(task, records, maxTurns, maxSteps, nextStep, promptContext);
+  }
+
+  private async captureWorldAndFrame(
+    attachFrames: boolean,
+    crop?: ZoomRegion,
+  ): Promise<{ world: WorldState | null; frame: ProviderImage | null }> {
+    const getWorld = this.options.getWorld;
+    const captureFrame = this.options.captureFrame;
+    const [world, frame] = await Promise.all([
+      getWorld
+        ? (async () => {
+            try {
+              return await getWorld({ fresh: true });
+            } catch {
+              return null;
+            }
+          })()
+        : Promise.resolve(null),
+      captureFrame && attachFrames
+        ? (async () => {
+            try {
+              return await captureFrame(crop ? { crop } : undefined);
+            } catch {
+              return null;
+            }
+          })()
+        : Promise.resolve(null),
+    ]);
+    return { world, frame };
+  }
+
+  private async runToolLoop(
+    task: string,
+    records: ActionRecord[],
+    maxTurns: number,
+    maxSteps: number,
+    nextStep: () => number,
+    promptContext: PlannerPromptContext | null,
+  ): Promise<SessionResult> {
+    const signal = this.options.signal;
+    const turnFn = this.options.provider.turn!.bind(this.options.provider);
+    const messages: ProviderMessage[] = [{ role: "system", content: TOOL_SYSTEM_PROMPT }];
     let attachFrames = true;
     let screenshotRejected = false;
+    let activeZoom: ZoomRegion | null = null;
+    let zoomCount = 0;
+    let consecutiveErrors = 0;
+    let lastSig = "";
+    let lastHash = "";
+    let repeatedCount = 0;
+    let turns = 0;
 
     for (let turn = 1; turn <= maxTurns; turn++) {
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
       turns = turn;
       this.emit({ type: "turn_started", turn });
 
-      // A fresh world snapshot and the latest frame are independent; fetch
-      // them together so the planner turn starts as soon as both are ready.
-      let currentWorld: WorldState | null = null;
-      let frame: ProviderImage | null = null;
-      {
-        const getWorld = this.options.getWorld;
-        const captureFrame = this.options.captureFrame;
-        const [world, captured] = await Promise.all([
-          getWorld
-            ? (async () => {
-                try {
-                  return await getWorld({ fresh: true });
-                } catch {
-                  return null;
-                }
-              })()
-            : Promise.resolve(null),
-          captureFrame && attachFrames
-            ? (async () => {
-                try {
-                  return await captureFrame();
-                } catch {
-                  return null;
-                }
-              })()
-            : Promise.resolve(null),
-        ]);
-        currentWorld = world;
-        frame = captured;
+      const { world, frame } = await this.captureWorldAndFrame(
+        attachFrames,
+        activeZoom ?? undefined,
+      );
+      if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
+
+      // Prune prior screenshots so only the single freshest image stays in context.
+      pruneOldImages(messages);
+      if (turn === 1) {
+        messages.push({
+          role: "user",
+          content: buildToolTaskMessage(
+            task,
+            world,
+            promptContext,
+            screenshotRejected ? { screenshotUnavailable: true } : null,
+          ),
+          ...(attachFrames && frame ? { images: [frame] } : {}),
+        });
+      } else {
+        const note = activeZoom
+          ? `Close-up of region (${activeZoom.x},${activeZoom.y},${activeZoom.w},${activeZoom.h}). Coordinates 0-1000 now map inside THIS close-up image. Send ONE action inside it, or call look to return to full screen.`
+          : `Updated screen state (turn ${turn}):\n${buildWorldSummaryText(
+              world,
+              screenshotRejected ? { screenshotUnavailable: true } : null,
+            )}`;
+        messages.push({
+          role: "user",
+          content: note,
+          ...(attachFrames && frame ? { images: [frame] } : {}),
+        });
       }
+
+      const callTurn = async (): Promise<{ result: ProviderTurnResult | null; error: unknown }> => {
+        try {
+          const result = await turnFn({
+            messages,
+            tools: [DESKTOP_TOOL_SPEC],
+            ...(signal ? { signal } : {}),
+          });
+          return { result, error: null };
+        } catch (error) {
+          return { result: null, error };
+        }
+      };
+
+      let attempt = await callTurn();
+      const canRetryNoImage =
+        attempt.error !== null &&
+        attachFrames &&
+        frame !== null &&
+        !signal?.aborted &&
+        shouldRetryWithoutImages(attempt.error);
+
+      if (canRetryNoImage) {
+        attachFrames = false;
+        screenshotRejected = true;
+        activeZoom = null;
+        this.emit({
+          type: "notice",
+          message:
+            "Sağlayıcı ekran görüntüsünü kabul etmedi; görev metin hedefleriyle sürdürülüyor. Görüntülü tam performans için Google Gemini / OpenAI / Anthropic / OpenRouter gibi çalışan bir görsel model seçin.",
+        });
+        pruneOldImages(messages);
+        const lastMsg = messages[messages.length - 1];
+        if (lastMsg && lastMsg.role === "user") {
+          lastMsg.content = `${lastMsg.content ?? ""}\n\nScreenshot: UNAVAILABLE (provider rejected image input). Rely on targets and screenText.`;
+        }
+        attempt = await callTurn();
+      }
+
+      if (attempt.error !== null) {
+        if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
+        const message =
+          attempt.error instanceof Error ? attempt.error.message : String(attempt.error);
+        this.emit({ type: "error", message });
+        return { status: "failed", records, turns, error: message };
+      }
+
+      if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
+      const reply = attempt.result!;
+      const recordsAtStart = records.length;
+      const observations: string[] = [];
+      const context: HandlerContext = {
+        task,
+        records,
+        nextStep,
+        getWorld: () => world,
+        setWorld: () => {},
+        observations,
+        activeZoom,
+        recoverableErrors: true,
+      };
+
+      let nextZoom: ZoomRegion | null = null;
+      let turnHadError = false;
+      let terminalOutcome: TerminalOutcome | null = null;
+
+      if (reply.toolCalls.length > 0) {
+        messages.push({
+          role: "assistant",
+          content: reply.text || null,
+          toolCalls: reply.toolCalls,
+        });
+
+        for (const call of reply.toolCalls) {
+          const parsed = parseToolCallSteps(call);
+          const feedbackLines: string[] = [];
+          if (parsed.error) {
+            turnHadError = true;
+            feedbackLines.push(`Tool error: ${parsed.error}`);
+          }
+          for (const action of parsed.actions) {
+            if (signal?.aborted) break;
+            if (records.length >= maxSteps) {
+              terminalOutcome = {
+                kind: "halt",
+                status: "max_steps",
+                error: `Action limit reached (${maxSteps}).`,
+              };
+              break;
+            }
+            const stepResult = await this.handleAction(action, context);
+            const lastRec = records[records.length - 1];
+            if (lastRec) {
+              const statusText = lastRec.executed ? "ok" : (lastRec.note ?? "failed");
+              if (!lastRec.executed && stepResult.kind === "continue") turnHadError = true;
+              feedbackLines.push(
+                `${describeAction(lastRec.action, lastRec.target ?? null)}: ${statusText}${
+                  lastRec.result ? ` -> ${clip(lastRec.result, 400)}` : ""
+                }`,
+              );
+              const sig = actionSignature(lastRec.action, lastRec.target ?? null);
+              const hash = world?.frameHash ?? "";
+              if (sig === lastSig && hash && hash === lastHash) {
+                repeatedCount++;
+              } else {
+                repeatedCount = 0;
+                lastSig = sig;
+                lastHash = hash;
+              }
+            }
+            if (stepResult.kind === "zoom") {
+              if (zoomCount < MAX_ZOOM_PER_SESSION) {
+                nextZoom = stepResult.region;
+                zoomCount++;
+                feedbackLines.push(
+                  `Zoom scheduled for region (${stepResult.region.x},${stepResult.region.y},${stepResult.region.w},${stepResult.region.h}).`,
+                );
+              } else {
+                feedbackLines.push("Zoom limit reached for this session; use full-screen coordinates.");
+              }
+              break;
+            }
+            if (stepResult.kind === "look") {
+              nextZoom = null;
+              break;
+            }
+            if (stepResult.kind !== "continue") {
+              terminalOutcome = stepResult;
+              break;
+            }
+          }
+          if (observations.length > 0) {
+            feedbackLines.push(...observations.map((obs) => clip(obs, MAX_ACTION_FEEDBACK)));
+            observations.length = 0;
+          }
+          if (repeatedCount >= 1) {
+            feedbackLines.push(
+              "WARNING: Screen did not change after repeating this action. Do NOT repeat it — try different coordinates, zoom, a keyboard shortcut, scrolling, or open a URL directly.",
+            );
+          }
+          messages.push({
+            role: "tool",
+            toolCallId: call.id,
+            name: call.name,
+            content: feedbackLines.join("\n") || "Executed.",
+          });
+          if (terminalOutcome) break;
+        }
+      } else if (reply.text && reply.text.trim()) {
+        // Text-only reply: try extracting JSON/DSL/<tool_call> actions first.
+        const parser = new ActionStreamParser();
+        let extracted: Action[] = [];
+        let parseFailed = false;
+        try {
+          extracted = [...parser.push(reply.text), ...parser.finish()];
+        } catch {
+          parseFailed = true;
+        }
+        messages.push({ role: "assistant", content: reply.text });
+
+        if (!parseFailed && extracted.length > 0) {
+          const feedbackLines: string[] = [];
+          for (const action of extracted) {
+            if (records.length >= maxSteps) {
+              terminalOutcome = {
+                kind: "halt",
+                status: "max_steps",
+                error: `Action limit reached (${maxSteps}).`,
+              };
+              break;
+            }
+            const stepResult = await this.handleAction(action, context);
+            const lastRec = records[records.length - 1];
+            if (lastRec) {
+              if (!lastRec.executed && stepResult.kind === "continue") turnHadError = true;
+              feedbackLines.push(
+                `${describeAction(lastRec.action, lastRec.target ?? null)}: ${
+                  lastRec.executed ? "ok" : (lastRec.note ?? "failed")
+                }${lastRec.result ? ` -> ${clip(lastRec.result, 400)}` : ""}`,
+              );
+            }
+            if (stepResult.kind === "zoom") {
+              if (zoomCount < MAX_ZOOM_PER_SESSION) {
+                nextZoom = stepResult.region;
+                zoomCount++;
+              }
+              break;
+            }
+            if (stepResult.kind === "look") {
+              nextZoom = null;
+              break;
+            }
+            if (stepResult.kind !== "continue") {
+              terminalOutcome = stepResult;
+              break;
+            }
+          }
+          if (observations.length > 0) feedbackLines.push(...observations.map((o) => clip(o, MAX_ACTION_FEEDBACK)));
+          if (feedbackLines.length > 0 && !terminalOutcome) {
+            messages.push({ role: "user", content: `Action results:\n${feedbackLines.join("\n")}` });
+          }
+        } else {
+          // Model answered directly in natural language without any tool call.
+          const finalText = reply.text.trim();
+          this.emit({ type: "done", message: finalText });
+          return { status: "done", records, turns, message: finalText };
+        }
+      } else {
+        return {
+          status: "incomplete",
+          records,
+          turns,
+          error: "Provider stream ended without done.",
+        };
+      }
+
+      if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
+
+      // Clear zoom after a non-zoom turn so the next observation is full screen.
+      activeZoom = nextZoom;
+
+      if (terminalOutcome?.kind === "done") {
+        this.emit({
+          type: "done",
+          ...(terminalOutcome.message === undefined ? {} : { message: terminalOutcome.message }),
+        });
+        return {
+          status: "done",
+          records,
+          turns,
+          ...(terminalOutcome.message === undefined ? {} : { message: terminalOutcome.message }),
+        };
+      }
+      if (terminalOutcome && terminalOutcome.kind === "halt") {
+        this.emit({ type: "error", message: terminalOutcome.error ?? terminalOutcome.status });
+        return {
+          status: terminalOutcome.status,
+          records,
+          turns,
+          ...(terminalOutcome.error === undefined ? {} : { error: terminalOutcome.error }),
+          ...(terminalOutcome.message === undefined ? {} : { message: terminalOutcome.message }),
+        };
+      }
+
+      const executedThisTurn = records.slice(recordsAtStart).some((r) => r.executed);
+      if (turnHadError && !executedThisTurn) {
+        consecutiveErrors++;
+        if (consecutiveErrors >= MAX_CONSECUTIVE_ERROR_TURNS) {
+          const msg = "Üst üste çok fazla başarısız adım oluştu; görev durduruldu.";
+          this.emit({ type: "error", message: msg });
+          return { status: "failed", records, turns, error: msg };
+        }
+      } else {
+        consecutiveErrors = 0;
+      }
+
+      if (turn === maxTurns) {
+        return { status: "incomplete", records, turns, error: "Turn limit reached." };
+      }
+    }
+
+    return { status: "incomplete", records, turns, error: "Turn limit reached." };
+  }
+
+  private async runStreamLoop(
+    task: string,
+    records: ActionRecord[],
+    maxTurns: number,
+    maxSteps: number,
+    nextStep: () => number,
+    promptContext: PlannerPromptContext | null,
+  ): Promise<SessionResult> {
+    const signal = this.options.signal;
+    const history: string[] = [];
+    let attachFrames = true;
+    let screenshotRejected = false;
+    let turns = 0;
+
+    for (let turn = 1; turn <= maxTurns; turn++) {
+      if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
+      turns = turn;
+      this.emit({ type: "turn_started", turn });
+
+      const captured = await this.captureWorldAndFrame(attachFrames);
+      let currentWorld = captured.world;
+      const frame = captured.frame;
       let prompt = buildPlannerPrompt(
         task,
         currentWorld,
@@ -288,11 +694,13 @@ export class AgentSession {
           currentWorld = world;
         },
         observations,
+        activeZoom: null,
+        recoverableErrors: false,
       };
 
       const handleActions = async (actions: Action[]): Promise<TerminalOutcome | null> => {
         for (const action of actions) {
-          if (stepCount >= maxSteps) {
+          if (records.length >= maxSteps) {
             return { kind: "halt", status: "max_steps", error: `Action limit reached (${maxSteps}).` };
           }
           const result = await this.handleAction(action, context);
@@ -338,10 +746,6 @@ export class AgentSession {
           !signal?.aborted &&
           shouldRetryWithoutImages(attempt.error);
         if (mayRetryWithoutImage) {
-          // Vision-capable endpoints can still reject images at runtime
-          // (screening outage, unsupported image, gateway quirk). Keep the
-          // task moving with text state (targets, OCR, active window) instead
-          // of failing the whole run on the screenshot.
           attachFrames = false;
           screenshotRejected = true;
           this.emit({
@@ -368,7 +772,6 @@ export class AgentSession {
 
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
 
-      // Feed the next turn with redacted actions, outcomes and observations.
       const turnRecords = records.slice(recordsAtStart);
       for (const record of turnRecords) {
         const shown = describeAction(record.action, record.target ?? null);
@@ -393,7 +796,7 @@ export class AgentSession {
           ...(outcome.message === undefined ? {} : { message: outcome.message }),
         };
       }
-      if (outcome?.kind === "look") {
+      if (outcome?.kind === "look" || outcome?.kind === "zoom") {
         if (turn === maxTurns) {
           return { status: "incomplete", records, turns, error: "Turn limit reached." };
         }
@@ -411,9 +814,6 @@ export class AgentSession {
         };
       }
 
-      // The provider stream ended without a terminal action. An empty response
-      // is reported as incomplete; otherwise the autonomous loop observes the
-      // result and asks the planner to continue, bounded by maxTurns.
       if (turnRecords.length === 0) {
         return {
           status: "incomplete",
@@ -446,12 +846,12 @@ export class AgentSession {
       (action.action === "type" ||
         action.action === "press" ||
         action.action === "hotkey" ||
-        action.action === "set_value")
+        action.action === "set_value" ||
+        action.action === "run_shell")
     ) {
       try {
         if ((await this.options.probeSecureField()) === true) secureField = true;
       } catch {
-        // Fail closed for input-injecting modes; dry-run never touches the desktop.
         if (!this.dryRun) secureField = true;
       }
     }
@@ -510,6 +910,13 @@ export class AgentSession {
       return { kind: "look" };
     }
 
+    if (action.action === "zoom") {
+      record.executed = true;
+      context.records.push(record);
+      this.emit({ type: "action", record });
+      return { kind: "zoom", region: { x: action.x, y: action.y, w: action.w, h: action.h } };
+    }
+
     if (action.action === "done") {
       record.executed = true;
       context.records.push(record);
@@ -522,8 +929,6 @@ export class AgentSession {
 
     let target: Point | null = null;
     let execAction: Action = action;
-    // One fresh observation per action even when several refs (drag from/to)
-    // must be revalidated.
     let freshWorld: WorldState | null | undefined;
     const fetchFreshWorld = async (): Promise<WorldState | null> => {
       if (!this.options.getWorld) return null;
@@ -541,18 +946,20 @@ export class AgentSession {
     };
     const resolveRef = async (ref: TargetRef): Promise<Point> => {
       if ("id" in ref) {
-        // Target ids must be revalidated against a fresh frame before use.
         const fresh = await fetchFreshWorld();
         return resolveTarget(ref, fresh);
       }
-      return resolveTarget(ref, context.getWorld());
+      const raw = resolveTarget(ref, context.getWorld());
+      return context.activeZoom ? translateZoomPoint(raw, context.activeZoom) : raw;
     };
     try {
       if (action.action === "move") {
-        target = { x: action.x, y: action.y };
+        const pt = { x: action.x, y: action.y };
+        target = context.activeZoom ? translateZoomPoint(pt, context.activeZoom) : pt;
       } else if (
         action.action === "click" ||
         action.action === "double_click" ||
+        action.action === "triple_click" ||
         action.action === "right_click" ||
         action.action === "middle_click" ||
         action.action === "invoke" ||
@@ -569,13 +976,16 @@ export class AgentSession {
           ...(action.durationMs === undefined ? {} : { durationMs: action.durationMs }),
         };
       } else if (action.action === "scroll" && action.at) {
-        target = action.at;
+        target = context.activeZoom ? translateZoomPoint(action.at, context.activeZoom) : action.at;
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Target resolution failed.";
       record.note = message;
       context.records.push(record);
       this.emit({ type: "error", message });
+      if (context.recoverableErrors && !FATAL_ERROR_RE.test(message)) {
+        return { kind: "continue" };
+      }
       return { kind: "halt", status: "failed", error: message };
     }
 
@@ -592,6 +1002,9 @@ export class AgentSession {
       record.note = message;
       context.records.push(record);
       this.emit({ type: "error", message });
+      if (context.recoverableErrors && !FATAL_ERROR_RE.test(message)) {
+        return { kind: "continue" };
+      }
       return { kind: "halt", status: "failed", error: message };
     }
 

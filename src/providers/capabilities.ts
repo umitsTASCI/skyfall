@@ -206,9 +206,9 @@ export async function probeProviderCapabilities(
       ...(apiKey === undefined ? {} : { apiKey }),
       supportsVision: profile.vision,
       temperature: 0,
-      // Reasoning-capable models can spend part of the budget before the
-      // final answer; 128 tokens avoids a false negative while staying tiny.
-      maxTokens: 128,
+      // Reasoning-capable models can spend several hundred tokens before the
+      // final answer; 512 tokens avoids false negatives on probes.
+      maxTokens: 512,
       fetchImpl,
       timeoutMs: remaining(),
     });
