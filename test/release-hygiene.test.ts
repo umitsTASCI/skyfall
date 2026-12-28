@@ -31,9 +31,21 @@ test("installer script enforces transactional staging, rollback, hygiene gate an
   assert.match(installPs1, /vault\\\.bin/);
   assert.match(installPs1, /memory\\\.bin/);
   assert.match(installPs1, /userDataUntouched=true/);
+  assert.match(installPs1, /DesktopDir/);
+  assert.match(installPs1, /desktopShortcut=/);
+  assert.match(installPs1, /Skyfall\.lnk/);
 
   const setupPs1 = readFileSync(join(ROOT, "scripts", "setup-windows.ps1"), "utf8");
   assert.match(setupPs1, /Skyfall\.Helper/);
+  assert.match(setupPs1, /DesktopDir/);
+
+  const uninstallPs1 = readFileSync(join(ROOT, "scripts", "uninstall-windows.ps1"), "utf8");
+  assert.match(uninstallPs1, /DesktopDir/);
+
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  assert.match(readme, /npm run setup/);
+  assert.match(readme, /Desktop/);
+  assert.match(readme, /Start Menu/);
 });
 
 test("uninstall: isSafeSkyfallTargetPath rejects symlinks/junctions when present", () => {

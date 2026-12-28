@@ -165,8 +165,10 @@ test("uninstall: live sandbox removes targets, self-deletes script, and refuses 
       localAppDataDir: join(root, "lad"),
       appDataDir: join(root, "ad"),
       userProfileDir: join(root, "up"),
+      publicDir: join(root, "pub"),
     });
-    assert.equal(resolved.shortcuts.length, 3);
+    assert.equal(resolved.shortcuts.length, 4);
+    assert.ok(resolved.shortcuts.includes(join(root, "pub", "Desktop", "Skyfall.lnk")));
     assert.equal(resolved.registryRunValue, "Skyfall");
   } finally {
     rmSync(root, { recursive: true, force: true });

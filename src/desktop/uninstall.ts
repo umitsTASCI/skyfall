@@ -15,6 +15,7 @@ export interface ResolveUninstallOptions {
   localAppDataDir?: string;
   appDataDir?: string;
   userProfileDir?: string;
+  publicDir?: string;
 }
 
 export interface BuildUninstallScriptOptions {
@@ -62,6 +63,7 @@ export function resolveUninstallTargets(options: ResolveUninstallOptions = {}): 
   const localAppData = options.localAppDataDir ?? (process.env.LOCALAPPDATA || "");
   const appData = options.appDataDir ?? (process.env.APPDATA || "");
   const userProfile = options.userProfileDir ?? (process.env.USERPROFILE || "");
+  const publicDir = options.publicDir ?? (process.env.PUBLIC || "C:\\Users\\Public");
 
   const installDir = options.installDir ?? join(programFiles, "Skyfall");
   const localDataDir = localAppData ? join(localAppData, "Skyfall") : "";
@@ -76,6 +78,9 @@ export function resolveUninstallTargets(options: ResolveUninstallOptions = {}): 
   if (userProfile) {
     shortcuts.push(join(userProfile, "Desktop", "Skyfall.lnk"));
   }
+  if (publicDir) {
+    shortcuts.push(join(publicDir, "Desktop", "Skyfall.lnk"));
+  }
 
   return {
     installDir,
@@ -88,8 +93,12 @@ export function resolveUninstallTargets(options: ResolveUninstallOptions = {}): 
 
 export function needsElevationForUninstall(targets: UninstallTargets): boolean {
   if (targets.installDir && existsSync(targets.installDir)) return true;
-  const allUsersShortcut = targets.shortcuts[0];
-  if (allUsersShortcut && existsSync(allUsersShortcut)) return true;
+  // Index 0 is the all-users Start Menu shortcut and the last entry is the
+  // Public Desktop shortcut created by install-windows.ps1.
+  const allUsersShortcuts = [targets.shortcuts[0], targets.shortcuts[targets.shortcuts.length - 1]].filter(
+    (s): s is string => typeof s === "string" && s.trim().length > 0,
+  );
+  if (allUsersShortcuts.some((s) => existsSync(s))) return true;
   return false;
 }
 

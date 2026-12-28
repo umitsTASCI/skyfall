@@ -2,7 +2,7 @@
 #   - npm install when dependencies are missing
 #   - native helper + app builds
 #   - copies the Electron runtime, app and native helper to C:\Program Files\Skyfall
-#   - refreshes the all-users Start Menu shortcut (Skyfall.lnk) and app icon
+#   - creates Skyfall shortcuts in the all-users Start Menu and on the Desktop
 # Runs from a normal PowerShell (asks for UAC once) or an elevated one. Every
 # run overwrites the installed copy in place; nothing is deleted.
 [CmdletBinding()]
@@ -10,12 +10,17 @@ param(
   [string]$SourceRoot = '',
   [string]$InstallDir = (Join-Path $env:ProgramFiles 'Skyfall'),
   [string]$StartMenuDir = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
+  [string]$DesktopDir = '',
   [string]$LogPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $SourceRoot) { $SourceRoot = Split-Path -Parent $PSScriptRoot }
 $SourceRoot = (Resolve-Path -LiteralPath $SourceRoot).Path
+if (-not $DesktopDir) {
+  $DesktopDir = [Environment]::GetFolderPath('CommonDesktopDirectory')
+  if (-not $DesktopDir) { $DesktopDir = Join-Path $env:PUBLIC 'Desktop' }
+}
 
 function Quote-Arg([string]$value) {
   if ($value -match '[\s"]') { return '"' + ($value -replace '"', '\"') + '"' }
@@ -31,7 +36,8 @@ if (-not $isAdmin) {
   $argLine = @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-Arg $PSCommandPath),
     '-SourceRoot', (Quote-Arg $SourceRoot), '-InstallDir', (Quote-Arg $InstallDir),
-    '-StartMenuDir', (Quote-Arg $StartMenuDir), '-LogPath', (Quote-Arg $LogPath)
+    '-StartMenuDir', (Quote-Arg $StartMenuDir), '-DesktopDir', (Quote-Arg $DesktopDir),
+    '-LogPath', (Quote-Arg $LogPath)
   ) -join ' '
   try {
     # Wait only for the elevated PowerShell itself: `Start-Process -Wait` would
@@ -65,7 +71,7 @@ function Invoke-Native([string]$title, [string]$file, [string[]]$arguments) {
 }
 
 try {
-  Write-Log "SKYFALL_SETUP source=$SourceRoot install=$InstallDir shortcut=$StartMenuDir"
+  Write-Log "SKYFALL_SETUP source=$SourceRoot install=$InstallDir shortcut=$StartMenuDir desktop=$DesktopDir"
   $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
 
   # Only block when the installation being updated has Skyfall or its native
@@ -87,12 +93,12 @@ try {
   Invoke-Native 'Build app' $npm @('run', 'build')
 
   $installScript = Join-Path $PSScriptRoot 'install-windows.ps1'
-  Invoke-Native 'Install to Program Files and Start Menu' 'powershell.exe' @(
+  Invoke-Native 'Install to Program Files, Desktop and Start Menu' 'powershell.exe' @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installScript,
-    '-SourceRoot', $SourceRoot, '-InstallDir', $InstallDir, '-StartMenuDir', $StartMenuDir
+    '-SourceRoot', $SourceRoot, '-InstallDir', $InstallDir, '-StartMenuDir', $StartMenuDir, '-DesktopDir', $DesktopDir
   )
 
-  Write-Log "SKYFALL_SETUP_OK install=$InstallDir exe=$(Join-Path $InstallDir 'Skyfall.exe') shortcut=$(Join-Path $StartMenuDir 'Skyfall.lnk')"
+  Write-Log "SKYFALL_SETUP_OK install=$InstallDir exe=$(Join-Path $InstallDir 'Skyfall.exe') shortcut=$(Join-Path $StartMenuDir 'Skyfall.lnk') desktopShortcut=$(Join-Path $DesktopDir 'Skyfall.lnk')"
   exit 0
 } catch {
   Write-Log "SKYFALL_SETUP_FAIL $($_.Exception.Message)"

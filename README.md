@@ -201,21 +201,23 @@ Every irreversible action passes the local safety gate first, and **Esc ×2** st
 - [Node.js](https://nodejs.org/) **22.13+**
 - [.NET SDK 10](https://dotnet.microsoft.com/download) (to build the native Windows helper)
 
-### Install & run
+### Install (Desktop + Start Menu shortcuts)
 
 ```powershell
 git clone https://github.com/umitsTASCI/skyfall.git
 cd skyfall
 npm install
+npm run setup
+```
+
+`npm run setup` builds the native helper and the app, installs Skyfall to `C:\Program Files\Skyfall`, and creates **Skyfall shortcuts on your Desktop and in the Start Menu** (it asks for Administrator/UAC approval once). Launch Skyfall from either shortcut when setup finishes.
+
+To run directly from source without installing or creating shortcuts:
+
+```powershell
 npm run build
 npm run build:helper
 npm run start
-```
-
-Or run the guided Windows setup script once:
-
-```powershell
-npm run setup
 ```
 
 On first launch the onboarding wizard walks you through provider, voice, privacy and safety. Prefer to keep everything local? Choose Ollama or LM Studio, or leave **Local-only** enabled and try **Dry run** mode first.
@@ -233,15 +235,15 @@ On first launch the onboarding wizard walks you through provider, voice, privacy
 
 | Command | Description |
 |---|---|
-| `npm run start` | Build and launch the Electron desktop app |
+| `npm run start` | Build and launch from source (development; does not install or create shortcuts) |
 | `npm run build` | Compile TypeScript and copy renderer/config assets to `dist/` |
 | `npm run build:helper` | Build the native Windows helper (`.NET`, DXGI/GDI capture, SendInput, kill switch) |
 | `npm test` | Run all **492** tests (`node --test`) |
 | `npm run typecheck` | Type-check only (`tsc --noEmit`) |
 | `npm run smoke` | Boot the real Electron shell hidden and verify onboarding, bridge, palette, panel, tabs and vault |
 | `npm run check:release` | Release hygiene gate (license/privacy/security docs, no secrets or personal paths) |
-| `npm run setup` | Guided Windows setup (helper + shortcuts + config) |
-| `npm run uninstall:app` | Remove Skyfall shortcuts/startup entries |
+| `npm run setup` | Build, install to `C:\Program Files\Skyfall` and create **Desktop + Start Menu shortcuts** (asks for UAC once) |
+| `npm run uninstall:app` | Remove Skyfall, its Desktop/Start Menu shortcuts and startup entries |
 | `npm run cli -- status` | Talk to the local integration bridge CLI (when enabled) |
 
 ---

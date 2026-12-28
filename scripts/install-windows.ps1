@@ -4,16 +4,35 @@
 #   - stages Electron runtime, built app and native helper in a sibling folder
 #   - excludes sensitive/personal/debug files and verifies staged payload hygiene
 #   - swaps into $InstallDir with automatic backup rollback if any step fails
+#   - creates Skyfall shortcuts in the Start Menu and on the Public Desktop
 #   - NEVER touches %LOCALAPPDATA%\Skyfall or %APPDATA%\skyfall user data
 [CmdletBinding()]
 param(
   [string]$SourceRoot = '',
   [string]$InstallDir = (Join-Path $env:ProgramFiles 'Skyfall'),
-  [string]$StartMenuDir = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs')
+  [string]$StartMenuDir = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
+  [string]$DesktopDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $SourceRoot) { $SourceRoot = Split-Path -Parent $PSScriptRoot }
+if (-not $DesktopDir) {
+  $DesktopDir = [Environment]::GetFolderPath('CommonDesktopDirectory')
+  if (-not $DesktopDir) { $DesktopDir = Join-Path $env:PUBLIC 'Desktop' }
+}
+$DesktopDir = [IO.Path]::GetFullPath($DesktopDir).TrimEnd('\', '/')
+
+function New-SkyfallShortcut([string]$path, [string]$exePath, [string]$installDir, [string]$iconLocation) {
+  $shell = New-Object -ComObject WScript.Shell
+  $shortcut = $shell.CreateShortcut($path)
+  $shortcut.TargetPath = $exePath
+  $shortcut.Arguments = ''
+  $shortcut.WorkingDirectory = $installDir
+  $shortcut.IconLocation = "$iconLocation,0"
+  $shortcut.Description = 'Skyfall - local-first voice and screen desktop agent'
+  $shortcut.WindowStyle = 1
+  $shortcut.Save()
+}
 
 function Test-SafeInstallDir([string]$path) {
   if (-not $path) { return $false }
@@ -107,6 +126,7 @@ $forbiddenNameRegex = '(?i)(^\.env($|\.)|vault\.bin|memory\.bin|^config\.json$|\
 $installParent = Split-Path -Parent $InstallDir
 New-Item -ItemType Directory -Force -Path $installParent | Out-Null
 New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
+New-Item -ItemType Directory -Force -Path $DesktopDir | Out-Null
 
 $stamp = [Guid]::NewGuid().ToString('N')
 $stagingDir = "$InstallDir.staging-$stamp"
@@ -178,21 +198,17 @@ try {
 
     $exePath = Join-Path $InstallDir 'Skyfall.exe'
     $shortcutPath = Join-Path $StartMenuDir 'Skyfall.lnk'
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($shortcutPath)
-    $shortcut.TargetPath = $exePath
-    $shortcut.Arguments = ''
-    $shortcut.WorkingDirectory = $InstallDir
-    $shortcut.IconLocation = "$(Join-Path $InstallDir 'skyfall.ico'),0"
-    $shortcut.Description = 'Skyfall - local-first voice and screen desktop agent'
-    $shortcut.WindowStyle = 1
-    $shortcut.Save()
+    $desktopShortcutPath = Join-Path $DesktopDir 'Skyfall.lnk'
+    $iconLocation = Join-Path $InstallDir 'skyfall.ico'
+    New-SkyfallShortcut $shortcutPath $exePath $InstallDir $iconLocation
+    New-SkyfallShortcut $desktopShortcutPath $exePath $InstallDir $iconLocation
 
     foreach ($finalRequired in @(
       $exePath,
       (Join-Path $InstallDir 'resources\app\dist\desktop\main.js'),
       (Join-Path $InstallDir 'resources\app\native\Skyfall.Helper\bin\Release\net10.0-windows\Skyfall.Helper.exe'),
-      $shortcutPath
+      $shortcutPath,
+      $desktopShortcutPath
     )) {
       if (-not (Test-Path -LiteralPath $finalRequired -PathType Leaf)) {
         throw "Final installation verification failed: missing $finalRequired"
@@ -203,7 +219,7 @@ try {
       Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    Write-Output "SKYFALL_INSTALL_OK exe=$exePath shortcut=$shortcutPath userDataUntouched=true"
+    Write-Output "SKYFALL_INSTALL_OK exe=$exePath shortcut=$shortcutPath desktopShortcut=$desktopShortcutPath userDataUntouched=true"
   } catch {
     if ((Test-Path -LiteralPath $backupDir) -and (-not (Test-Path -LiteralPath $InstallDir) -or $swapped)) {
       if ($swapped -and (Test-Path -LiteralPath $InstallDir)) {

@@ -11,11 +11,16 @@ param(
   [switch]$KeepUserData,
   [string]$InstallDir = (Join-Path $env:ProgramFiles 'Skyfall'),
   [string]$StartMenuDir = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
+  [string]$DesktopDir = '',
   [string]$LocalDataDir = (Join-Path $env:LOCALAPPDATA 'Skyfall'),
   [string]$RoamingDataDir = (Join-Path $env:APPDATA 'skyfall')
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $DesktopDir) {
+  $DesktopDir = [Environment]::GetFolderPath('CommonDesktopDirectory')
+  if (-not $DesktopDir) { $DesktopDir = Join-Path $env:PUBLIC 'Desktop' }
+}
 
 function Test-SafeSkyfallDir([string]$path) {
   if (-not $path) { return $false }
@@ -36,6 +41,7 @@ if (-not $DryRun -and -not $isAdmin) {
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
     '-InstallDir', "`"$InstallDir`"",
     '-StartMenuDir', "`"$StartMenuDir`"",
+    '-DesktopDir', "`"$DesktopDir`"",
     '-LocalDataDir', "`"$LocalDataDir`"",
     '-RoamingDataDir', "`"$RoamingDataDir`""
   )
@@ -48,7 +54,8 @@ if (-not $DryRun -and -not $isAdmin) {
 $shortcuts = @(
   (Join-Path $StartMenuDir 'Skyfall.lnk'),
   (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Skyfall.lnk'),
-  (Join-Path $env:USERPROFILE 'Desktop\Skyfall.lnk')
+  (Join-Path $env:USERPROFILE 'Desktop\Skyfall.lnk'),
+  (Join-Path $DesktopDir 'Skyfall.lnk')
 )
 $dirs = @($InstallDir)
 if (-not $KeepUserData) {
