@@ -14,6 +14,7 @@ import {
   PiperTtsEngine,
   buildWavBuffer,
   rateToLengthScale,
+  sanitizePiperModelJson,
 } from "../src/voice/piper.ts";
 import { SapiTtsEngine, createTtsEngine, type TtsEngine } from "../src/voice/tts.ts";
 
@@ -122,6 +123,100 @@ test("PiperTtsEngine falls back cleanly offline and honors stop/listVoices", asy
     engine.stop();
     assert.equal(stopped, true);
     engine.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sanitizePiperModelJson strips multi-codepoint keys and preserves valid phonemes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "skyfall-piper-json-"));
+  try {
+    const jsonPath = join(dir, "tr_TR-dfki-medium.onnx.json");
+    writeFileSync(
+      jsonPath,
+      JSON.stringify({
+        audio: { sample_rate: 22050 },
+        phoneme_id_map: {
+          a: [14],
+          b: [15],
+          "ʃ": [100],
+          "aɪ": [161],
+          "aʊ": [162],
+          "ɔɪ": [163],
+          "eɪ": [164],
+          "oʊ": [165],
+        },
+      }),
+      "utf8",
+    );
+    const stripped = sanitizePiperModelJson(jsonPath);
+    assert.equal(stripped, 5);
+    const cleaned = JSON.parse(readFileSync(jsonPath, "utf8")) as {
+      phoneme_id_map: Record<string, number[]>;
+    };
+    assert.deepEqual(Object.keys(cleaned.phoneme_id_map).sort(), ["a", "b", "ʃ"]);
+    assert.equal(sanitizePiperModelJson(jsonPath), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PiperTtsEngine falls back immediately when not cached and when piper.exe crashes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "skyfall-piper-fallback-"));
+  try {
+    const voicesDir = join(dir, "voices");
+    mkdirSync(voicesDir, { recursive: true });
+    let fallbackCalls = 0;
+    const fakeFallback: TtsEngine = {
+      backend: "fake-onecore",
+      speak: async (text) => {
+        fallbackCalls++;
+        return { backend: "fake-onecore", elapsedMs: 1, skipped: false, textLength: text.length };
+      },
+      stop: () => {},
+      dispose: () => {},
+    };
+
+    // 1. Not cached locally (waitForDownload: false): speaks immediately via fallback without blocking.
+    let fetchCalls = 0;
+    const uncached = new PiperTtsEngine({
+      dataDir: dir,
+      allowDownload: true,
+      waitForDownload: false,
+      fetchImpl: async () => {
+        fetchCalls++;
+        throw new Error("offline in unit test");
+      },
+      fallbackLanguage: "tr",
+      fallbackEngine: fakeFallback,
+    });
+    const r1 = await uncached.speak("Merhaba");
+    assert.equal(r1.backend, "fake-onecore");
+    assert.equal(fallbackCalls, 1);
+    assert.ok(fetchCalls >= 1);
+    uncached.dispose();
+
+    // 2. Cached binary exits non-zero: catches crash and falls back cleanly.
+    const fakeBin = join(dir, "bad-piper.cmd");
+    writeFileSync(fakeBin, "@echo off\r\nexit /b 1\r\n", "utf8");
+    const onnxPath = join(voicesDir, "tr_TR-dfki-medium.onnx");
+    writeFileSync(onnxPath, "fake", "utf8");
+    writeFileSync(
+      `${onnxPath}.json`,
+      JSON.stringify({ audio: { sample_rate: 22050 }, phoneme_id_map: { a: [1] } }),
+      "utf8",
+    );
+    const crashing = new PiperTtsEngine({
+      dataDir: dir,
+      piperBinaryPath: fakeBin,
+      waitForDownload: true,
+      fallbackLanguage: "tr",
+      fallbackEngine: fakeFallback,
+    });
+    const r2 = await crashing.speak("Merhaba tekrar");
+    assert.equal(r2.backend, "fake-onecore");
+    assert.equal(fallbackCalls, 2);
+    crashing.dispose();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

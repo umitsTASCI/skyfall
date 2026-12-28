@@ -183,6 +183,15 @@ export class SapiTtsEngine implements TtsEngine {
       return Promise.reject(new VoiceError("tts_invalid_wav", "Invalid WAV audio buffer."));
     }
     const generation = this.generation;
+    let estimatedMs = 0;
+    try {
+      const byteRate = wavBuffer.readUInt32LE(28);
+      const dataLen = wavBuffer.readUInt32LE(40);
+      if (byteRate > 0 && dataLen > 0) estimatedMs = Math.ceil((dataLen * 1000) / byteRate);
+    } catch {
+      estimatedMs = 0;
+    }
+    const effectiveTimeoutMs = Math.min(180000, Math.max(timeoutMs, estimatedMs + 15000));
     const run = this.queue.then(async () => {
       if (this.disposed) {
         throw new VoiceError("tts_disposed", "TTS engine has been disposed.");
@@ -192,7 +201,7 @@ export class SapiTtsEngine implements TtsEngine {
       }
       const record = await this.send(
         { id: "", op: "play_wav", wavBase64: wavBuffer.toString("base64"), voice: voiceName },
-        timeoutMs,
+        effectiveTimeoutMs,
         generation,
       );
       if (generation !== this.generation) {

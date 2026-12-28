@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { VoiceError, defaultPowerShellPath, normalizeSpeechText } from "./common.ts";
 import {
   PIPER_LANGUAGE_VOICES,
@@ -19,7 +19,14 @@ import {
   resolvePiperVoiceForText,
   type PiperVoiceSpec,
 } from "./language-detect.ts";
-import { SapiTtsEngine, type SapiTtsOptions, type TtsEngine, type TtsResult, type TtsSpeakOptions, type TtsVoiceInfo } from "./tts.ts";
+import {
+  SapiTtsEngine,
+  type SapiTtsOptions,
+  type TtsEngine,
+  type TtsResult,
+  type TtsSpeakOptions,
+  type TtsVoiceInfo,
+} from "./tts.ts";
 
 export const PIPER_WINDOWS_ZIP_URL =
   "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip";
@@ -29,6 +36,7 @@ export interface PiperTtsOptions extends SapiTtsOptions {
   piperBinaryPath?: string;
   fallbackLanguage?: string;
   allowDownload?: boolean;
+  waitForDownload?: boolean;
   fetchImpl?: typeof fetch;
   playWav?: (wavBuffer: Buffer, voiceName: string, timeoutMs?: number) => Promise<{ elapsedMs: number }>;
   fallbackEngine?: TtsEngine;
@@ -54,6 +62,43 @@ function findPiperExe(dir: string): string | null {
     return null;
   }
   return null;
+}
+
+// Official piper.exe (2023.11.14-2) crashes with exit code 3221226505 on 22+
+// HuggingFace voice configs whose phoneme_id_map contains multi-codepoint keys
+// such as "aɪ", "aʊ", "ɔɪ", "eɪ", "oʊ". Strip non-single-codepoint entries in
+// place atomically so every multilingual model loads cleanly.
+export function sanitizePiperModelJson(jsonPath: string): number {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(readFileSync(jsonPath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return 0;
+  }
+  const map = raw.phoneme_id_map;
+  if (typeof map !== "object" || map === null || Array.isArray(map)) return 0;
+  const record = map as Record<string, unknown>;
+  let stripped = 0;
+  for (const key of Object.keys(record)) {
+    if ([...key].length !== 1) {
+      delete record[key];
+      stripped++;
+    }
+  }
+  if (stripped === 0) return 0;
+  const temp = `${jsonPath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(temp, JSON.stringify(raw), "utf8");
+  try {
+    renameSync(temp, jsonPath);
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Ignore cleanup error.
+    }
+    throw error;
+  }
+  return stripped;
 }
 
 export function rateToLengthScale(rate: number | undefined): number {
@@ -179,6 +224,47 @@ export class PiperTtsEngine implements TtsEngine {
     }
   }
 
+  private isLocallyReady(
+    spec: PiperVoiceSpec,
+  ): { exePath: string; onnxPath: string; jsonPath: string } | null {
+    const exePath =
+      this.options.piperBinaryPath && existsSync(this.options.piperBinaryPath)
+        ? this.options.piperBinaryPath
+        : findPiperExe(this.binDir);
+    if (!exePath) return null;
+    const onnxPath = join(this.voicesDir, `${spec.id}.onnx`);
+    const jsonPath = `${onnxPath}.json`;
+    if (!existsSync(onnxPath) || !existsSync(jsonPath)) return null;
+    return { exePath, onnxPath, jsonPath };
+  }
+
+  prefetch(lang?: string): void {
+    if (this.disposed || this.options.allowDownload === false) return;
+    const spec = resolvePiperVoiceForText("", this.options.voice, lang ?? this.options.fallbackLanguage ?? "en");
+    if (this.isLocallyReady(spec)) return;
+    void this.warmUpVoice(spec);
+  }
+
+  private async warmUpVoice(spec: PiperVoiceSpec): Promise<void> {
+    try {
+      await this.ensureBinary();
+      await this.ensureVoice(spec);
+    } catch {
+      // Best-effort background warm-up; fallback speaks immediately.
+    }
+  }
+
+  private async speakFallback(
+    clean: string,
+    detectedLang: string,
+    options: TtsSpeakOptions,
+  ): Promise<TtsResult> {
+    if (this.fallbackEngine instanceof SapiTtsEngine) {
+      return await this.fallbackEngine.speak(clean, { ...options, lang: detectedLang });
+    }
+    return await this.fallbackEngine.speak(clean, options);
+  }
+
   async speak(text: string, options: TtsSpeakOptions = {}): Promise<TtsResult> {
     if (this.disposed) {
       throw new VoiceError("tts_disposed", "TTS engine has been disposed.");
@@ -201,53 +287,61 @@ export class PiperTtsEngine implements TtsEngine {
       this.options.fallbackLanguage ?? "en",
     );
 
-    let exePath: string;
-    let modelPath: string;
-    let jsonPath: string;
+    const ready = this.isLocallyReady(spec);
+    if (!ready && !this.options.waitForDownload) {
+      if (this.options.allowDownload !== false) {
+        void this.warmUpVoice(spec);
+      }
+      return await this.speakFallback(clean, detectedLang, options);
+    }
+
     try {
-      exePath = await this.ensureBinary();
-      const files = await this.ensureVoice(spec);
-      modelPath = files.onnxPath;
-      jsonPath = files.jsonPath;
-    } catch {
+      const exePath = ready ? ready.exePath : await this.ensureBinary();
+      const files = ready
+        ? { onnxPath: ready.onnxPath, jsonPath: ready.jsonPath }
+        : await this.ensureVoice(spec);
       if (gen !== this.generation || this.disposed) {
         throw new VoiceError("tts_stopped", "Speech was interrupted.");
       }
-      // Graceful offline/local-only fallback: use Windows OneCore / SAPI5 with detected language.
-      if (this.fallbackEngine instanceof SapiTtsEngine) {
-        return await this.fallbackEngine.speak(clean, { ...options, lang: detectedLang });
+
+      // Heal already-cached .onnx.json files containing multi-codepoint keys.
+      sanitizePiperModelJson(files.jsonPath);
+
+      const pcm = await this.synthesizeRawPcm(exePath, files.onnxPath, clean, gen);
+      if (gen !== this.generation || this.disposed) {
+        throw new VoiceError("tts_stopped", "Speech was interrupted.");
       }
-      return await this.fallbackEngine.speak(clean, options);
-    }
+      if (pcm.length < 2) {
+        throw new VoiceError("tts_failed", "Piper returned empty audio.");
+      }
 
-    if (gen !== this.generation || this.disposed) {
-      throw new VoiceError("tts_stopped", "Speech was interrupted.");
-    }
+      const sampleRate = readSampleRate(files.jsonPath);
+      const wav = buildWavBuffer(pcm, sampleRate, this.options.volume ?? 100);
+      const timeoutMs = options.timeoutMs ?? this.options.timeoutMs;
+      if (this.options.playWav) {
+        await this.options.playWav(wav, spec.id, timeoutMs);
+      } else {
+        await this.playbackEngine.playWav(wav, spec.id, timeoutMs);
+      }
+      if (gen !== this.generation || this.disposed) {
+        throw new VoiceError("tts_stopped", "Speech was interrupted.");
+      }
 
-    const pcm = await this.synthesizeRawPcm(exePath, modelPath, clean, gen);
-    if (gen !== this.generation || this.disposed) {
-      throw new VoiceError("tts_stopped", "Speech was interrupted.");
+      return {
+        backend: this.backend,
+        voice: spec.id,
+        elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
+        skipped: false,
+        textLength: clean.length,
+      };
+    } catch (error) {
+      const code = error instanceof VoiceError ? error.code : "";
+      if (code === "tts_stopped" || code === "tts_disposed" || gen !== this.generation || this.disposed) {
+        throw error instanceof Error ? error : new VoiceError("tts_stopped", "Speech was interrupted.");
+      }
+      // Always fall back to Windows OneCore / SAPI so voice replies never fail silently.
+      return await this.speakFallback(clean, detectedLang, options);
     }
-
-    const sampleRate = readSampleRate(jsonPath);
-    const wav = buildWavBuffer(pcm, sampleRate, this.options.volume ?? 100);
-    const timeoutMs = options.timeoutMs ?? this.options.timeoutMs;
-    if (this.options.playWav) {
-      await this.options.playWav(wav, spec.id, timeoutMs);
-    } else {
-      await this.playbackEngine.playWav(wav, spec.id, timeoutMs);
-    }
-    if (gen !== this.generation || this.disposed) {
-      throw new VoiceError("tts_stopped", "Speech was interrupted.");
-    }
-
-    return {
-      backend: this.backend,
-      voice: spec.id,
-      elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
-      skipped: false,
-      textLength: clean.length,
-    };
   }
 
   async listVoices(): Promise<TtsVoiceInfo[]> {
@@ -337,6 +431,7 @@ export class PiperTtsEngine implements TtsEngine {
     const onnxPath = join(this.voicesDir, `${spec.id}.onnx`);
     const jsonPath = `${onnxPath}.json`;
     if (existsSync(onnxPath) && existsSync(jsonPath)) {
+      sanitizePiperModelJson(jsonPath);
       return { onnxPath, jsonPath };
     }
     if (this.options.allowDownload === false) {
@@ -352,6 +447,7 @@ export class PiperTtsEngine implements TtsEngine {
       const fetchImpl = this.options.fetchImpl ?? fetch;
       const urls = piperModelUrls(spec);
       if (!existsSync(jsonPath)) await downloadToFile(urls.jsonUrl, jsonPath, fetchImpl);
+      sanitizePiperModelJson(jsonPath);
       if (!existsSync(onnxPath)) await downloadToFile(urls.onnxUrl, onnxPath, fetchImpl);
       return { onnxPath, jsonPath };
     })();
@@ -370,12 +466,16 @@ export class PiperTtsEngine implements TtsEngine {
     generation: number,
   ): Promise<Buffer> {
     const lengthScale = String(rateToLengthScale(this.options.rate));
+    const exeDir = dirname(exePath);
+    const espeakData = join(exeDir, "espeak-ng-data");
+    const args = ["--model", modelPath, "--output_raw", "--length_scale", lengthScale];
+    if (existsSync(espeakData)) args.push("--espeak_data", espeakData);
     return new Promise<Buffer>((resolve, reject) => {
-      const child = spawn(
-        exePath,
-        ["--model", modelPath, "--output_raw", "--length_scale", lengthScale],
-        { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
-      );
+      const child = spawn(exePath, args, {
+        cwd: exeDir,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
       this.activeChild = child;
       const chunks: Buffer[] = [];
       let stderrTail = "";

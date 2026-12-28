@@ -5727,6 +5727,9 @@ function buildVoiceTab(panel: HTMLElement): void {
   );
 
   addGroup(panel, "ÇIKIŞ", [
+    fToggle("Yanıtları otomatik seslendir", "voice.speakReplies", {
+      help: "Açıkken Skyfall her görev yanıtını ve 'say' mesajını otomatik olarak sesli okur.",
+    }),
     fSelect(
       "Seslendirme",
       "voice.tts",
@@ -5803,11 +5806,13 @@ function buildVoiceTab(panel: HTMLElement): void {
     testSpeakButton.disabled = !voice.enabled || voice.tts.mode === "off";
     testSpeakButton.addEventListener("click", () => {
       testSpeakButton.disabled = true;
+      testSpeakButton.textContent = "Konuşuyor…";
       const sample = t(activeLang(), "tts.test_sample");
       void skyfall
         .speak(sample)
         .then((res) => {
           testSpeakButton.disabled = !voice.enabled || voice.tts.mode === "off";
+          testSpeakButton.textContent = t(activeLang(), "tts.test_button");
           if (!res.ok) {
             voiceNotice = { text: res.message, tone: "error" };
             renderSettingsTab(true);
@@ -5818,6 +5823,7 @@ function buildVoiceTab(panel: HTMLElement): void {
         })
         .catch((error: unknown) => {
           testSpeakButton.disabled = !voice.enabled || voice.tts.mode === "off";
+          testSpeakButton.textContent = t(activeLang(), "tts.test_button");
           voiceNotice = {
             text: error instanceof Error ? error.message : "Ses testi başarısız.",
             tone: "error",
@@ -5827,6 +5833,15 @@ function buildVoiceTab(panel: HTMLElement): void {
     });
     row.append(testSpeakButton, loadButton);
     field.append(info, row);
+    if (voiceNotice) {
+      field.append(
+        h(
+          "p",
+          `tab-note ${voiceNotice.tone === "error" ? "integration-error" : "integration-ok"}`,
+          voiceNotice.text,
+        ),
+      );
+    }
     if (ttsVoices) {
       const choices = h("div", "voice-choices");
       const defaultChoice = h("button", "btn btn-sm", "Otomatik (dile göre)");
