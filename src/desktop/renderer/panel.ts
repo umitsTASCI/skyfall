@@ -88,7 +88,7 @@ let lastSubmittedTask = "";
 let lastError = "";
 let lastLiveStep = "";
 let liveCaption = "";
-// Last written reply (final or streaming) from the live voice assistant.
+// Last written assistant reply (streamed voice, tool say, done or finished).
 let liveReplyText = "";
 let smoothedVoiceLevel = 0;
 let sheetOpen = false;
@@ -386,10 +386,21 @@ function render(): void {
     : "";
   document.documentElement.dataset.voiceDuck = duckShown ? "on" : "off";
 
-  // Written assistant reply (always shown alongside optional spoken voice).
+  // Written assistant reply (bottom rail; grows downward with the message).
   const reply = liveReplyText.trim();
   replyBox.hidden = reply.length === 0;
-  replyText.textContent = reply;
+  if (replyText.textContent !== reply) {
+    replyText.textContent = reply;
+    if (reply.length > 0) {
+      // Once the panel reaches its height cap the shell scrolls; keep the
+      // newest streamed lines visible at the bottom.
+      window.requestAnimationFrame(() => {
+        if (shell.scrollHeight > shell.clientHeight + 1) {
+          shell.scrollTop = shell.scrollHeight;
+        }
+      });
+    }
+  }
 
   // Reply mode: written by default; switch to voice when the user wants it.
   const speak = state.config.voice.speakReplies === true;
@@ -513,6 +524,11 @@ function handleAgentEvent(event: AgentEventView): void {
       lastError = "";
       lastLiveStep = "";
       pendingApproval = null;
+      // Live voice tool runs keep streaming their own transcript; any other
+      // run starts a fresh answer at the bottom of the panel.
+      if (event.providerId !== "gemini-live" && event.providerId !== "openai-realtime") {
+        liveReplyText = "";
+      }
       render();
       return;
     case "provider_fallback":
@@ -545,6 +561,13 @@ function handleAgentEvent(event: AgentEventView): void {
       approveButton.disabled = false;
       denyButton.disabled = false;
       const status = event.status;
+      if (
+        status === "done" &&
+        typeof event.message === "string" &&
+        event.message.trim().length > 0
+      ) {
+        liveReplyText = event.message;
+      }
       if (status === "done") {
         lastOutcome = { label: "Tamamlandı", detail: event.message, tone: "ok" };
       } else if (status === "aborted") {
@@ -570,6 +593,16 @@ function handleAgentEvent(event: AgentEventView): void {
       if (inner.type === "error") {
         lastOutcome = { label: "Hata", detail: inner.message, tone: "danger" };
         render();
+      } else if (inner.type === "say") {
+        if (inner.text.trim().length > 0) {
+          liveReplyText = inner.text;
+          render();
+        }
+      } else if (inner.type === "done") {
+        if (typeof inner.message === "string" && inner.message.trim().length > 0) {
+          liveReplyText = inner.message;
+          render();
+        }
       } else if (inner.type === "action") {
         const a = inner.record.action;
         const labels: Record<string, string> = {

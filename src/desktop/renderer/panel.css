@@ -926,10 +926,6 @@ input:focus-visible {
   color: var(--ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 150px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scroll) transparent;
 }
 
 /* ---------- Expandable control manifest ---------- */

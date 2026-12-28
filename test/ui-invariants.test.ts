@@ -487,6 +487,21 @@ test("floating panel: stylesheet covers every class and live-voice state", () =>
   assert.match(panelCss, /\[data-tone/);
 });
 
+test("floating panel: reply rail sits at the bottom and grows downward with the message", () => {
+  const contentStart = panelHtml.indexOf('<div id="panel-content"');
+  const replyIndex = panelHtml.indexOf('id="panel-reply"');
+  const killIndex = panelHtml.indexOf('id="panel-kill"');
+  assert.ok(contentStart >= 0 && replyIndex > contentStart && killIndex > contentStart);
+  assert.ok(replyIndex > killIndex, "panel-reply must be the last rail at the bottom of panel-content");
+  const replyTextRule = panelCss.match(/\.panel-reply-text\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.ok(replyTextRule.includes("white-space: pre-wrap"));
+  assert.doesNotMatch(replyTextRule, /max-height\s*:/, "reply text must not be height-capped");
+  assert.doesNotMatch(replyTextRule, /overflow-y\s*:\s*auto/, "reply text must not scroll internally");
+  assert.match(panelTs, /event\.message/, "finished task replies must feed the reply rail");
+  assert.match(panelTs, /inner\.type === "say"/, "assistant say events must feed the reply rail");
+  assert.match(panelTs, /inner\.type === "done"/, "done messages must feed the reply rail");
+});
+
 test("mode switching and universal thinking level hooks exist across main window and panel", () => {
   const mainIds = new Set([...htmlIds(mainHtml), ...runtimeIdLiterals(rendererTs)]);
   for (const id of [

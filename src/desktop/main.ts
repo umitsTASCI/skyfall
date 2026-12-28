@@ -93,7 +93,7 @@ let autoCalStarted = false;
 
 const PANEL_WIDTH = 440;
 const PANEL_MIN_HEIGHT = 68;
-const PANEL_MAX_HEIGHT = 640;
+const PANEL_MAX_HEIGHT = 900;
 const PANEL_DEFAULT_HEIGHT = 68;
 const PANEL_MARGIN = 18;
 
