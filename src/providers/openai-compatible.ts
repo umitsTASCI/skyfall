@@ -1,3 +1,4 @@
+import { type ReasoningEffort } from "../config/schema.ts";
 import { TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "./prompt.ts";
 import {
   ProviderError,
@@ -19,6 +20,7 @@ export interface OpenAICompatibleOptions {
   supportsVision?: boolean;
   temperature?: number;
   maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
   headers?: Record<string, string>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -172,6 +174,9 @@ const SYSTEM_ROLE_UNSUPPORTED_RE =
 const STREAM_UNSUPPORTED_RE =
   /stream.*(not supported|unsupported|must be false|not allowed)/i;
 
+const REASONING_PARAM_UNSUPPORTED_RE =
+  /(reasoning_effort|reasoning|thinking|enable_thinking|chat_template_kwargs|thinking_config|thinking_budget).*(not supported|unsupported|unknown|unrecognized|invalid|not allowed|unexpected|extra_forbidden|does not support|must be|expected|valid values?|literal_error|enum)|(not supported|unsupported|unknown|unrecognized|invalid|unexpected).*(reasoning_effort|reasoning|thinking|enable_thinking|chat_template_kwargs)/i;
+
 function splitInlineThinkTags(raw: string): { text: string; reasoning: string } {
   if (!raw || !/<think>/i.test(raw)) return { text: raw, reasoning: "" };
   const thoughts: string[] = [];
@@ -216,6 +221,33 @@ function isOpenRouterUrl(baseUrl: string): boolean {
   try {
     const host = new URL(baseUrl).hostname.toLowerCase();
     return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
+function isNvidiaNimUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "integrate.api.nvidia.com" || host.endsWith(".nvidia.com");
+  } catch {
+    return false;
+  }
+}
+
+function isGeminiOpenAIUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "generativelanguage.googleapis.com";
+  } catch {
+    return false;
+  }
+}
+
+function isOpenAIUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "api.openai.com";
   } catch {
     return false;
   }
@@ -447,6 +479,10 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   private omitToolChoice = false;
   private mergeSystemIntoUser = false;
   private disableStream = false;
+  private effectiveReasoningEffort: ReasoningEffort;
+  private omitReasoning = false;
+  private omitReasoningEffortKeepTemplate = false;
+  private useTemplateKwargsForOff = false;
 
   constructor(options: OpenAICompatibleOptions) {
     if (!options.baseUrl.trim()) throw new ProviderError("Provider baseUrl is required.");
@@ -458,11 +494,12 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     const isReasoningSeries = OPENAI_COMPLETION_TOKENS_MODEL_RE.test(options.model);
     this.useMaxCompletionTokens = isReasoningSeries;
     this.omitTemperature = isReasoningSeries;
+    this.effectiveReasoningEffort = options.reasoningEffort ?? "auto";
   }
 
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
     const hadTools = Boolean(request.tools && request.tools.length > 0);
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       const useTools = !this.toolsUnsupported && hadTools;
       try {
         return await this.executeTurn(request, useTools, hadTools && !useTools);
@@ -480,6 +517,41 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           }
         }
         if (status === 400 || status === 422) {
+          if (
+            !this.omitReasoning &&
+            this.effectiveReasoningEffort !== "auto" &&
+            REASONING_PARAM_UNSUPPORTED_RE.test(error.message)
+          ) {
+            if (this.effectiveReasoningEffort === "xhigh") {
+              this.effectiveReasoningEffort = "high";
+              continue;
+            }
+            if (this.effectiveReasoningEffort === "minimal") {
+              this.effectiveReasoningEffort = "low";
+              continue;
+            }
+            if (
+              isNvidiaNimUrl(this.options.baseUrl) &&
+              this.effectiveReasoningEffort !== "off" &&
+              !this.omitReasoningEffortKeepTemplate
+            ) {
+              this.omitReasoningEffortKeepTemplate = true;
+              continue;
+            }
+            if (
+              this.effectiveReasoningEffort === "off" &&
+              !isOpenRouterUrl(this.options.baseUrl) &&
+              !isNvidiaNimUrl(this.options.baseUrl) &&
+              !isOpenAIUrl(this.options.baseUrl) &&
+              !isGeminiOpenAIUrl(this.options.baseUrl) &&
+              !this.useTemplateKwargsForOff
+            ) {
+              this.useTemplateKwargsForOff = true;
+              continue;
+            }
+            this.omitReasoning = true;
+            continue;
+          }
           if (!this.useMaxCompletionTokens && MAX_TOKENS_PARAM_RE.test(error.message)) {
             this.useMaxCompletionTokens = true;
             continue;
@@ -529,6 +601,31 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     if (temperature !== undefined && !this.omitTemperature) body.temperature = temperature;
     if (maxTokens !== undefined) {
       body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
+    }
+    if (!this.omitReasoning && this.effectiveReasoningEffort !== "auto") {
+      const effort = this.effectiveReasoningEffort;
+      if (isOpenRouterUrl(baseUrl)) {
+        body.reasoning = effort === "off" ? { enabled: false } : { effort };
+      } else if (isNvidiaNimUrl(baseUrl)) {
+        if (effort === "off") {
+          body.chat_template_kwargs = { enable_thinking: false };
+        } else {
+          body.chat_template_kwargs = { enable_thinking: true };
+          if (!this.omitReasoningEffortKeepTemplate) {
+            body.reasoning_effort = effort;
+          }
+        }
+      } else if (isGeminiOpenAIUrl(baseUrl)) {
+        body.reasoning_effort = effort === "off" ? "none" : effort;
+      } else if (effort === "off") {
+        if (this.useTemplateKwargsForOff) {
+          body.chat_template_kwargs = { enable_thinking: false };
+        } else {
+          body.reasoning_effort = "none";
+        }
+      } else {
+        body.reasoning_effort = effort;
+      }
     }
 
     const requestController = new AbortController();
@@ -815,6 +912,31 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     if (temperature !== undefined && !this.omitTemperature) body.temperature = temperature;
     if (maxTokens !== undefined) {
       body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
+    }
+    if (!this.omitReasoning && this.effectiveReasoningEffort !== "auto") {
+      const effort = this.effectiveReasoningEffort;
+      if (isOpenRouterUrl(baseUrl)) {
+        body.reasoning = effort === "off" ? { enabled: false } : { effort };
+      } else if (isNvidiaNimUrl(baseUrl)) {
+        if (effort === "off") {
+          body.chat_template_kwargs = { enable_thinking: false };
+        } else {
+          body.chat_template_kwargs = { enable_thinking: true };
+          if (!this.omitReasoningEffortKeepTemplate) {
+            body.reasoning_effort = effort;
+          }
+        }
+      } else if (isGeminiOpenAIUrl(baseUrl)) {
+        body.reasoning_effort = effort === "off" ? "none" : effort;
+      } else if (effort === "off") {
+        if (this.useTemplateKwargsForOff) {
+          body.chat_template_kwargs = { enable_thinking: false };
+        } else {
+          body.reasoning_effort = "none";
+        }
+      } else {
+        body.reasoning_effort = effort;
+      }
     }
 
     const requestController = new AbortController();

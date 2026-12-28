@@ -143,6 +143,7 @@ test("gemini direct: preset, default profile, consent and allowlist are privacy-
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   });
   assert.equal(GEMINI_DIRECT_BASE_URL, "https://generativelanguage.googleapis.com/v1beta/openai");
   assert.equal(GEMINI_LEGACY_BASE_URL, "https://generativelanguage.googleapis.com/v1beta");
@@ -888,6 +889,7 @@ test("gemini direct host: migrates config, vaults the key, gates capability test
               consentToSendFrames: false,
               maxTokens: 1024,
               temperature: 0.2,
+              reasoningEffort: "auto",
             },
           },
         },

@@ -1,6 +1,7 @@
 import type {
   AgentMode,
   ProviderTransport,
+  ReasoningEffort,
   SkyfallConfig,
 } from "../config/schema.ts";
 import type { SessionEvent, SessionStatus } from "../core/session.ts";
@@ -18,6 +19,7 @@ export interface ProviderSummary {
   baseUrl: string;
   local: boolean;
   vision: boolean;
+  reasoningEffort: ReasoningEffort;
   discovered: boolean;
   online: boolean | null;
   imageModels: number;
@@ -291,6 +293,7 @@ export interface AddProviderInput {
   vision?: boolean;
   consent?: boolean;
   transport?: ProviderTransport;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export type ConfigUpdateResult =
@@ -513,6 +516,7 @@ export interface OverlayCursorState {
 export interface SkyfallBridge {
   getState(): Promise<HostState>;
   updateConfig(patch: unknown): Promise<ConfigUpdateResult>;
+  setMode(mode: AgentMode): Promise<ConfigUpdateResult>;
   exportConfigFile(): Promise<ConfigFileExportResult>;
   importConfigFile(): Promise<ConfigFileImportResult>;
   setApiKey(providerId: string, key: string): Promise<ConfigUpdateResult>;

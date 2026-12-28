@@ -487,6 +487,29 @@ test("floating panel: stylesheet covers every class and live-voice state", () =>
   assert.match(panelCss, /\[data-tone/);
 });
 
+test("mode switching and universal thinking level hooks exist across main window and panel", () => {
+  const mainIds = new Set([...htmlIds(mainHtml), ...runtimeIdLiterals(rendererTs)]);
+  for (const id of [
+    "composer-reasoning-select",
+    "provider-reasoning-effort",
+    "provider-add-reasoning-effort",
+    "agent-mode-select",
+  ]) {
+    assert.ok(mainIds.has(id), `main renderer missing #${id}`);
+  }
+  const panelIds = new Set(htmlIds(panelHtml));
+  for (const id of [
+    "panel-mode",
+    "panel-mode-picker",
+    "panel-mode-confirm",
+    "panel-mode-confirm-ok",
+    "panel-mode-confirm-cancel",
+  ]) {
+    assert.ok(panelIds.has(id), `panel.html missing #${id}`);
+  }
+  assert.match(panelHtml, /<button[^>]*id="panel-mode"/, "panel-mode must be a clickable button");
+});
+
 /* ---------- Desktop ring-cursor overlay contracts ---------- */
 
 test("desktop cursor overlay: CSP lockdown, unique IDs, stylesheet coverage and minimal bridge", () => {

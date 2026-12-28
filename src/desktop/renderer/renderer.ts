@@ -22,6 +22,12 @@ import {
   trPhrase,
   type AppLanguage,
 } from "./i18n.ts";
+import {
+  REASONING_EFFORTS,
+  describeReasoningSupport,
+  isReasoningEffort,
+  type ReasoningEffort,
+} from "./reasoning-ui.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -77,6 +83,7 @@ const approvalAction = byId<HTMLDivElement>("approval-action");
 const approveButton = byId<HTMLButtonElement>("approve-button");
 const denyButton = byId<HTMLButtonElement>("deny-button");
 const composerModeNote = byId<HTMLSpanElement>("composer-mode-note");
+const composerReasoningSelect = byId<HTMLSelectElement>("composer-reasoning-select");
 const taskInput = byId<HTMLTextAreaElement>("task-input");
 const runBlockers = byId<HTMLDivElement>("run-blockers");
 const composerError = byId<HTMLDivElement>("composer-error");
@@ -832,23 +839,117 @@ function renderTitlebar(): void {
   }
 }
 
+const modeButtons = new Map<
+  AgentMode,
+  { btn: HTMLButtonElement; name: HTMLSpanElement; desc: HTMLSpanElement }
+>();
+
+function reasoningLabel(lang: AppLanguage, effort: ReasoningEffort): string {
+  return t(lang, `reasoning.${effort}`);
+}
+
+function reasoningOptions(lang: AppLanguage): SelectOption[] {
+  return REASONING_EFFORTS.map((effort) => ({
+    value: effort,
+    label: reasoningLabel(lang, effort),
+  }));
+}
+
+function populateReasoningOptions(
+  select: HTMLSelectElement,
+  lang: AppLanguage,
+  current: ReasoningEffort,
+): void {
+  const sig = `${lang}`;
+  if (select.dataset.lang !== sig || select.options.length !== REASONING_EFFORTS.length) {
+    select.replaceChildren();
+    for (const effort of REASONING_EFFORTS) {
+      const option = h("option", "", reasoningLabel(lang, effort));
+      option.value = effort;
+      select.append(option);
+    }
+    select.dataset.lang = sig;
+  }
+  if (select.value !== current) select.value = current;
+}
+
+async function saveReasoningEffort(providerId: string, effort: ReasoningEffort): Promise<void> {
+  if (!state) return;
+  const lang = activeLang();
+  try {
+    const result = await skyfall.updateConfig({
+      providers: { profiles: { [providerId]: { reasoningEffort: effort } } },
+    });
+    if (!result.ok) {
+      const msg = result.errors[0] ?? "Could not update thinking level.";
+      setSaveStatus(msg, "error");
+      showComposerError(msg);
+      appendActivity("danger", "Thinking level failed", msg);
+      return;
+    }
+    applyState(result.state);
+    showComposerError(null);
+    setSaveStatus(t(lang, "reasoning.saved", { level: reasoningLabel(lang, effort) }), "ok");
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    setSaveStatus(msg, "error");
+    showComposerError(msg);
+    appendActivity("danger", "Thinking level failed", msg);
+  }
+}
+
+async function commitModeSwitch(mode: AgentMode): Promise<void> {
+  if (!state) return;
+  setSaveStatus("Switching mode…", null);
+  try {
+    const result = await skyfall.setMode(mode);
+    if (!result.ok) {
+      const msg = result.errors[0] ?? "Could not switch mode.";
+      setSaveStatus(msg, "error");
+      showComposerError(msg);
+      appendActivity("danger", "Mode switch failed", msg);
+      renderModes();
+      return;
+    }
+    applyState(result.state);
+    showComposerError(null);
+    setSaveStatus(`${MODE_INFO[mode].label} active.`, "ok");
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    setSaveStatus(msg, "error");
+    showComposerError(msg);
+    appendActivity("danger", "Mode switch failed", msg);
+    renderModes();
+  }
+}
+
 function renderModes(): void {
   if (!state) return;
   const lang = activeLang();
-  modeRail.replaceChildren();
+  if (modeButtons.size === 0) {
+    modeRail.replaceChildren();
+    for (const mode of MODES) {
+      const info = MODE_INFO[mode];
+      const btn = h("button", "mode-btn");
+      btn.type = "button";
+      btn.dataset.mode = mode;
+      const name = h("span", "mode-name", info.label);
+      const desc = h("span", "mode-desc", "");
+      btn.append(name, desc);
+      btn.addEventListener("click", () => requestMode(mode));
+      modeRail.append(btn);
+      modeButtons.set(mode, { btn, name, desc });
+    }
+  }
   for (const mode of MODES) {
-    const info = MODE_INFO[mode];
+    const entry = modeButtons.get(mode);
+    if (!entry) continue;
     const desc = t(lang, `mode.${mode}.desc`);
-    const btn = h("button", "mode-btn");
-    btn.type = "button";
-    btn.dataset.mode = mode;
     const active = state.config.agent.mode === mode;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-pressed", String(active));
-    btn.title = desc;
-    btn.append(h("span", "mode-name", info.label), h("span", "mode-desc", desc));
-    btn.addEventListener("click", () => requestMode(mode));
-    modeRail.append(btn);
+    entry.btn.classList.toggle("active", active);
+    entry.btn.setAttribute("aria-pressed", String(active));
+    entry.btn.title = desc;
+    if (entry.desc.textContent !== desc) entry.desc.textContent = desc;
   }
   const modeInfo = MODE_INFO[state.config.agent.mode];
   modeDesc.textContent = `${modeInfo.label} · ${t(lang, `mode.${state.config.agent.mode}.desc`)}`;
@@ -866,6 +967,7 @@ function openConfirm(
   action?: () => void,
   opts?: { danger?: boolean; cancelLabel?: string },
 ): void {
+  if (action) pendingMode = null;
   pendingConfirmAction = action ?? null;
   confirmTitle.textContent = title;
   confirmText.textContent = text;
@@ -882,15 +984,17 @@ function requestMode(mode: AgentMode): void {
   const info = MODE_INFO[mode];
   const lang = activeLang();
   if (info.confirm) {
-    pendingMode = mode;
     openConfirm(
       t(lang, "mode.confirm_title", { mode: info.label }),
       t(lang, `mode.${mode}.confirm`),
       t(lang, "mode.enable"),
+      () => {
+        void commitModeSwitch(mode);
+      },
     );
     return;
   }
-  void savePatch({ agent: { mode } });
+  void commitModeSwitch(mode);
 }
 
 function closeConfirm(): void {
@@ -1061,6 +1165,16 @@ function renderComposer(): void {
   runButton.disabled = busy || blockers.length > 0;
   runButton.textContent = busy ? "Durdur" : "Çalıştır";
   runButton.className = busy ? "btn btn-danger" : "btn btn-primary";
+
+  const activeProv = state.providers.find((provider) => provider.active);
+  const lang = activeLang();
+  composerReasoningSelect.disabled = !activeProv;
+  composerReasoningSelect.title = t(lang, "reasoning.composer_title");
+  if (activeProv) {
+    if (document.activeElement !== composerReasoningSelect) {
+      populateReasoningOptions(composerReasoningSelect, lang, activeProv.reasoningEffort);
+    }
+  }
 
   const voice = state.voice;
   const live = voice.live;
@@ -2090,14 +2204,28 @@ function setSaveStatus(text: string, tone: "ok" | "error" | null): void {
 async function savePatch(patch: unknown): Promise<void> {
   if (!state) return;
   setSaveStatus("Kaydediliyor…", null);
-  const result = await skyfall.updateConfig(patch);
-  if (!result.ok) {
-    setSaveStatus(result.errors[0] ?? "Kayıt başarısız.", "error");
-    renderSettingsTab(true);
-    return;
+  try {
+    const result = await skyfall.updateConfig(patch);
+    if (!result.ok) {
+      const msg = result.errors[0] ?? "Kayıt başarısız.";
+      setSaveStatus(msg, "error");
+      if (settingsDrawer.hidden) {
+        showComposerError(msg);
+        appendActivity("danger", "Ayar kaydedilemedi", msg);
+      }
+      renderSettingsTab(true);
+      return;
+    }
+    applyState(result.state);
+    setSaveStatus("Kaydedildi.", "ok");
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    setSaveStatus(msg, "error");
+    if (settingsDrawer.hidden) {
+      showComposerError(msg);
+      appendActivity("danger", "Ayar kaydedilemedi", msg);
+    }
   }
-  applyState(result.state);
-  setSaveStatus("Kaydedildi.", "ok");
 }
 
 /* ---------- Settings: drawer ---------- */
@@ -4083,6 +4211,10 @@ function buildProviderTab(panel: HTMLElement): void {
     ? "Opsiyonel — DPAPI kasasına şifreli kaydedilir"
     : "Opsiyonel — oturum belleğinde tutulur";
   addApiKeyInput.setAttribute("aria-label", "Sağlayıcı API anahtarı (opsiyonel)");
+  const addReasoningSelect = h("select", "inp inp-select");
+  addReasoningSelect.id = "provider-add-reasoning-effort";
+  addReasoningSelect.setAttribute("aria-label", t(activeLang(), "reasoning.label"));
+  populateReasoningOptions(addReasoningSelect, activeLang(), "auto");
   addGroupEl.append(
     addFormRow(
       "Sağlayıcı adı (kimlik)",
@@ -4098,6 +4230,11 @@ function buildProviderTab(panel: HTMLElement): void {
       "Model",
       "Sağlayıcının beklediği model kimliği; örn. gpt-4o-mini, z-ai/glm-5.3-flash veya qwen2.5vl:7b.",
       addModelInput,
+    ),
+    addFormRow(
+      t(activeLang(), "reasoning.label"),
+      t(activeLang(), "reasoning.help"),
+      addReasoningSelect,
     ),
     addFormRow(
       "API anahtarı (opsiyonel)",
@@ -4160,11 +4297,15 @@ function buildProviderTab(panel: HTMLElement): void {
       return;
     }
     const key = addApiKeyInput.value.trim();
+    const chosenEffort: ReasoningEffort = isReasoningEffort(addReasoningSelect.value)
+      ? addReasoningSelect.value
+      : "auto";
     const input: AddProviderInput = {
       id,
       baseUrl,
       model,
       consent: addConsentInput.checked,
+      reasoningEffort: chosenEffort,
       ...(key ? { apiKey: key } : {}),
     };
     addSubmitButton.disabled = true;
@@ -4230,6 +4371,11 @@ function buildProviderTab(panel: HTMLElement): void {
     badge(active.local ? "YEREL" : "BULUT", active.local ? "mint" : "amber"),
     badge(transportLabel(active.transport), active.transport === "gateway" ? "info" : "muted"),
   );
+  if (active.reasoningEffort !== "auto") {
+    summaryFlags.append(
+      badge(`THINKING · ${active.reasoningEffort.toUpperCase()}`, "info"),
+    );
+  }
   summaryTop.append(summaryTitle, summaryFlags);
   summaryCard.append(
     summaryTop,
@@ -4707,6 +4853,38 @@ function buildProviderTab(panel: HTMLElement): void {
   }
   panel.append(modelGroup);
 
+  const reasoningLang = activeLang();
+  const reasoningSupport = describeReasoningSupport({
+    id: active.id,
+    preset: active.preset,
+    baseUrl: active.baseUrl,
+    model: active.model,
+  });
+  const reasoningGroup = h("section", "settings-group");
+  reasoningGroup.dataset.groupTitle = t(reasoningLang, "reasoning.title");
+  reasoningGroup.append(h("div", "settings-group-title", t(reasoningLang, "reasoning.title")));
+  const reasoningField = h("div", "field field-wide");
+  const reasoningInfo = h("div", "field-info");
+  reasoningInfo.append(
+    h("span", "field-label", t(reasoningLang, "reasoning.label")),
+    h("span", "field-help", t(reasoningLang, "reasoning.help")),
+  );
+  const reasoningSelect = h("select", "inp inp-select");
+  reasoningSelect.id = "provider-reasoning-effort";
+  reasoningSelect.setAttribute("aria-label", t(reasoningLang, "reasoning.label"));
+  populateReasoningOptions(reasoningSelect, reasoningLang, active.reasoningEffort);
+  reasoningSelect.addEventListener("change", () => {
+    const nextEffort = reasoningSelect.value;
+    if (!isReasoningEffort(nextEffort)) return;
+    void saveReasoningEffort(active.id, nextEffort);
+  });
+  reasoningField.append(reasoningInfo, reasoningSelect);
+  reasoningGroup.append(
+    reasoningField,
+    h("p", "tab-note", t(reasoningLang, reasoningSupport.hintKey)),
+  );
+  panel.append(reasoningGroup);
+
   const capGroup = h("section", "settings-group");
   capGroup.append(h("div", "settings-group-title", "BAĞLANTI VE YETENEK TESTİ"));
   const cap = active.capability;
@@ -4856,6 +5034,10 @@ function buildProviderTab(panel: HTMLElement): void {
     fToggle("Görüntü (vision) desteği", `${base}.vision`, {
       level: "advanced",
       help: "Katalogdan görüntü destekli model seçildiğinde otomatik açılır. Katalog dışı profillerde kapatılırsa planlayıcı yalnızca metin ve yerel algı durumunu kullanır.",
+    }),
+    fSelect(t(activeLang(), "reasoning.label"), `${base}.reasoningEffort`, reasoningOptions(activeLang()), {
+      level: "basic",
+      help: t(activeLang(), "reasoning.help"),
     }),
     fNumber("Maks. çıktı token", `${base}.maxTokens`, { level: "expert", min: 64, max: 32768, step: 1 }),
     fNumber("Sıcaklık", `${base}.temperature`, { level: "expert", min: 0, max: 2, step: 0.05 }),
@@ -5660,8 +5842,35 @@ function buildVoiceTab(panel: HTMLElement): void {
 function buildAgentTab(panel: HTMLElement): void {
   if (!state) return;
   addIntro(panel, "Planlayıcı hızı, tur ve adım limitleri. Mod üstteki mod şeridinden onaylı olarak değiştirilir.");
+  const activeLangNow = activeLang();
+  const modeGroup = h("section", "settings-group");
+  modeGroup.dataset.groupTitle = "MOD";
+  modeGroup.append(h("div", "settings-group-title", "MOD"));
+  const modeRow = h("div", "field");
+  const modeInfoEl = h("div", "field-info");
+  modeInfoEl.append(
+    h("span", "field-label", "Etkin mod"),
+    h("span", "field-help", t(activeLangNow, `mode.${state.config.agent.mode}.desc`)),
+  );
+  const modeSelect = h("select", "inp inp-select");
+  modeSelect.id = "agent-mode-select";
+  modeSelect.setAttribute("aria-label", "Etkin mod");
+  for (const mode of MODES) {
+    const opt = h("option", "", MODE_INFO[mode].label);
+    opt.value = mode;
+    modeSelect.append(opt);
+  }
+  modeSelect.value = state.config.agent.mode;
+  modeSelect.addEventListener("change", () => {
+    if (!state) return;
+    const chosen = modeSelect.value as AgentMode;
+    modeSelect.value = state.config.agent.mode;
+    requestMode(chosen);
+  });
+  modeRow.append(modeInfoEl, modeSelect);
+  modeGroup.append(modeRow);
+  panel.append(modeGroup);
   addGroup(panel, "OTURUM", [
-    fInfo("Etkin mod", `${MODE_INFO[state.config.agent.mode].label} — ${state.config.agent.mode}`),
     fNumber("Planlayıcı sıklığı", "agent.plannerHz", {
       level: "advanced",
       min: 0.1,
@@ -7294,6 +7503,28 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     return item;
   });
 
+  const activeProvPalette = state?.providers.find((provider) => provider.active);
+  const reasoningItems: PaletteItem[] = activeProvPalette
+    ? REASONING_EFFORTS.map((effort) => {
+        const isCurrent = activeProvPalette.reasoningEffort === effort;
+        const item: PaletteItem = {
+          icon: "eye",
+          title: `Thinking: ${reasoningLabel(activeLang(), effort)}`,
+          subtitle: `${activeProvPalette.name} · ${activeProvPalette.model}`,
+          section: "THINKING",
+          run: () => {
+            closePalette();
+            void saveReasoningEffort(activeProvPalette.id, effort);
+          },
+        };
+        if (isCurrent) {
+          item.side = "ETKİN";
+          item.sideTone = "info";
+        }
+        return item;
+      })
+    : [];
+
   const recent: PaletteItem[] = paletteActions.map((action) => ({
     icon: action.icon,
     title: action.title,
@@ -7305,7 +7536,7 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
   if (busy && runItem) items.push(runItem);
   else if (!filtering && runItem) items.push(runItem);
 
-  for (const item of [...actions, ...modeItems, ...recent]) {
+  for (const item of [...actions, ...modeItems, ...reasoningItems, ...recent]) {
     if (matches(item.title, item.subtitle)) items.push(item);
   }
 
@@ -7670,6 +7901,13 @@ function wireEvents(): void {
     if (!state || state.config.voice.tts === "off") return;
     const next = state.config.voice.speakReplies !== true;
     void savePatch({ voice: { speakReplies: next } });
+  });
+  composerReasoningSelect.addEventListener("change", () => {
+    const activeProv = state?.providers.find((provider) => provider.active);
+    if (!activeProv) return;
+    const value = composerReasoningSelect.value;
+    if (!isReasoningEffort(value)) return;
+    void saveReasoningEffort(activeProv.id, value);
   });
   approveButton.addEventListener("click", () => resolveApproval(true));
   denyButton.addEventListener("click", () => resolveApproval(false));

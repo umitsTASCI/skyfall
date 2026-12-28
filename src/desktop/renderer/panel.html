@@ -70,7 +70,7 @@
           </form>
 
           <div class="panel-telemetry">
-            <span id="panel-mode" class="panel-mode" data-mode="dry_run">DRY RUN</span>
+            <button id="panel-mode" class="panel-mode" type="button" data-mode="dry_run" aria-expanded="false" aria-controls="panel-mode-picker" title="Click to switch agent mode" data-i18n-title="panel.mode_hint">DRY RUN</button>
             <span class="panel-telemetry-sep" aria-hidden="true"></span>
             <span id="panel-provider" class="panel-provider">Skyfall</span>
             <span class="panel-telemetry-spacer" aria-hidden="true"></span>
@@ -78,6 +78,23 @@
               <span class="panel-pill-dot" aria-hidden="true"></span>
               <span id="panel-status-text" data-i18n="panel.ready">Ready</span>
             </span>
+          </div>
+
+          <div id="panel-mode-picker" class="panel-mode-picker" hidden role="group" aria-label="Agent mode">
+            <div class="panel-mode-options">
+              <button class="panel-mode-option" type="button" data-mode-option="dry_run">Dry run</button>
+              <button class="panel-mode-option" type="button" data-mode-option="guide">Guide</button>
+              <button class="panel-mode-option" type="button" data-mode-option="background">Background</button>
+              <button class="panel-mode-option" type="button" data-mode-option="drive">Drive</button>
+              <button class="panel-mode-option" type="button" data-mode-option="live">Live</button>
+            </div>
+            <div id="panel-mode-confirm" class="panel-mode-confirm" hidden>
+              <span id="panel-mode-confirm-text" class="panel-mode-confirm-text"></span>
+              <div class="panel-mode-confirm-actions">
+                <button id="panel-mode-confirm-cancel" class="panel-mode-confirm-btn" type="button" data-i18n="panel.mode_cancel">Cancel</button>
+                <button id="panel-mode-confirm-ok" class="panel-mode-confirm-btn is-primary" type="button" data-i18n="panel.mode_enable">Enable</button>
+              </div>
+            </div>
           </div>
 
           <div id="panel-voice" class="panel-voice" hidden aria-live="polite">

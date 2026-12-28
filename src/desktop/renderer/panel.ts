@@ -6,6 +6,7 @@ type AgentEventView = import("../bridge.ts").AgentEventView;
 type SkyfallBridge = import("../bridge.ts").SkyfallBridge;
 type ProviderSummary = import("../bridge.ts").ProviderSummary;
 type VoicePhase = import("../bridge.ts").VoicePhase;
+type AgentMode = import("../../config/schema.ts").AgentMode;
 
 const skyfall = (window as unknown as { skyfall: SkyfallBridge }).skyfall;
 
@@ -26,7 +27,13 @@ const openMainButton = byId<HTMLButtonElement>("panel-open-main");
 const settingsButton = byId<HTMLButtonElement>("panel-settings");
 const hideButton = byId<HTMLButtonElement>("panel-hide");
 const providerLabel = byId<HTMLSpanElement>("panel-provider");
-const modeLabel = byId<HTMLSpanElement>("panel-mode");
+const modeLabel = byId<HTMLButtonElement>("panel-mode");
+const modePicker = byId<HTMLDivElement>("panel-mode-picker");
+const modeConfirmBox = byId<HTMLDivElement>("panel-mode-confirm");
+const modeConfirmText = byId<HTMLSpanElement>("panel-mode-confirm-text");
+const modeConfirmCancel = byId<HTMLButtonElement>("panel-mode-confirm-cancel");
+const modeConfirmOk = byId<HTMLButtonElement>("panel-mode-confirm-ok");
+const modeOptionButtons = [...modePicker.querySelectorAll<HTMLButtonElement>("[data-mode-option]")];
 const statusLine = byId<HTMLDivElement>("panel-status-line");
 const form = byId<HTMLFormElement>("panel-form");
 const taskInput = byId<HTMLInputElement>("panel-task-input");
@@ -85,9 +92,43 @@ let liveCaption = "";
 let liveReplyText = "";
 let smoothedVoiceLevel = 0;
 let sheetOpen = false;
+let modePickerOpen = false;
+let pendingPanelMode: AgentMode | null = null;
 
 function panelLang(): AppLanguage {
   return normalizeLanguage(state?.config.general.language);
+}
+
+function setModePickerOpen(open: boolean): void {
+  modePickerOpen = open;
+  modePicker.hidden = !open;
+  modeLabel.setAttribute("aria-expanded", String(open));
+  if (!open) {
+    pendingPanelMode = null;
+    modeConfirmBox.hidden = true;
+  }
+  reportHeight();
+}
+
+function needsModeConfirm(mode: AgentMode): boolean {
+  return mode === "background" || mode === "drive" || mode === "live";
+}
+
+function commitPanelMode(mode: AgentMode): void {
+  void skyfall
+    .setMode(mode)
+    .then((result) => {
+      if (result.ok) {
+        lastError = "";
+        setModePickerOpen(false);
+        applyState(result.state);
+      } else {
+        setError(result.errors[0] ?? "Mod değiştirilemedi.");
+      }
+    })
+    .catch((error: unknown) => {
+      setError(error instanceof Error ? error.message : "Mod değiştirilemedi.");
+    });
 }
 
 function setSheetOpen(open: boolean): void {
@@ -196,6 +237,12 @@ function render(): void {
   const mode = state.config.agent.mode;
   modeLabel.textContent = MODE_LABELS[mode] ?? mode.toUpperCase();
   modeLabel.dataset.mode = mode;
+  for (const btn of modeOptionButtons) {
+    const optMode = btn.dataset.modeOption;
+    const isActive = optMode === mode;
+    btn.classList.toggle("is-active", isActive);
+    btn.setAttribute("aria-pressed", String(isActive));
+  }
 
   // Pill
   const lang = panelLang();
@@ -712,6 +759,38 @@ function wireEvents(): void {
   approveButton.addEventListener("click", () => resolveApproval(true));
   denyButton.addEventListener("click", () => resolveApproval(false));
   openMainButton.addEventListener("click", () => openMain());
+  modeLabel.addEventListener("click", () => setModePickerOpen(!modePickerOpen));
+  for (const btn of modeOptionButtons) {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.modeOption as AgentMode | undefined;
+      if (!target || !state) return;
+      if (target === state.config.agent.mode) {
+        setModePickerOpen(false);
+        return;
+      }
+      if (needsModeConfirm(target)) {
+        pendingPanelMode = target;
+        modeConfirmText.textContent = t(panelLang(), "panel.mode_confirm_title", {
+          mode: MODE_LABELS[target] ?? target.toUpperCase(),
+        });
+        modeConfirmBox.hidden = false;
+        reportHeight();
+        return;
+      }
+      commitPanelMode(target);
+    });
+  }
+  modeConfirmCancel.addEventListener("click", () => {
+    pendingPanelMode = null;
+    modeConfirmBox.hidden = true;
+    reportHeight();
+  });
+  modeConfirmOk.addEventListener("click", () => {
+    const target = pendingPanelMode;
+    pendingPanelMode = null;
+    modeConfirmBox.hidden = true;
+    if (target) commitPanelMode(target);
+  });
   moreButton.addEventListener("click", () => setSheetOpen(!sheetOpen));
   menuProvider.addEventListener("click", () => openMain("provider"));
   menuVoice.addEventListener("click", () => openMain("voice"));
@@ -772,12 +851,18 @@ function wireEvents(): void {
   // Clicking empty panel chrome focuses the task field for quick typing.
   shell.addEventListener("mousedown", (event) => {
     const target = event.target as HTMLElement | null;
-    if (target?.closest("button, input, a, .panel-approval-action, .panel-sheet, .panel-reply, .panel-voice")) return;
+    if (target?.closest("button, input, a, .panel-approval-action, .panel-sheet, .panel-reply, .panel-voice, .panel-mode-picker")) return;
     if (window.getSelection()?.toString()) return;
     event.preventDefault();
     taskInput.focus();
   });
   window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && modePickerOpen) {
+      event.preventDefault();
+      setModePickerOpen(false);
+      modeLabel.focus();
+      return;
+    }
     if (event.key === "Escape" && sheetOpen) {
       event.preventDefault();
       setSheetOpen(false);

@@ -269,6 +269,7 @@ test("loadConfig gives unknown legacy profiles neutral defaults and resets inval
     consentToSendFrames: false,
     maxTokens: 1024,
     temperature: 0.2,
+    reasoningEffort: "auto",
   });
   const legacyZen = loaded.providers.profiles["legacy-zen"]!;
   assert.equal(legacyZen.preset, "legacy-zen");

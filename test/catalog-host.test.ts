@@ -166,6 +166,7 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
     consentToSendFrames: false,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   });
   assert.equal(profiles.anthropic?.transport, "gateway");
   // Google is a built-in direct Gemini profile now; the catalog must not
@@ -285,6 +286,7 @@ test("catalog: refresh never overwrites existing profiles and flags non-image cu
     consentToSendFrames: true,
     maxTokens: 4096,
     temperature: 0.7,
+    reasoningEffort: "auto",
   };
   const setup = host.updateConfig({
     providers: {

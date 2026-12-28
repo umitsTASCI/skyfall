@@ -1,6 +1,7 @@
 import {
   AGENT_MODES,
   ConfigError,
+  REASONING_EFFORTS,
   createDefaultConfig,
   exportConfig,
   geminiOpenAIBaseUrl,
@@ -9,6 +10,7 @@ import {
   type AgentMode,
   type ProviderProfile,
   type ProviderTransport,
+  type ReasoningEffort,
   type SkyfallConfig,
 } from "../config/schema.ts";
 import {
@@ -421,6 +423,7 @@ function defaultProviderFactory(
         supportsVision: profile.vision,
         temperature: profile.temperature,
         maxTokens: profile.maxTokens,
+        reasoningEffort: profile.reasoningEffort,
         timeoutMs: stepTimeoutMs,
       });
     }
@@ -432,6 +435,7 @@ function defaultProviderFactory(
       supportsVision: profile.vision,
       temperature: profile.temperature,
       maxTokens: profile.maxTokens,
+      reasoningEffort: profile.reasoningEffort,
       timeoutMs: stepTimeoutMs,
     });
   };
@@ -443,6 +447,7 @@ function defaultProviderFactory(
       timeoutMs: stepTimeoutMs,
       maxTokens: profile.maxTokens,
       temperature: profile.temperature,
+      reasoningEffort: profile.reasoningEffort,
       ...(overrides.gatewayBinary === undefined ? {} : { binary: overrides.gatewayBinary }),
       ...(overrides.gatewayRunner === undefined ? {} : { runner: overrides.gatewayRunner }),
       ...(overrides.gatewaySleep === undefined ? {} : { sleep: overrides.gatewaySleep }),
@@ -832,6 +837,13 @@ export class AgentHost {
     }
   }
 
+  setMode(mode: unknown): ConfigUpdateResult {
+    if (typeof mode !== "string" || !AGENT_MODES.includes(mode as AgentMode)) {
+      return { ok: false, errors: ["Invalid agent mode."] };
+    }
+    return this.updateConfig({ agent: { mode: mode as AgentMode } });
+  }
+
   // Custom base-URL profiles managed from the UI stay reachable under the
   // network allowlist; editing their URL adds the new host automatically.
   private ensureCustomProfileHosts(config: SkyfallConfig): void {
@@ -1095,6 +1107,11 @@ export class AgentHost {
     const local = isLoopbackHost(endpoint.hostname);
     const vision = raw.vision !== false;
     const consent = raw.consent === true;
+    const reasoningEffort: ReasoningEffort =
+      typeof raw.reasoningEffort === "string" &&
+      REASONING_EFFORTS.includes(raw.reasoningEffort as ReasoningEffort)
+        ? (raw.reasoningEffort as ReasoningEffort)
+        : "auto";
     const profile: ProviderProfile = {
       preset: "custom",
       transport,
@@ -1105,6 +1122,7 @@ export class AgentHost {
       consentToSendFrames: false,
       maxTokens: 1024,
       temperature: 0.2,
+      reasoningEffort,
     };
 
     await this.ensureVaultLoaded();
@@ -1916,6 +1934,7 @@ export class AgentHost {
         consentToSendFrames: false,
         maxTokens: 4096,
         temperature: 0.2,
+        reasoningEffort: "auto",
       };
       added += 1;
       const endpoint = baseUrl ? parseEndpoint(baseUrl) : null;
@@ -6932,6 +6951,7 @@ export class AgentHost {
           baseUrl: profile.baseUrl,
           local,
           vision: profile.vision,
+          reasoningEffort: profile.reasoningEffort,
           discovered: discovered !== undefined || usingFetched,
           online: usingFetched ? true : discovered ? discovered.online : null,
           imageModels: discoveredModels.filter((m) => m.vision !== false).length,

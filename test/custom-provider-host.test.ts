@@ -213,6 +213,7 @@ test("custom provider: add with base URL + key, probe, and run against a real lo
       consentToSendFrames: false,
       maxTokens: 1024,
       temperature: 0.2,
+      reasoningEffort: "auto",
     });
     assert.equal(vault.entries.get("my-server"), KEY);
     // The key never lands in the persisted config or in state.

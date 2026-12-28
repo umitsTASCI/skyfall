@@ -93,6 +93,7 @@ test("host: wipeLocalData clears API/voice keys, bridge token, memory + .bak bac
               consentToSendFrames: true,
               maxTokens: 4096,
               temperature: 0.2,
+              reasoningEffort: "auto",
             },
           },
         },

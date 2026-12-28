@@ -1267,6 +1267,12 @@ function registerIpc(): void {
     if (result.ok) applyShellPreferences(result.state);
     return result;
   });
+  ipcMain.handle("skyfall:set-mode", (event, mode: unknown) => {
+    assertAnySender(event);
+    const result = host?.setMode(mode) ?? { ok: false, errors: ["Host not ready."] };
+    if (result.ok) applyShellPreferences(result.state);
+    return result;
+  });
   ipcMain.handle("skyfall:export-config-file", async (event): Promise<ConfigFileExportResult> => {
     assertSender(event);
     if (!host || !mainWindow) return { ok: false, errors: ["Host not ready."] };
@@ -2109,6 +2115,8 @@ async function finishSmoke(): Promise<void> {
   let bridgeOk = false;
   let paletteOk = false;
   let configUxOk = false;
+  let modeSwitchOk = false;
+  let reasoningUxOk = false;
   let tabCount = 0;
   let title = "";
   try {
@@ -2185,6 +2193,88 @@ async function finishSmoke(): Promise<void> {
         paletteInfo.settingsClosed &&
         paletteInfo.command === "Mail app — Open" &&
         paletteClosed;
+
+      // Verify mode switching via sidebar buttons (direct + confirmed) and return to dry_run.
+      await win.webContents.executeJavaScript(
+        "(() => { document.querySelector('.mode-btn[data-mode=\"guide\"]')?.click(); return true; })()",
+      );
+      let guideOk = false;
+      const guideDeadline = Date.now() + 2000;
+      while (Date.now() < guideDeadline) {
+        if (host?.getState().config.agent.mode === "guide") {
+          guideOk = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      await win.webContents.executeJavaScript(
+        "(() => { document.querySelector('.mode-btn[data-mode=\"drive\"]')?.click(); return true; })()",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const modalShown =
+        (await win.webContents.executeJavaScript(
+          "document.getElementById('confirm-modal')?.hidden === false",
+        )) === true;
+      await win.webContents.executeJavaScript(
+        "(() => { document.getElementById('confirm-ok')?.click(); return true; })()",
+      );
+      let driveOk = false;
+      const driveDeadline = Date.now() + 2000;
+      while (Date.now() < driveDeadline) {
+        if (host?.getState().config.agent.mode === "drive") {
+          driveOk = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      await win.webContents.executeJavaScript(
+        "(() => { document.querySelector('.mode-btn[data-mode=\"dry_run\"]')?.click(); return true; })()",
+      );
+      let dryOk = false;
+      const dryDeadline = Date.now() + 2000;
+      while (Date.now() < dryDeadline) {
+        if (host?.getState().config.agent.mode === "dry_run") {
+          dryOk = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      modeSwitchOk = guideOk && modalShown && driveOk && dryOk;
+
+      // Verify universal thinking level selector exposes all 7 levels and persists changes.
+      const reasoningCheck = (await win.webContents.executeJavaScript(
+        `(() => {
+          const sel = document.getElementById('composer-reasoning-select');
+          if (!sel) return { ok: false, count: 0 };
+          const values = [...sel.options].map((o) => o.value);
+          sel.value = 'high';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: values.length === 7 && values.includes('auto') && values.includes('off') && values.includes('xhigh'), count: values.length };
+        })()`,
+      )) as { ok: boolean; count: number };
+      let reasoningSaved = false;
+      const rDeadline = Date.now() + 2000;
+      while (Date.now() < rDeadline) {
+        const s = host?.getState();
+        const activeId = s?.config.providers.active;
+        if (activeId && s?.config.providers.profiles[activeId]?.reasoningEffort === "high") {
+          reasoningSaved = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      await win.webContents.executeJavaScript(
+        `(() => {
+          const sel = document.getElementById('composer-reasoning-select');
+          if (sel) {
+            sel.value = 'auto';
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          return true;
+        })()`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      reasoningUxOk = reasoningCheck.ok && reasoningSaved;
     }
   } catch (error) {
     rendererErrors.push(error instanceof Error ? error.message : "Smoke script failed.");
@@ -2286,6 +2376,8 @@ async function finishSmoke(): Promise<void> {
     bridgeOk,
     paletteOk,
     configUxOk,
+    modeSwitchOk,
+    reasoningUxOk,
     panelOk,
     ...(panelOk ? {} : { panelDiag }),
     tabCount,
@@ -2300,6 +2392,8 @@ async function finishSmoke(): Promise<void> {
     bridgeOk &&
     paletteOk &&
     configUxOk &&
+    modeSwitchOk &&
+    reasoningUxOk &&
     panelOk &&
     tabCount >= 10 &&
     rendererErrors.length === 0 &&

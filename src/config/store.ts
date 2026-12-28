@@ -17,12 +17,14 @@ import {
   ConfigError,
   GEMINI_ALLOWED_HOST,
   PROVIDER_PRESETS,
+  REASONING_EFFORTS,
   createDefaultConfig,
   geminiOpenAIBaseUrl,
   mergeConfig,
   parseConfig,
   type ProviderProfile,
   type ProviderTransport,
+  type ReasoningEffort,
   type SkyfallConfig,
 } from "./schema.ts";
 
@@ -91,9 +93,17 @@ function normalizeRawConfig(raw: unknown): unknown {
           consentToSendFrames: false,
           maxTokens: 1024,
           temperature: 0.2,
+          reasoningEffort: "auto",
         };
     for (const [key, fallbackValue] of Object.entries(fallback)) {
       if (!(key in value) || value[key] === undefined) value[key] = fallbackValue;
+    }
+    if (
+      !("reasoningEffort" in value) ||
+      typeof value.reasoningEffort !== "string" ||
+      !REASONING_EFFORTS.includes(value.reasoningEffort as ReasoningEffort)
+    ) {
+      value.reasoningEffort = "auto";
     }
     if (!("transport" in value) || value.transport === undefined) {
       value.transport = defaultTransportFor(preset);

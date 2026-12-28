@@ -1,3 +1,5 @@
+import type { ReasoningEffort } from "../config/schema.ts";
+import { ANTHROPIC_THINKING_BUDGETS } from "./reasoning.ts";
 import {
   ProviderError,
   type PlannerProvider,
@@ -18,10 +20,14 @@ export interface AnthropicProviderOptions {
   supportsVision?: boolean;
   temperature?: number;
   maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
   headers?: Record<string, string>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
+
+const ANTHROPIC_THINKING_UNSUPPORTED_RE =
+  /(thinking|budget_tokens).*(not supported|unsupported|unknown|unrecognized|invalid|not allowed|does not support)|(not supported|unsupported|invalid).*(thinking|budget_tokens)/i;
 
 const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
 const ANTHROPIC_VERSION = "2023-06-01";
@@ -163,6 +169,7 @@ export class AnthropicProvider implements PlannerProvider {
   readonly model: string;
   readonly supportsVision: boolean;
   private readonly options: AnthropicProviderOptions;
+  private thinkingUnsupported = false;
 
   constructor(options: AnthropicProviderOptions) {
     if (!options.model.trim()) throw new ProviderError("Anthropic model is required.");
@@ -188,12 +195,41 @@ export class AnthropicProvider implements PlannerProvider {
   }
 
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
+    const effort = this.options.reasoningEffort ?? "auto";
+    const wantsThinking =
+      effort !== "auto" && effort !== "off" && !this.thinkingUnsupported;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const useThinking = wantsThinking && !this.thinkingUnsupported;
+      try {
+        return await this.executeTurn(request, useThinking);
+      } catch (error) {
+        if (
+          useThinking &&
+          !request.signal?.aborted &&
+          error instanceof ProviderError &&
+          (error.status === 400 || error.status === 422) &&
+          ANTHROPIC_THINKING_UNSUPPORTED_RE.test(error.message)
+        ) {
+          this.thinkingUnsupported = true;
+          continue;
+        }
+        throw error;
+      }
+    }
+    return await this.executeTurn(request, false);
+  }
+
+  private async executeTurn(
+    request: ProviderTurnRequest,
+    useThinking: boolean,
+  ): Promise<ProviderTurnResult> {
     const {
       baseUrl = DEFAULT_ANTHROPIC_BASE_URL,
       model,
       apiKey,
       temperature,
       maxTokens = 4096,
+      reasoningEffort = "auto",
       headers,
       timeoutMs,
     } = this.options;
@@ -202,15 +238,24 @@ export class AnthropicProvider implements PlannerProvider {
     const converted = convertMessages(request.messages, this.supportsVision);
     const tools = convertTools(request.tools);
 
+    const budgetTokens =
+      useThinking && reasoningEffort !== "auto" && reasoningEffort !== "off"
+        ? ANTHROPIC_THINKING_BUDGETS[reasoningEffort]
+        : undefined;
     const body: Record<string, unknown> = {
       model,
-      max_tokens: maxTokens,
+      max_tokens: budgetTokens !== undefined ? Math.max(maxTokens, budgetTokens + 1024) : maxTokens,
       stream: true,
       messages: converted.messages,
       ...(converted.system ? { system: converted.system } : {}),
       ...(tools ? { tools } : {}),
+      ...(budgetTokens !== undefined
+        ? { thinking: { type: "enabled", budget_tokens: budgetTokens } }
+        : {}),
     };
-    if (temperature !== undefined) body.temperature = temperature;
+    if (budgetTokens === undefined && temperature !== undefined) {
+      body.temperature = temperature;
+    }
 
     const requestController = new AbortController();
     const onAbort = () => requestController.abort(request.signal?.reason);

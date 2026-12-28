@@ -23,6 +23,7 @@ import type {
   VoiceCaptureCommand,
   VoiceCaptureEvent,
 } from "./bridge.ts";
+import type { AgentMode } from "../config/schema.ts";
 import type { TtsVoiceInfo } from "../voice/tts.ts";
 
 const invoke = ipcRenderer.invoke.bind(ipcRenderer);
@@ -31,6 +32,8 @@ const api: SkyfallBridge = {
   getState: () => invoke("skyfall:state") as Promise<HostState>,
   updateConfig: (patch: unknown) =>
     invoke("skyfall:config-update", patch) as Promise<ConfigUpdateResult>,
+  setMode: (mode: AgentMode) =>
+    invoke("skyfall:set-mode", mode) as Promise<ConfigUpdateResult>,
   exportConfigFile: () =>
     invoke("skyfall:export-config-file") as Promise<ConfigFileExportResult>,
   importConfigFile: () =>

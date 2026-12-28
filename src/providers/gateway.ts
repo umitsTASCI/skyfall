@@ -5,7 +5,7 @@ import {
   type OpenCodeHttpRunner,
   type OpenCodeRunner,
 } from "./opencode-cli.ts";
-import type { ProviderProfile } from "../config/schema.ts";
+import type { ProviderProfile, ReasoningEffort } from "../config/schema.ts";
 import { TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "./prompt.ts";
 import {
   ProviderError,
@@ -47,6 +47,7 @@ export interface GatewayProviderOptions {
   pollIntervalMs?: number;
   maxTokens?: number;
   temperature?: number;
+  reasoningEffort?: ReasoningEffort;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }

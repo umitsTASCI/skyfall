@@ -10,6 +10,16 @@ export type ConfigLevel = (typeof CONFIG_LEVELS)[number];
 export type ProviderPreset = string;
 export type ProviderTransport = "direct" | "auto" | "gateway";
 export type CaptureBackend = "auto" | "gdi" | "dxgi" | "desktop_capturer";
+export const REASONING_EFFORTS = [
+  "auto",
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export interface ProviderProfile {
   preset: ProviderPreset;
@@ -21,6 +31,7 @@ export interface ProviderProfile {
   consentToSendFrames: boolean;
   maxTokens: number;
   temperature: number;
+  reasoningEffort: ReasoningEffort;
 }
 
 export interface SkyfallConfig {
@@ -224,6 +235,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   deepseek: {
     transport: "direct",
@@ -233,6 +245,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   ollama: {
     transport: "direct",
@@ -242,6 +255,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   lmstudio: {
     transport: "direct",
@@ -251,6 +265,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   google: {
     transport: "direct",
@@ -260,6 +275,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   openai: {
     transport: "direct",
@@ -269,6 +285,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   anthropic: {
     transport: "direct",
@@ -278,6 +295,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   openrouter: {
     transport: "direct",
@@ -287,6 +305,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   nvidia: {
     transport: "direct",
@@ -296,6 +315,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
   groq: {
     transport: "direct",
@@ -305,6 +325,7 @@ export const PROVIDER_PRESETS: Record<
     vision: true,
     maxTokens: 4096,
     temperature: 0.2,
+    reasoningEffort: "auto",
   },
 };
 
@@ -552,6 +573,7 @@ const providerProfileSpec = obj({
   consentToSendFrames: bool(),
   maxTokens: num(64, 65536, true),
   temperature: num(0, 2),
+  reasoningEffort: str(REASONING_EFFORTS),
 });
 
 const CONFIG_SPEC = obj({
