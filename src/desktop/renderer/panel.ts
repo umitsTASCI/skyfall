@@ -349,7 +349,7 @@ function render(): void {
           ? "Mikrofonu aç"
           : "Mikrofonu kapat (sessiz)"
         : "Dinlemeyi durdur"
-      : `Sesli komut başlat${voice.hotkey ? ` · ${voice.hotkey}` : ""}`;
+      : "Sesli komut başlat";
   micButton.setAttribute("aria-label", micButton.title);
 
   // Live voice bar: phase, partial caption, local Whisper setup progress.
@@ -857,17 +857,21 @@ function wireEvents(): void {
     taskInput.focus();
   });
   window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && modePickerOpen) {
+    if (event.key !== "Escape") return;
+    if (modePickerOpen) {
       event.preventDefault();
       setModePickerOpen(false);
       modeLabel.focus();
       return;
     }
-    if (event.key === "Escape" && sheetOpen) {
+    if (sheetOpen) {
       event.preventDefault();
       setSheetOpen(false);
       taskInput.focus();
+      return;
     }
+    event.preventDefault();
+    void skyfall.dismissFromScreen().catch(() => {});
   });
 }
 
@@ -933,6 +937,10 @@ async function init(): Promise<void> {
   skyfall.onAgentEvent((event) => handleAgentEvent(event));
   skyfall.onKillSwitch((payload) => showKill(payload.ts));
   skyfall.onVoiceLevel((level) => applyVoiceLevel(level));
+  skyfall.onFocusInput(() => {
+    taskInput.focus();
+    taskInput.select();
+  });
   window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
     if (state) document.documentElement.dataset.theme = resolveTheme(state.config.general.theme);
   });

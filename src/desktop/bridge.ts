@@ -554,6 +554,7 @@ export interface SkyfallBridge {
   armHelper(): Promise<ConfigUpdateResult>;
   minimize(): Promise<void>;
   close(): Promise<void>;
+  dismissFromScreen(): Promise<void>;
   setAlwaysOnTop(on: boolean): Promise<void>;
   setPanelVisible(visible: boolean): Promise<ConfigUpdateResult>;
   panelReady(): Promise<void>;
@@ -569,5 +570,6 @@ export interface SkyfallBridge {
   onVoiceCaptureCommand(cb: (command: VoiceCaptureCommand) => void): void;
   onVoiceLevel(cb: (level: { rms: number; peak: number; speaking: boolean }) => void): void;
   onLiveAudio(cb: (event: LiveAudioEvent) => void): void;
+  onFocusInput(cb: () => void): void;
   uiReady(): Promise<void>;
 }

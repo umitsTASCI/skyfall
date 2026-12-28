@@ -1,14 +1,16 @@
 # Skyfall local TTS bridge (Windows PowerShell 5.1, stdio JSON lines).
-# Uses the built-in System.Speech (SAPI) synthesizer asynchronously so speech
-# can be interrupted instantly (barge-in). Text stays in memory and is spoken
-# through the local audio device; nothing is written to disk and nothing leaves
-# the machine.
+# Supports:
+#   - In-memory WAV playback (for Piper neural TTS) via System.Media.SoundPlayer
+#   - Windows OneCore (WinRT Windows.Media.SpeechSynthesis) with auto-language voice matching
+#   - Windows SAPI5 (System.Speech) fallback with culture-aware voice matching
+# Nothing is written to disk and nothing leaves the machine.
 #
 # Protocol (one JSON object per line on stdin/stdout):
-#   {id, op:"speak", text, voice?, rate?, volume?}  -> {id, ok:true, result:{engine, voice, elapsedMs, skipped, cancelled}}
-#   {id, op:"stop"}                                 -> {id, ok:true, result:{stopped:true}}
-#   {id, op:"voices"}                               -> {id, ok:true, result:{voices:[{name, culture, gender, enabled}]}}
-#   {id, op:"ping"}                                 -> {id, ok:true, result:{engine:"sapi", ready, voices:[...]}}
+#   {id, op:"speak", text, voice?, lang?, rate?, volume?} -> {id, ok:true, result:{engine, voice, elapsedMs, skipped, cancelled}}
+#   {id, op:"play_wav", wavBase64}                        -> {id, ok:true, result:{engine:"wav", elapsedMs, skipped, cancelled}}
+#   {id, op:"stop"}                                       -> {id, ok:true, result:{stopped:true}}
+#   {id, op:"voices"}                                     -> {id, ok:true, result:{voices:[{name, culture, gender, enabled}]}}
+#   {id, op:"ping"}                                       -> {id, ok:true, result:{engine:"sapi", ready, voices:[...]}}
 # Errors: {id, ok:false, error:{code, message}}
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -21,6 +23,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
+using System.Media;
 using System.Speech.Synthesis;
 using System.Text;
 using System.Threading;
@@ -33,17 +37,46 @@ public static class SkyfallTtsBridge
         public string Op;
         public string Text;
         public string Voice;
+        public string Lang;
         public int Rate;
         public int Volume;
+        public byte[] WavBytes;
         public bool Cancelled;
+    }
+
+    public class ExtraVoice
+    {
+        public string Name;
+        public string Culture;
+        public string Gender;
     }
 
     private static readonly object OutLock = new object();
     private static readonly object QueueLock = new object();
     private static readonly Queue<Job> Jobs = new Queue<Job>();
+    private static readonly List<ExtraVoice> OneCoreVoices = new List<ExtraVoice>();
     private static volatile SpeechSynthesizer synth;
+    private static volatile SoundPlayer activePlayer;
+    private static volatile bool cancelWavRequested;
     private static Job current;
     private static bool started;
+
+    public static void RegisterOneCoreVoice(string name, string culture, string gender)
+    {
+        if (string.IsNullOrEmpty(name)) return;
+        lock (QueueLock)
+        {
+            foreach (ExtraVoice existing in OneCoreVoices)
+            {
+                if (string.Equals(existing.Name, name, StringComparison.OrdinalIgnoreCase)) return;
+            }
+            ExtraVoice v = new ExtraVoice();
+            v.Name = name;
+            v.Culture = culture == null ? "" : culture;
+            v.Gender = gender == null ? "" : gender;
+            OneCoreVoices.Add(v);
+        }
+    }
 
     public static void Start()
     {
@@ -59,15 +92,30 @@ public static class SkyfallTtsBridge
         }
     }
 
-    public static void Enqueue(string id, string op, string text, string voice, int rate, int volume)
+    public static void Enqueue(string id, string op, string text, string voice, string lang, int rate, int volume)
     {
         Job job = new Job();
         job.Id = id;
         job.Op = string.IsNullOrEmpty(op) ? "speak" : op;
         job.Text = text == null ? "" : text;
         job.Voice = voice == null ? "" : voice;
+        job.Lang = lang == null ? "" : lang;
         job.Rate = rate;
         job.Volume = volume;
+        lock (QueueLock)
+        {
+            Jobs.Enqueue(job);
+            Monitor.PulseAll(QueueLock);
+        }
+    }
+
+    public static void EnqueueWav(string id, byte[] wavBytes, string voiceName)
+    {
+        Job job = new Job();
+        job.Id = id;
+        job.Op = "play_wav";
+        job.WavBytes = wavBytes;
+        job.Voice = voiceName == null ? "" : voiceName;
         lock (QueueLock)
         {
             Jobs.Enqueue(job);
@@ -81,11 +129,17 @@ public static class SkyfallTtsBridge
         {
             foreach (Job queued in Jobs) queued.Cancelled = true;
             if (current != null) current.Cancelled = true;
+            cancelWavRequested = true;
         }
         SpeechSynthesizer s = synth;
         if (s != null)
         {
             try { s.SpeakAsyncCancelAll(); } catch { }
+        }
+        SoundPlayer p = activePlayer;
+        if (p != null)
+        {
+            try { p.Stop(); } catch { }
         }
         WriteRaw("{\"id\":" + Quote(id) + ",\"ok\":true,\"result\":{\"stopped\":true}}");
     }
@@ -95,6 +149,72 @@ public static class SkyfallTtsBridge
         if (message == null) message = "";
         if (message.Length > 300) message = message.Substring(0, 300);
         WriteRaw("{\"id\":" + Quote(id) + ",\"ok\":false,\"error\":{\"code\":" + Quote(code) + ",\"message\":" + Quote(message) + "}}");
+    }
+
+    public static void ScalePcm16Wav(byte[] wav, int volumePercent)
+    {
+        if (wav == null || wav.Length < 44) return;
+        if (volumePercent >= 100) return;
+        double gain = Math.Max(0.0, Math.Min(1.0, volumePercent / 100.0));
+        int pos = 12;
+        int dataStart = -1;
+        int dataLen = 0;
+        while (pos + 8 <= wav.Length)
+        {
+            string chunkId = Encoding.ASCII.GetString(wav, pos, 4);
+            int chunkSize = BitConverter.ToInt32(wav, pos + 4);
+            if (chunkSize < 0) break;
+            if (chunkId == "data")
+            {
+                dataStart = pos + 8;
+                dataLen = Math.Min(chunkSize, wav.Length - dataStart);
+                break;
+            }
+            pos += 8 + chunkSize;
+            if ((chunkSize & 1) == 1) pos++;
+        }
+        if (dataStart < 0) return;
+        if (gain <= 0.0)
+        {
+            Array.Clear(wav, dataStart, dataLen);
+            return;
+        }
+        int end = dataStart + (dataLen & ~1);
+        for (int i = dataStart; i < end; i += 2)
+        {
+            short sample = (short)(wav[i] | (wav[i + 1] << 8));
+            int scaled = (int)Math.Round(sample * gain);
+            if (scaled > 32767) scaled = 32767;
+            if (scaled < -32768) scaled = -32768;
+            wav[i] = (byte)(scaled & 0xff);
+            wav[i + 1] = (byte)((scaled >> 8) & 0xff);
+        }
+    }
+
+    private static int EstimateWavDurationMs(byte[] wav)
+    {
+        if (wav == null || wav.Length < 44) return 0;
+        int pos = 12;
+        int byteRate = 0;
+        int dataLen = 0;
+        while (pos + 8 <= wav.Length)
+        {
+            string chunkId = Encoding.ASCII.GetString(wav, pos, 4);
+            int chunkSize = BitConverter.ToInt32(wav, pos + 4);
+            if (chunkSize < 0) break;
+            if (chunkId == "fmt " && pos + 8 + 12 <= wav.Length)
+            {
+                byteRate = BitConverter.ToInt32(wav, pos + 8 + 8);
+            }
+            else if (chunkId == "data")
+            {
+                dataLen = Math.Min(chunkSize, wav.Length - (pos + 8));
+            }
+            pos += 8 + chunkSize;
+            if ((chunkSize & 1) == 1) pos++;
+        }
+        if (byteRate <= 0 || dataLen <= 0) return 0;
+        return Math.Max(20, (int)Math.Ceiling((dataLen * 1000.0) / byteRate));
     }
 
     private static string Quote(string value)
@@ -142,12 +262,27 @@ public static class SkyfallTtsBridge
     {
         StringBuilder sb = new StringBuilder();
         sb.Append('[');
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool first = true;
+        lock (QueueLock)
+        {
+            foreach (ExtraVoice v in OneCoreVoices)
+            {
+                if (!seen.Add(v.Name)) continue;
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append("{\"name\":").Append(Quote(v.Name));
+                sb.Append(",\"culture\":").Append(Quote(v.Culture));
+                sb.Append(",\"gender\":").Append(Quote(v.Gender));
+                sb.Append(",\"enabled\":true}");
+            }
+        }
         try
         {
             foreach (InstalledVoice installed in s.GetInstalledVoices())
             {
                 VoiceInfo info = installed.VoiceInfo;
+                if (!seen.Add(info.Name)) continue;
                 if (!first) sb.Append(',');
                 first = false;
                 sb.Append("{\"name\":").Append(Quote(info.Name));
@@ -164,9 +299,10 @@ public static class SkyfallTtsBridge
 
     private static void RespondCancelled(Job job)
     {
-        if (job.Op == "speak")
+        if (job.Op == "speak" || job.Op == "play_wav")
         {
-            WriteRaw("{\"id\":" + Quote(job.Id) + ",\"ok\":true,\"result\":{\"engine\":\"sapi\",\"voice\":\"\",\"elapsedMs\":0,\"skipped\":false,\"cancelled\":true}}");
+            string engine = job.Op == "play_wav" ? "wav" : "sapi";
+            WriteRaw("{\"id\":" + Quote(job.Id) + ",\"ok\":true,\"result\":{\"engine\":\"" + engine + "\",\"voice\":\"\",\"elapsedMs\":0,\"skipped\":false,\"cancelled\":true}}");
         }
         else
         {
@@ -174,17 +310,33 @@ public static class SkyfallTtsBridge
         }
     }
 
-    private static void TrySelectVoice(SpeechSynthesizer s, string wanted)
+    private static void TrySelectVoice(SpeechSynthesizer s, string wanted, string lang)
     {
-        if (string.IsNullOrEmpty(wanted)) return;
         try
         {
-            foreach (InstalledVoice installed in s.GetInstalledVoices())
+            if (!string.IsNullOrEmpty(wanted))
             {
-                if (installed.Enabled && installed.VoiceInfo.Name == wanted)
+                foreach (InstalledVoice installed in s.GetInstalledVoices())
                 {
-                    s.SelectVoice(wanted);
-                    return;
+                    if (installed.Enabled && string.Equals(installed.VoiceInfo.Name, wanted, StringComparison.OrdinalIgnoreCase))
+                    {
+                        s.SelectVoice(installed.VoiceInfo.Name);
+                        return;
+                    }
+                }
+            }
+            if (!string.IsNullOrEmpty(lang))
+            {
+                string prefix = lang.ToLowerInvariant().Split('-', '_')[0];
+                foreach (InstalledVoice installed in s.GetInstalledVoices())
+                {
+                    if (!installed.Enabled || installed.VoiceInfo.Culture == null) continue;
+                    string c = installed.VoiceInfo.Culture.Name.ToLowerInvariant();
+                    if (c.StartsWith(prefix + "-") || c == prefix)
+                    {
+                        s.SelectVoice(installed.VoiceInfo.Name);
+                        return;
+                    }
                 }
             }
         }
@@ -222,16 +374,17 @@ public static class SkyfallTtsBridge
                 RespondCancelled(job);
                 continue;
             }
-            if (initError != null || synth == null)
+            if (job.Op != "play_wav" && (initError != null || synth == null))
             {
                 WriteFailure(job.Id, "tts_unavailable", initError == null ? "Speech synthesizer unavailable." : initError);
                 continue;
             }
-            lock (QueueLock) { current = job; }
+            lock (QueueLock) { current = job; cancelWavRequested = false; }
 
             try
             {
-                if (job.Op == "speak") RunSpeak(job);
+                if (job.Op == "play_wav") RunPlayWav(job);
+                else if (job.Op == "speak") RunSpeak(job);
                 else if (job.Op == "voices") WriteRaw("{\"id\":" + Quote(job.Id) + ",\"ok\":true,\"result\":{\"voices\":" + VoicesJson(synth) + "}}");
                 else if (job.Op == "ping") WriteRaw("{\"id\":" + Quote(job.Id) + ",\"ok\":true,\"result\":{\"engine\":\"sapi\",\"ready\":true,\"voices\":" + VoicesJson(synth) + "}}");
                 else WriteFailure(job.Id, "tts_bad_request", "Unknown operation.");
@@ -245,6 +398,59 @@ public static class SkyfallTtsBridge
                 lock (QueueLock) { if (current == job) current = null; }
             }
         }
+    }
+
+    private static void RunPlayWav(Job job)
+    {
+        byte[] wav = job.WavBytes;
+        if (wav == null || wav.Length < 44)
+        {
+            WriteFailure(job.Id, "tts_invalid_wav", "Invalid WAV audio buffer.");
+            return;
+        }
+        bool cancelBefore;
+        lock (QueueLock) { cancelBefore = job.Cancelled || cancelWavRequested; }
+        if (cancelBefore)
+        {
+            RespondCancelled(job);
+            return;
+        }
+
+        int durationMs = EstimateWavDurationMs(wav);
+        Stopwatch sw = Stopwatch.StartNew();
+        bool cancelled = false;
+        using (MemoryStream ms = new MemoryStream(wav, false))
+        using (SoundPlayer player = new SoundPlayer(ms))
+        {
+            activePlayer = player;
+            try
+            {
+                player.Load();
+                player.Play();
+                int waitMs = durationMs > 0 ? durationMs + 60 : 500;
+                int elapsed = 0;
+                while (elapsed < waitMs)
+                {
+                    bool shouldStop;
+                    lock (QueueLock) { shouldStop = job.Cancelled || cancelWavRequested; }
+                    if (shouldStop)
+                    {
+                        cancelled = true;
+                        try { player.Stop(); } catch { }
+                        break;
+                    }
+                    Thread.Sleep(15);
+                    elapsed += 15;
+                }
+            }
+            finally
+            {
+                activePlayer = null;
+            }
+        }
+        sw.Stop();
+        string elapsedStr = sw.Elapsed.TotalMilliseconds.ToString("0.##", CultureInfo.InvariantCulture);
+        WriteRaw("{\"id\":" + Quote(job.Id) + ",\"ok\":true,\"result\":{\"engine\":\"wav\",\"voice\":" + Quote(job.Voice) + ",\"elapsedMs\":" + elapsedStr + ",\"skipped\":false,\"cancelled\":" + (cancelled ? "true" : "false") + "}}");
     }
 
     private static void RunSpeak(Job job)
@@ -268,7 +474,7 @@ public static class SkyfallTtsBridge
         {
             s.Volume = job.Volume;
             s.Rate = job.Rate;
-            TrySelectVoice(s, job.Voice);
+            TrySelectVoice(s, job.Voice, job.Lang);
         }
         catch (Exception ex)
         {
@@ -296,8 +502,6 @@ public static class SkyfallTtsBridge
             WriteFailure(job.Id, "tts_failed", ex.Message);
             return;
         }
-        // Close the start/cancel race: a stop that arrived right after the
-        // pre-check may have cancelled nothing yet, so check again now.
         bool cancelAfter;
         lock (QueueLock) { cancelAfter = job.Cancelled; }
         if (cancelAfter)
@@ -339,14 +543,83 @@ try {
   Add-Type -AssemblyName System.Speech
   $speechAsm = [System.Speech.Synthesis.SpeechSynthesizer].Assembly.Location
   $refs = @($speechAsm)
-  if ($speechAsm) {
-    $coreDir = [System.IO.Path]::GetDirectoryName([System.Speech.Synthesis.SpeechSynthesizer].Assembly.Location)
-  }
   Add-Type -TypeDefinition $bridgeCode -ReferencedAssemblies $refs -Language CSharp
   [SkyfallTtsBridge]::Start()
   $bridgeReady = $true
 } catch {
   $bridgeError = $_.Exception.Message
+}
+
+# Optional Windows OneCore (WinRT) multilingual synthesizer (e.g. Microsoft Tolga tr-TR).
+$oneCoreReady = $false
+$oneCoreVoices = @()
+$oneCoreSynth = $null
+$asTaskGeneric = $null
+if ($bridgeReady) {
+  try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime] | Out-Null
+    $oneCoreVoices = @([Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices)
+    foreach ($ov in $oneCoreVoices) {
+      [SkyfallTtsBridge]::RegisterOneCoreVoice([string]$ov.DisplayName, [string]$ov.Language, [string]$ov.Gender)
+    }
+    $oneCoreSynth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+      $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    }) | Select-Object -First 1
+    if ($null -ne $oneCoreSynth -and $null -ne $asTaskGeneric -and $oneCoreVoices.Count -gt 0) {
+      $oneCoreReady = $true
+    }
+  } catch {
+    $oneCoreReady = $false
+  }
+}
+
+function Find-OneCoreVoice([string]$wanted, [string]$lang) {
+  if (-not $oneCoreReady) { return $null }
+  if ($wanted) {
+    foreach ($ov in $oneCoreVoices) {
+      if ($ov.DisplayName -eq $wanted -or $ov.Id -eq $wanted) { return $ov }
+    }
+  }
+  if ($lang) {
+    $prefix = ($lang.ToLowerInvariant() -split '[-_]')[0]
+    foreach ($ov in $oneCoreVoices) {
+      $vc = ([string]$ov.Language).ToLowerInvariant()
+      if ($vc.StartsWith($prefix + '-') -or $vc -eq $prefix) { return $ov }
+    }
+  }
+  return $null
+}
+
+function Try-SynthesizeOneCoreWav([string]$text, $voiceInfo, [int]$rate, [int]$volume) {
+  if (-not $oneCoreReady -or $null -eq $voiceInfo) { return $null }
+  try {
+    $oneCoreSynth.Voice = $voiceInfo
+    # Map SAPI rate (-10..10) to WinRT speaking rate (0.5..2.0)
+    $speakingRate = [Math]::Max(0.5, [Math]::Min(2.0, 1.0 + ($rate * 0.08)))
+    $oneCoreSynth.Options.SpeakingRate = $speakingRate
+    $op = $oneCoreSynth.SynthesizeTextToStreamAsync($text)
+    $netTask = $asTaskGeneric.MakeGenericMethod([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]).Invoke($null, @($op))
+    $netTask.Wait(15000) | Out-Null
+    if (-not $netTask.IsCompleted -or $netTask.IsFaulted) { return $null }
+    $winStream = $netTask.Result
+    $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($winStream)
+    $ms = New-Object System.IO.MemoryStream
+    try {
+      $netStream.CopyTo($ms)
+      $bytes = $ms.ToArray()
+    } finally {
+      $ms.Dispose()
+      $netStream.Dispose()
+      $winStream.Dispose()
+    }
+    if ($bytes.Length -lt 44) { return $null }
+    [SkyfallTtsBridge]::ScalePcm16Wav($bytes, $volume)
+    return $bytes
+  } catch {
+    return $null
+  }
 }
 
 if (-not $bridgeReady) {
@@ -390,6 +663,18 @@ while ($true) {
       [SkyfallTtsBridge]::HandleStop($id)
       continue
     }
+    if ($op -eq 'play_wav') {
+      $b64 = ''
+      if ($null -ne $req.wavBase64) { $b64 = [string]$req.wavBase64 }
+      if (-not $b64) {
+        [SkyfallTtsBridge]::WriteFailure($id, 'tts_invalid_wav', 'Empty WAV payload.')
+        continue
+      }
+      $wavBytes = [Convert]::FromBase64String($b64)
+      $voiceLabel = if ($null -ne $req.voice) { [string]$req.voice } else { '' }
+      [SkyfallTtsBridge]::EnqueueWav($id, $wavBytes, $voiceLabel)
+      continue
+    }
     if ($op -eq 'speak') {
       $text = ''
       if ($null -ne $req.text) { $text = [string]$req.text }
@@ -409,12 +694,26 @@ while ($true) {
 
       $voice = ''
       if ($null -ne $req.voice) { $voice = [string]$req.voice }
+      $lang = ''
+      if ($null -ne $req.lang) { $lang = [string]$req.lang }
 
-      [SkyfallTtsBridge]::Enqueue($id, 'speak', $text, $voice, $rate, $volume)
+      # Prefer Windows OneCore voice when explicitly chosen or when matching requested language (e.g. Microsoft Tolga for tr-TR).
+      if ($text.Length -gt 0 -and $oneCoreReady -and ($voice -or $lang)) {
+        $oc = Find-OneCoreVoice $voice $lang
+        if ($null -ne $oc) {
+          $wavBytes = Try-SynthesizeOneCoreWav $text $oc $rate $volume
+          if ($null -ne $wavBytes) {
+            [SkyfallTtsBridge]::EnqueueWav($id, $wavBytes, [string]$oc.DisplayName)
+            continue
+          }
+        }
+      }
+
+      [SkyfallTtsBridge]::Enqueue($id, 'speak', $text, $voice, $lang, $rate, $volume)
       continue
     }
     if ($op -eq 'voices' -or $op -eq 'ping') {
-      [SkyfallTtsBridge]::Enqueue($id, $op, '', '', 0, 100)
+      [SkyfallTtsBridge]::Enqueue($id, $op, '', '', '', 0, 100)
       continue
     }
     [SkyfallTtsBridge]::WriteFailure($id, 'tts_bad_request', 'Unknown operation.')

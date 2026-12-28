@@ -97,6 +97,7 @@ const api: SkyfallBridge = {
   armHelper: () => invoke("skyfall:arm-helper") as Promise<ConfigUpdateResult>,
   minimize: () => invoke("skyfall:window-minimize") as Promise<void>,
   close: () => invoke("skyfall:window-close") as Promise<void>,
+  dismissFromScreen: () => invoke("skyfall:dismiss-screen") as Promise<void>,
   setAlwaysOnTop: (on: boolean) => invoke("skyfall:window-always-on-top", on) as Promise<void>,
   setPanelVisible: (visible: boolean) =>
     invoke("skyfall:panel-visible", visible) as Promise<ConfigUpdateResult>,
@@ -141,6 +142,9 @@ const api: SkyfallBridge = {
   },
   onLiveAudio: (cb: (event: LiveAudioEvent) => void) => {
     ipcRenderer.on("skyfall:live-audio", (_event, event: LiveAudioEvent) => cb(event));
+  },
+  onFocusInput: (cb: () => void) => {
+    ipcRenderer.on("skyfall:focus-input", () => cb());
   },
   uiReady: () => invoke("skyfall:ui-ready") as Promise<void>,
 };

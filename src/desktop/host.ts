@@ -111,8 +111,10 @@ import {
   type SttStopReason,
 } from "../voice/stt.ts";
 import {
+  PiperTtsEngine,
   SapiTtsEngine,
   createTtsEngine,
+  type PiperTtsOptions,
   type SapiTtsOptions,
   type TtsEngine,
   type TtsVoiceInfo,
@@ -4201,14 +4203,17 @@ export class AgentHost {
     }
   }
 
-  // Lists installed SAPI voices for the settings picker; never throws upward.
+  // Lists installed/available voices for the settings picker; never throws upward.
   async listTtsVoices(): Promise<TtsVoiceInfo[]> {
     if (this.disposed) return [];
     try {
       const existing = this.ttsEngine;
-      if (existing instanceof SapiTtsEngine) return await existing.listVoices();
-      const temp = this.createTts("system", this.ttsOptions());
-      if (!(temp instanceof SapiTtsEngine)) {
+      if (existing instanceof PiperTtsEngine || existing instanceof SapiTtsEngine) {
+        return await existing.listVoices();
+      }
+      const mode = this.config.voice.tts === "neural" ? "neural" : "system";
+      const temp = this.createTts(mode, this.ttsOptions());
+      if (!(temp instanceof PiperTtsEngine) && !(temp instanceof SapiTtsEngine)) {
         temp?.dispose();
         return [];
       }
@@ -6327,13 +6332,15 @@ export class AgentHost {
     this.emitAgent({ type: "voice", event: { kind: "error", scope, code, message }, at: this.now() });
   }
 
-  private ttsOptions(): SapiTtsOptions {
+  private ttsOptions(): PiperTtsOptions {
     const voice = this.config.voice;
     const voiceName = voice.ttsVoice.trim();
     return {
       ...(voiceName ? { voice: voiceName } : {}),
       rate: voice.ttsRate,
       volume: voice.ttsVolume,
+      fallbackLanguage: this.config.general.language,
+      allowDownload: !this.config.privacy.localOnly,
     };
   }
 
@@ -6417,6 +6424,9 @@ export class AgentHost {
       prevVoice.ttsVoice !== nextVoice.ttsVoice ||
       prevVoice.ttsRate !== nextVoice.ttsRate ||
       prevVoice.ttsVolume !== nextVoice.ttsVolume ||
+      (nextVoice.tts === "neural" &&
+        (previous.general.language !== next.general.language ||
+          previous.privacy.localOnly !== next.privacy.localOnly)) ||
       disabledNow;
     if (ttsChanged) {
       this.stopSpeakingInternal();
@@ -6566,7 +6576,8 @@ export class AgentHost {
             ? "whisper.cpp"
             : "windows-speech");
     const ttsBackend =
-      this.ttsEngine?.backend ?? (voice.tts === "off" ? "off" : "sapi");
+      this.ttsEngine?.backend ??
+      (voice.tts === "off" ? "off" : voice.tts === "neural" ? "piper_neural" : "sapi");
     const sttError =
       voice.stt === "provider" ? PROVIDER_STT_UNAVAILABLE_MESSAGE : this.sttError;
     const liveAvailable =

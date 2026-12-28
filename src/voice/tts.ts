@@ -7,8 +7,9 @@ import {
   normalizeSpeechText,
   resolveVoiceScript,
 } from "./common.ts";
+import { detectSpeechLanguage } from "./language-detect.ts";
 
-export type TtsMode = "system" | "local" | "off";
+export type TtsMode = "neural" | "system" | "local" | "off";
 
 export interface TtsResult {
   backend: string;
@@ -20,6 +21,7 @@ export interface TtsResult {
 
 export interface TtsSpeakOptions {
   timeoutMs?: number;
+  lang?: string;
 }
 
 export interface TtsVoiceInfo {
@@ -136,8 +138,10 @@ export class SapiTtsEngine implements TtsEngine {
       if (generation !== this.generation) {
         throw new VoiceError("tts_stopped", "Speech was interrupted.");
       }
+      const lang = (options.lang ?? detectSpeechLanguage(clean, "en")).trim();
       const request: Record<string, unknown> = { id: "", op: "speak", text: clean };
       if (this.options.voice) request.voice = this.options.voice;
+      if (lang) request.lang = lang;
       if (this.options.volume !== undefined) request.volume = this.options.volume;
       if (this.options.rate !== undefined) request.rate = this.options.rate;
       const record = await this.send(request, timeoutMs, generation);
@@ -159,6 +163,50 @@ export class SapiTtsEngine implements TtsEngine {
         skipped: result.skipped === true,
         textLength,
       } satisfies TtsResult;
+    });
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  playWav(
+    wavBuffer: Buffer,
+    voiceName = "",
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  ): Promise<{ elapsedMs: number }> {
+    if (this.disposed) {
+      return Promise.reject(new VoiceError("tts_disposed", "TTS engine has been disposed."));
+    }
+    if (!wavBuffer || wavBuffer.length < 44) {
+      return Promise.reject(new VoiceError("tts_invalid_wav", "Invalid WAV audio buffer."));
+    }
+    const generation = this.generation;
+    const run = this.queue.then(async () => {
+      if (this.disposed) {
+        throw new VoiceError("tts_disposed", "TTS engine has been disposed.");
+      }
+      if (generation !== this.generation) {
+        throw new VoiceError("tts_stopped", "Speech was interrupted.");
+      }
+      const record = await this.send(
+        { id: "", op: "play_wav", wavBase64: wavBuffer.toString("base64"), voice: voiceName },
+        timeoutMs,
+        generation,
+      );
+      if (generation !== this.generation) {
+        throw new VoiceError("tts_stopped", "Speech was interrupted.");
+      }
+      const result =
+        typeof record.result === "object" && record.result !== null
+          ? (record.result as Record<string, unknown>)
+          : {};
+      const reported =
+        typeof result.elapsedMs === "number" && Number.isFinite(result.elapsedMs) && result.elapsedMs >= 0
+          ? result.elapsedMs
+          : 0;
+      return { elapsedMs: Math.round(reported * 100) / 100 };
     });
     this.queue = run.then(
       () => undefined,
@@ -373,7 +421,12 @@ export class SapiTtsEngine implements TtsEngine {
   }
 }
 
-export function createTtsEngine(mode: string, options: SapiTtsOptions = {}): TtsEngine | null {
+import { PiperTtsEngine, type PiperTtsOptions } from "./piper.ts";
+
+export { PiperTtsEngine, type PiperTtsOptions };
+
+export function createTtsEngine(mode: string, options: PiperTtsOptions = {}): TtsEngine | null {
+  if (mode === "neural") return new PiperTtsEngine(options);
   if (mode === "system" || mode === "local") return new SapiTtsEngine(options);
   return null;
 }

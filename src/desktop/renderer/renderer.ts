@@ -1232,7 +1232,7 @@ function renderComposer(): void {
               ? "Mikrofonu aç"
               : "Mikrofonu kapat (sessiz)"
             : "Dinlemeyi durdur"
-          : `Sesli komut başlat · ${voice.hotkey}`;
+          : "Sesli komut başlat";
 
   // Live voice bar: phase, waveform (level driven from host IPC), partial
   // caption and local Whisper setup progress.
@@ -5639,8 +5639,8 @@ function buildVoiceTab(panel: HTMLElement): void {
     fToggle("Bas-konuş", "voice.pushToTalk", {
       help: "Bas-konuş kapalıyken her komut uyandırma kelimesiyle başlamalıdır; canlı modda uyandırma sonrası takip penceresi açılır.",
     }),
-    fText("Bas-konuş kısayolu", "voice.hotkey", {
-      help: "Örn. Ctrl+Shift+Space (Electron hızlandırıcı biçimi).",
+    fText("Skyfall'ı ekrana getir kısayolu", "voice.hotkey", {
+      help: "Varsayılan Ctrl+Shift+Space. Skyfall'ı ekrana geri getirir, mikrofonu açmaz. Esc ekrandan gizler.",
     }),
     fText("Uyandırma kelimesi", "voice.wakeWord", { level: "advanced" }),
     fSelect(
@@ -5731,16 +5731,17 @@ function buildVoiceTab(panel: HTMLElement): void {
       "Seslendirme",
       "voice.tts",
       [
-        { value: "system", label: "Sistem sesi (SAPI)" },
-        { value: "local", label: "Yerel System.Speech (SAPI)" },
-        { value: "off", label: "Kapalı" },
+        { value: "neural", label: t(activeLang(), "tts.engine.neural") },
+        { value: "system", label: t(activeLang(), "tts.engine.system") },
+        { value: "local", label: t(activeLang(), "tts.engine.local") },
+        { value: "off", label: t(activeLang(), "tts.engine.off") },
       ],
-      { help: "Skyfall yanıtları ve 'say' mesajları yerel SAPI sesiyle okunur." },
+      { help: "Her dilde doğal ses: dil otomatik algılanır (Türkçe, İngilizce, Almanca, Arapça, Rusça, Çince ve 60+ dil). İnternet veya yerel model yoksa otomatik olarak Windows OneCore / SAPI sesine düşer." },
     ),
-    fText("Seslendirme sesi (SAPI)", "voice.ttsVoice", {
+    fText("Seslendirme sesi (isteğe bağlı)", "voice.ttsVoice", {
       level: "advanced",
-      placeholder: "Varsayılan sistem sesi",
-      help: "Kurulu Windows ses adı; boş bırakılırsa sistem varsayılanı kullanılır. Kurulu sesleri aşağıdaki seçiciden görebilirsiniz.",
+      placeholder: "Otomatik (dile göre seçilir)",
+      help: "Boş bırakılırsa metnin diline göre en iyi neural/Windows sesi otomatik seçilir. Örn. tr_TR-dfki-medium veya Microsoft Tolga.",
     }),
     fNumber("Konuşma hızı", "voice.ttsRate", {
       level: "advanced",
@@ -5759,15 +5760,15 @@ function buildVoiceTab(panel: HTMLElement): void {
     }),
   ]);
 
-  if (levelAtLeast(activeLevel, "advanced")) {
+  {
     const pickerGroup = h("section", "settings-group");
     pickerGroup.dataset.groupTitle = "SES SEÇİCİ";
     pickerGroup.append(h("div", "settings-group-title", "SES SEÇİCİ"));
     const field = h("div", "field field-wide");
     const info = h("div", "field-info");
     info.append(
-      h("span", "field-label", "Kurulu SAPI sesleri"),
-      h("span", "field-help", "Seslendirme için Windows'ta kurulu seslerden birini seçin."),
+      h("span", "field-label", "Çok dilli Neural & Windows sesleri"),
+      h("span", "field-help", "Boş bırakırsanız her cümle kendi dilinde otomatik okunur. İstediğiniz sesi seçebilir veya tek tıkla deneyebilirsiniz."),
     );
     const row = h("div", "key-row config-transfer-row");
     const loadButton = h(
@@ -5796,11 +5797,39 @@ function buildVoiceTab(panel: HTMLElement): void {
           renderSettingsTab(true);
         });
     });
-    row.append(loadButton);
+    const testSpeakButton = h("button", "btn btn-primary btn-sm", t(activeLang(), "tts.test_button"));
+    testSpeakButton.type = "button";
+    testSpeakButton.id = "voice-test-speak";
+    testSpeakButton.disabled = !voice.enabled || voice.tts.mode === "off";
+    testSpeakButton.addEventListener("click", () => {
+      testSpeakButton.disabled = true;
+      const sample = t(activeLang(), "tts.test_sample");
+      void skyfall
+        .speak(sample)
+        .then((res) => {
+          testSpeakButton.disabled = !voice.enabled || voice.tts.mode === "off";
+          if (!res.ok) {
+            voiceNotice = { text: res.message, tone: "error" };
+            renderSettingsTab(true);
+          } else {
+            voiceNotice = { text: "Ses testi tamamlandı.", tone: "ok" };
+            renderSettingsTab(true);
+          }
+        })
+        .catch((error: unknown) => {
+          testSpeakButton.disabled = !voice.enabled || voice.tts.mode === "off";
+          voiceNotice = {
+            text: error instanceof Error ? error.message : "Ses testi başarısız.",
+            tone: "error",
+          };
+          renderSettingsTab(true);
+        });
+    });
+    row.append(testSpeakButton, loadButton);
     field.append(info, row);
     if (ttsVoices) {
       const choices = h("div", "voice-choices");
-      const defaultChoice = h("button", "btn btn-sm", "Sistem varsayılanı");
+      const defaultChoice = h("button", "btn btn-sm", "Otomatik (dile göre)");
       defaultChoice.type = "button";
       defaultChoice.setAttribute("aria-pressed", String(!voice.ttsVoice));
       if (!voice.ttsVoice) defaultChoice.classList.add("btn-primary");
@@ -5810,7 +5839,7 @@ function buildVoiceTab(panel: HTMLElement): void {
       });
       choices.append(defaultChoice);
       if (ttsVoices.length === 0) {
-        choices.append(h("span", "field-help", "Kurulu SAPI sesi bulunamadı."));
+        choices.append(h("span", "field-help", "Ses bulunamadı."));
       }
       for (const item of ttsVoices) {
         const choice = h(
@@ -5835,7 +5864,7 @@ function buildVoiceTab(panel: HTMLElement): void {
 
   addNote(
     panel,
-    "Uyandırma kelimesi yalnızca bas-konuş kapalıyken zorunludur; canlı modda uyandırma sonrası takip penceresi boyunca ek komutlar doğrudan dinlenir. Canlı ses tüm metin tabanlı modellerle çalışır; modelin yerel 'live' ses desteği gerekmez. Yerel Whisper seçiliyken ses bulutla paylaşılmaz; Gemini Live yalnızca açık anahtar ve izinlerle sesi buluta gönderir.",
+    "Neural modda 67+ dil desteklenir (Piper ONNX yerelde çalışır, API anahtarı gerekmez). Metnin dili otomatik algılanır; çevrimdışı modda veya yerel model henüz inmediğinde Windows OneCore (örn. Microsoft Tolga) / SAPI sesi anında devreye girer. Ctrl+Shift+Space Skyfall'ı ekrana getirir (mikrofon açmaz); Esc ekrandan gizler.",
   );
 }
 
@@ -8010,6 +8039,11 @@ function wireEvents(): void {
     if (!settingsDrawer.hidden) {
       closeSettings();
       event.preventDefault();
+      return;
+    }
+    if (!onboardingVisible()) {
+      event.preventDefault();
+      void skyfall.dismissFromScreen().catch(() => {});
     }
   });
 
@@ -8035,6 +8069,9 @@ async function init(): Promise<void> {
   skyfall.onVoiceCaptureCommand((command) => handleVoiceCaptureCommand(command));
   skyfall.onVoiceLevel((level) => applyVoiceLevel(level));
   skyfall.onLiveAudio((event) => handleLiveAudioEvent(event));
+  skyfall.onFocusInput(() => {
+    taskInput.focus();
+  });
   void skyfall.voiceCaptureReady().catch(() => {});
   const initial = await skyfall.getState();
   if (initial) applyState(initial);

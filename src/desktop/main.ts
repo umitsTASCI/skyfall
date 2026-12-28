@@ -136,6 +136,8 @@ let mainWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
 let panelRendererReady = false;
 let mainRendererReady = false;
+let screenDismissed = false;
+let lastDismissedSurface: "panel" | "main" = "panel";
 let overlayWindows = new Map<number, OverlayEntry>();
 let overlayActive = false;
 let overlayPressed = false;
@@ -308,11 +310,11 @@ function validateAccelerator(raw: string): string | null {
 function applyVoiceHotkey(state: HostState): void {
   if (SMOKE) return;
   const voice = state.config.voice;
-  const shouldListen = voice.enabled && voice.stt !== "off" && voice.stt !== "provider";
   let desired: string | null = null;
   let error: string | undefined;
-  if (shouldListen) {
-    desired = validateAccelerator(voice.hotkey);
+  const rawHotkey = voice.hotkey.trim();
+  if (rawHotkey.length > 0) {
+    desired = validateAccelerator(rawHotkey);
     if (!desired) error = "Geçersiz kısayol biçimi (örn. Ctrl+Shift+Space).";
   }
   if (registeredVoiceHotkey !== null && registeredVoiceHotkey !== desired) {
@@ -326,10 +328,7 @@ function applyVoiceHotkey(state: HostState): void {
   if (desired !== null && registeredVoiceHotkey === null) {
     try {
       const registered = globalShortcut.register(desired, () => {
-        const current = host;
-        if (!current) return;
-        if (current.getState().voice.listening) current.stopListening();
-        else current.startListening("hotkey");
+        summonSkyfallFromHotkey();
       });
       if (registered) registeredVoiceHotkey = desired;
       else error = "Kısayol kaydedilemedi; başka bir uygulama kullanıyor olabilir.";
@@ -349,7 +348,42 @@ function applyVoiceHotkey(state: HostState): void {
   }
 }
 
+function dismissFromScreen(source: "panel" | "main"): void {
+  screenDismissed = true;
+  lastDismissedSurface = source;
+  const panel = panelWindow;
+  if (panel && !panel.isDestroyed() && panel.isVisible()) {
+    panel.hide();
+  }
+  const main = mainWindow;
+  if (main && !main.isDestroyed() && main.isVisible()) {
+    main.hide();
+  }
+}
+
+function summonSkyfallFromHotkey(): void {
+  screenDismissed = false;
+  const state = host?.getState() ?? null;
+  const panelAllowed = Boolean(state && shouldShowFloatingPanel(state.config.general));
+  if (panelAllowed && lastDismissedSurface === "panel") {
+    let win = panelWindow;
+    if (!win || win.isDestroyed()) {
+      panelWindow = createPanelWindow();
+      win = panelWindow;
+    }
+    if (win && !win.isDestroyed()) {
+      showPanelWindow(win);
+      win.focus();
+      sendToRendererWindow(win, "skyfall:focus-input");
+      return;
+    }
+  }
+  showMainWindow();
+  sendToRendererWindow(mainWindow, "skyfall:focus-input");
+}
+
 function showMainWindow(): void {
+  screenDismissed = false;
   const win = mainWindow;
   if (!win || win.isDestroyed()) {
     mainWindow = createWindow("shown");
@@ -531,7 +565,7 @@ function showPanelWindow(win: BrowserWindow): void {
 }
 
 function panelShouldStayVisible(): boolean {
-  if (calibrationActive) return false;
+  if (calibrationActive || screenDismissed) return false;
   if (!host) return false;
   return shouldShowFloatingPanel(host.getState().config.general);
 }
@@ -610,6 +644,7 @@ function stopPanelWatchdog(): void {
 
 function setPanelPreference(visible: boolean): ConfigUpdateResult {
   if (!host) return { ok: false, errors: ["Host not ready."] };
+  if (visible === true) screenDismissed = false;
   const result = host.updateConfig({ general: { floatingPanel: visible === true } });
   if (result.ok) applyShellPreferences(result.state);
   return result;
@@ -618,7 +653,7 @@ function setPanelPreference(visible: boolean): ConfigUpdateResult {
 function syncPanelVisibility(state: HostState): void {
   const win = panelWindow;
   if (!win || win.isDestroyed()) return;
-  if (calibrationActive) {
+  if (calibrationActive || screenDismissed) {
     if (win.isVisible()) win.hide();
     return;
   }
@@ -1272,6 +1307,11 @@ function registerIpc(): void {
     const result = host?.setMode(mode) ?? { ok: false, errors: ["Host not ready."] };
     if (result.ok) applyShellPreferences(result.state);
     return result;
+  });
+  ipcMain.handle("skyfall:dismiss-screen", (event) => {
+    const role = senderRole(event);
+    if (role === null) throw new Error("Unauthorized IPC sender.");
+    dismissFromScreen(role);
   });
   ipcMain.handle("skyfall:export-config-file", async (event): Promise<ConfigFileExportResult> => {
     assertSender(event);
@@ -2280,6 +2320,7 @@ async function finishSmoke(): Promise<void> {
     rendererErrors.push(error instanceof Error ? error.message : "Smoke script failed.");
   }
   let panelOk = false;
+  let dismissSummonOk = false;
   let panelDiag: Record<string, unknown> | null = null;
   try {
     const panel = panelWindow;
@@ -2361,6 +2402,18 @@ async function finishSmoke(): Promise<void> {
         hideOk &&
         showOk &&
         toggleSynced;
+
+      // Verify Esc dismiss hides Skyfall (watchdog must NOT pop it back) and
+      // Ctrl+Shift+Space summon brings it back without opening the microphone.
+      dismissFromScreen("panel");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      panelWatchdogTick();
+      const stayedHidden = !panel.isVisible() && screenDismissed === true;
+      summonSkyfallFromHotkey();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const summonedBack = panel.isVisible() && screenDismissed === false;
+      const micStayedClosed = host?.getState().voice.listening === false;
+      dismissSummonOk = stayedHidden && summonedBack && micStayedClosed;
     }
   } catch (error) {
     rendererErrors.push(error instanceof Error ? error.message : "Smoke panel check failed.");
@@ -2379,6 +2432,7 @@ async function finishSmoke(): Promise<void> {
     modeSwitchOk,
     reasoningUxOk,
     panelOk,
+    dismissSummonOk,
     ...(panelOk ? {} : { panelDiag }),
     tabCount,
     title,
@@ -2395,6 +2449,7 @@ async function finishSmoke(): Promise<void> {
     modeSwitchOk &&
     reasoningUxOk &&
     panelOk &&
+    dismissSummonOk &&
     tabCount >= 10 &&
     rendererErrors.length === 0 &&
     base.configLoadError === null &&

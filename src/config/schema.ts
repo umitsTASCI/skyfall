@@ -81,7 +81,7 @@ export interface SkyfallConfig {
     hotkey: string;
     wakeWord: string;
     stt: "local_whisper" | "provider" | "off";
-    tts: "system" | "local" | "off";
+    tts: "neural" | "system" | "local" | "off";
     localWhisperModel: string;
     language: string;
     silenceMs: number;
@@ -405,7 +405,7 @@ export function createDefaultConfig(): SkyfallConfig {
       hotkey: "Ctrl+Shift+Space",
       wakeWord: "skyfall",
       stt: "local_whisper",
-      tts: "system",
+      tts: "neural",
       localWhisperModel: "base",
       language: "auto",
       silenceMs: 600,
@@ -621,7 +621,7 @@ const CONFIG_SPEC = obj({
     hotkey: str(),
     wakeWord: str(),
     stt: str(["local_whisper", "provider", "off"]),
-    tts: str(["system", "local", "off"]),
+    tts: str(["neural", "system", "local", "off"]),
     localWhisperModel: str(),
     language: str(),
     silenceMs: num(300, 3000, true),
