@@ -502,6 +502,47 @@ test("floating panel: reply rail sits at the bottom and grows downward with the 
   assert.match(panelTs, /inner\.type === "done"/, "done messages must feed the reply rail");
 });
 
+test("floating panel: collapsed orb launcher, activity ticker and quick settings", () => {
+  // Starts as an icon-only launcher; the composer and telemetry stay hidden
+  // until the orb is clicked.
+  assert.match(panelHtml, /id="panel-shell"[^>]*data-open="false"/);
+  assert.match(panelHtml, /id="panel-form"[^>]*hidden/);
+  assert.match(panelHtml, /id="panel-telemetry"[^>]*hidden/);
+  const ids = new Set(htmlIds(panelHtml));
+  for (const id of ["panel-launcher", "panel-quick", "panel-activity", "panel-activity-text"]) {
+    assert.ok(ids.has(id), `panel.html missing #${id}`);
+  }
+  // Agent activity ticker stays outside the hidden form/telemetry so it is
+  // visible while collapsed, and is a single-line ellipsis ticker.
+  const formStart = panelHtml.indexOf('id="panel-form"');
+  const formEnd = panelHtml.indexOf("</form>", formStart);
+  const activityIndex = panelHtml.indexOf('id="panel-activity"');
+  assert.ok(activityIndex > formEnd, "activity ticker must live outside the composer form");
+  const tickerRule = panelCss.match(/\.panel-activity-text\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(tickerRule, /text-overflow:\s*ellipsis/);
+  assert.match(tickerRule, /white-space:\s*nowrap/);
+  assert.match(panelCss, /\.panel-shell\[data-open="false"\]\s+\.panel-activity/);
+  // Automation hooks: the launcher opens the composer, the quick button opens
+  // the main window on General settings, and the activity feed only prints
+  // normalized action kinds + coordinates (never raw action payloads).
+  assert.match(panelTs, /launcher\.addEventListener\("click",\s*\(\)\s*=>\s*setPanelOpen\(true,\s*true\)\)/);
+  assert.match(panelTs, /quickButton\.addEventListener\("click",\s*\(\)\s*=>\s*openMain\("general"\)\)/);
+  assert.match(panelTs, /inner\.type === "thought"/);
+  assert.match(panelTs, /describeActivityAction/);
+  const tickerWrites = [...panelTs.matchAll(/activityText\.textContent\s*=\s*([^;]+);/g)].map(
+    (match) => (match[1] ?? "").trim(),
+  );
+  assert.deepEqual(tickerWrites, ["activityLine"], "activity ticker must only show the sanitized activity line");
+  // Expanded and collapsed states both animate.
+  assert.match(panelCss, /@keyframes\s+panel-unfurl/);
+  assert.match(panelCss, /@keyframes\s+panel-orb-collapse/);
+  assert.match(panelCss, /\.panel-shell\.is-opening\s+\.panel-form/);
+  // The session emits a safe thought marker (turn only, no raw chain-of-thought).
+  const sessionTs = readFileSync(join(ROOT, "src", "core", "session.ts"), "utf8");
+  assert.match(sessionTs, /\|\s*\{\s*type:\s*"thought";\s*turn:\s*number\s*\}/);
+  assert.match(sessionTs, /this\.emit\(\{\s*type:\s*"thought",\s*turn\s*\}\)/);
+});
+
 test("mode switching and universal thinking level hooks exist across main window and panel", () => {
   const mainIds = new Set([...htmlIds(mainHtml), ...runtimeIdLiterals(rendererTs)]);
   for (const id of [

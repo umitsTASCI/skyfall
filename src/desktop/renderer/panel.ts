@@ -23,7 +23,9 @@ const shell = byId<HTMLElement>("panel-shell");
 const content = byId<HTMLDivElement>("panel-content");
 const statusPill = byId<HTMLSpanElement>("panel-status-pill");
 const statusText = byId<HTMLSpanElement>("panel-status-text");
+const launcher = byId<HTMLButtonElement>("panel-launcher");
 const openMainButton = byId<HTMLButtonElement>("panel-open-main");
+const quickButton = byId<HTMLButtonElement>("panel-quick");
 const settingsButton = byId<HTMLButtonElement>("panel-settings");
 const hideButton = byId<HTMLButtonElement>("panel-hide");
 const providerLabel = byId<HTMLSpanElement>("panel-provider");
@@ -35,6 +37,9 @@ const modeConfirmCancel = byId<HTMLButtonElement>("panel-mode-confirm-cancel");
 const modeConfirmOk = byId<HTMLButtonElement>("panel-mode-confirm-ok");
 const modeOptionButtons = [...modePicker.querySelectorAll<HTMLButtonElement>("[data-mode-option]")];
 const statusLine = byId<HTMLDivElement>("panel-status-line");
+const telemetry = byId<HTMLDivElement>("panel-telemetry");
+const activityBox = byId<HTMLDivElement>("panel-activity");
+const activityText = byId<HTMLSpanElement>("panel-activity-text");
 const form = byId<HTMLFormElement>("panel-form");
 const taskInput = byId<HTMLInputElement>("panel-task-input");
 const micButton = byId<HTMLButtonElement>("panel-mic-button");
@@ -91,12 +96,111 @@ let liveCaption = "";
 // Last written assistant reply (streamed voice, tool say, done or finished).
 let liveReplyText = "";
 let smoothedVoiceLevel = 0;
+let panelOpen = false;
 let sheetOpen = false;
 let modePickerOpen = false;
 let pendingPanelMode: AgentMode | null = null;
 
+type ActivityTone = "idle" | "active" | "thought" | "warn" | "danger" | "ok";
+let activityLine = "";
+let activityTone: ActivityTone = "idle";
+let activityHistory: string[] = [];
+
 function panelLang(): AppLanguage {
   return normalizeLanguage(state?.config.general.language);
+}
+
+function actionKindLabel(kind: string): string {
+  const key = `action.${kind}`;
+  const label = t(panelLang(), key);
+  return label === key ? kind : label;
+}
+
+// Compact, safe activity summary. It only ever includes the action kind and
+// normalized target coordinates — never typed text, clipboard data, shell
+// commands, URLs or provider reasoning content.
+function describeActivityAction(
+  record: { action?: unknown; target?: { x: number; y: number }; executed?: boolean },
+  prefix?: string,
+): string {
+  const raw = record.action as { action?: unknown } | null | undefined;
+  const kind = typeof raw?.action === "string" ? raw.action : "action";
+  let line = actionKindLabel(kind);
+  if (
+    record.target &&
+    Number.isFinite(record.target.x) &&
+    Number.isFinite(record.target.y)
+  ) {
+    line += ` (${Math.round(record.target.x)}, ${Math.round(record.target.y)})`;
+  }
+  const mode = state?.config.agent.mode;
+  const lang = panelLang();
+  if (record.executed === false) {
+    line += ` · ${t(lang, mode === "dry_run" || mode === "guide" ? "panel.activity.planned" : "panel.activity.failed")}`;
+  }
+  return prefix ? `${prefix} · ${line}` : line;
+}
+
+function renderActivity(): void {
+  const hasLine = activityLine.length > 0;
+  activityBox.hidden = !hasLine;
+  activityBox.dataset.tone = hasLine ? activityTone : "idle";
+  activityBox.dataset.busy = String(busy);
+  activityText.textContent = activityLine;
+  activityBox.title = activityHistory.length > 0 ? activityHistory.join("\n") : activityLine;
+  activityBox.setAttribute("aria-label", t(panelLang(), "panel.activity_label"));
+}
+
+function setActivity(text: string, tone: ActivityTone = "active"): void {
+  const next = text.length > 0 ? truncate(text, 160) : "";
+  if (next === activityLine && tone === activityTone) {
+    renderActivity();
+    return;
+  }
+  activityLine = next;
+  activityTone = next ? tone : "idle";
+  if (next.length > 0) {
+    if (activityHistory[activityHistory.length - 1] !== next) {
+      activityHistory.push(next);
+      if (activityHistory.length > 12) activityHistory.shift();
+    }
+    activityBox.classList.remove("is-fresh");
+    void activityBox.offsetWidth;
+    activityBox.classList.add("is-fresh");
+  }
+  renderActivity();
+}
+
+function setPanelOpen(open: boolean, focusInput = false): void {
+  if (panelOpen === open) {
+    if (open && focusInput) {
+      taskInput.focus();
+      taskInput.select();
+    }
+    return;
+  }
+  panelOpen = open;
+  shell.dataset.open = String(open);
+  launcher.hidden = open;
+  form.hidden = !open;
+  telemetry.hidden = !open;
+  launcher.setAttribute("aria-expanded", String(open));
+  if (!open) {
+    if (modePickerOpen) setModePickerOpen(false);
+    if (sheetOpen) setSheetOpen(false);
+  }
+  shell.classList.remove("is-opening", "is-closing");
+  void shell.offsetWidth;
+  shell.classList.add(open ? "is-opening" : "is-closing");
+  render();
+  if (open && focusInput) {
+    window.requestAnimationFrame(() => {
+      if (!panelOpen) return;
+      taskInput.focus();
+      taskInput.select();
+    });
+  }
+  reportHeight();
 }
 
 function setModePickerOpen(open: boolean): void {
@@ -220,6 +324,7 @@ function activeProvider(): ProviderSummary | undefined {
 /* ---------- Rendering ---------- */
 
 function render(): void {
+  renderActivity();
   if (!state) {
     statusText.textContent = "Bağlanıyor";
     statusPill.dataset.tone = "idle";
@@ -270,6 +375,11 @@ function render(): void {
   }
   statusText.textContent = pillLabel;
   statusPill.dataset.tone = pillTone;
+  launcher.dataset.tone = pillTone;
+  launcher.title = t(lang, "panel.launcher_open");
+  launcher.setAttribute("aria-label", launcher.title);
+  quickButton.title = t(lang, "panel.quick_settings");
+  quickButton.setAttribute("aria-label", quickButton.title);
 
   // Status line
   let line = t(lang, "panel.status_idle");
@@ -512,12 +622,13 @@ function showKill(ts: number): void {
   approveButton.disabled = false;
   denyButton.disabled = false;
   killBox.hidden = false;
+  setActivity(t(panelLang(), "panel.activity.kill"), "danger");
   render();
 }
 
 function handleAgentEvent(event: AgentEventView): void {
   switch (event.type) {
-    case "run_started":
+    case "run_started": {
       busy = true;
       lastSubmittedTask = event.task;
       lastOutcome = null;
@@ -529,14 +640,23 @@ function handleAgentEvent(event: AgentEventView): void {
       if (event.providerId !== "gemini-live" && event.providerId !== "openai-realtime") {
         liveReplyText = "";
       }
-      render();
+      setActivity(t(panelLang(), "panel.activity.started"), "active");
+      // Submitting a task (typed or spoken) folds the composer back down to
+      // the floating icon so the panel stays out of the way while it works.
+      if (panelOpen) setPanelOpen(false);
+      else render();
       return;
+    }
     case "provider_fallback":
       lastOutcome = {
         label: "Yedek sağlayıcıya geçildi",
         detail: `${event.to}${event.reason ? ` · ${event.reason}` : ""}`,
         tone: "warn",
       };
+      setActivity(
+        t(panelLang(), "panel.activity.fallback", { provider: event.to }),
+        "warn",
+      );
       render();
       return;
     case "approval_request":
@@ -545,12 +665,22 @@ function handleAgentEvent(event: AgentEventView): void {
       approveButton.disabled = false;
       denyButton.disabled = false;
       lastError = "";
+      setActivity(
+        t(panelLang(), "panel.activity.approval", {
+          action: actionKindLabel(event.action.action),
+        }),
+        "warn",
+      );
       render();
       tickApproval();
       return;
     case "approval_resolved":
       if (pendingApproval?.requestId === event.requestId) {
         pendingApproval = null;
+        setActivity(
+          t(panelLang(), event.approved ? "panel.activity.approved" : "panel.activity.denied"),
+          event.approved ? "ok" : "warn",
+        );
         render();
       }
       return;
@@ -568,85 +698,84 @@ function handleAgentEvent(event: AgentEventView): void {
       ) {
         liveReplyText = event.message;
       }
+      const lang = panelLang();
       if (status === "done") {
         lastOutcome = { label: "Tamamlandı", detail: event.message, tone: "ok" };
+        setActivity(t(lang, "panel.activity.finished_done"), "ok");
       } else if (status === "aborted") {
         lastOutcome = { label: "Durduruldu", detail: event.message, tone: "warn" };
+        setActivity(t(lang, "panel.activity.finished_aborted"), "warn");
       } else if (status === "blocked") {
         lastOutcome = {
           label: "Engellendi",
           detail: event.message ?? event.error,
           tone: "warn",
         };
+        setActivity(t(lang, "panel.activity.finished_blocked"), "warn");
       } else {
         lastOutcome = {
           label: "Başarısız",
           detail: event.error ?? event.message ?? `${event.executed} adım`,
           tone: "danger",
         };
+        setActivity(t(lang, "panel.activity.finished_failed"), "danger");
       }
       render();
       return;
     }
     case "session": {
       const inner = event.event;
+      const lang = panelLang();
       if (inner.type === "error") {
         lastOutcome = { label: "Hata", detail: inner.message, tone: "danger" };
+        setActivity(t(lang, "panel.activity.error"), "danger");
         render();
       } else if (inner.type === "say") {
         if (inner.text.trim().length > 0) {
           liveReplyText = inner.text;
+          setActivity(t(lang, "panel.activity.reply_ready"), "ok");
           render();
         }
       } else if (inner.type === "done") {
         if (typeof inner.message === "string" && inner.message.trim().length > 0) {
           liveReplyText = inner.message;
-          render();
         }
+        setActivity(t(lang, "panel.activity.done"), "ok");
+        render();
+      } else if (inner.type === "turn_started") {
+        setActivity(t(lang, "panel.activity.turn", { turn: inner.turn }), "active");
+      } else if (inner.type === "thought") {
+        setActivity(t(lang, "panel.activity.thinking", { turn: inner.turn }), "thought");
+      } else if (inner.type === "reflex") {
+        setActivity(
+          t(lang, "panel.activity.reflex", { rule: truncate(inner.rule, 40) }),
+          "active",
+        );
+      } else if (inner.type === "notice") {
+        setActivity(
+          t(lang, "panel.activity.notice", { message: truncate(inner.message, 120) }),
+          "idle",
+        );
+      } else if (inner.type === "blocked") {
+        setActivity(
+          t(lang, "panel.activity.blocked", { reason: truncate(inner.reason, 60) }),
+          "warn",
+        );
       } else if (inner.type === "action") {
-        const a = inner.record.action;
-        const labels: Record<string, string> = {
-          look: "Ekran okunuyor…",
-          zoom: "Bölgeye yakınlaşılıyor…",
-          move: "İşaretçi taşınıyor…",
-          click: "Tıklanıyor…",
-          double_click: "Çift tıklanıyor…",
-          triple_click: "Üçlü tıklanıyor…",
-          right_click: "Sağ tıklanıyor…",
-          middle_click: "Orta tıklanıyor…",
-          mouse_down: "Basılı tutuluyor…",
-          mouse_up: "Bırakılıyor…",
-          drag: "Sürükleniyor…",
-          scroll: "Kaydırılıyor…",
-          type: "Yazılıyor…",
-          press: "Tuşa basılıyor…",
-          key_down: "Tuş basılı tutuluyor…",
-          key_up: "Tuş bırakılıyor…",
-          hotkey: "Kısayol gönderiliyor…",
-          wait: "Bekleniyor…",
-          wait_for: "Ekran değişimi bekleniyor…",
-          launch_app: "Uygulama açılıyor…",
-          open: "Açılıyor…",
-          uia_action: "Arayüz öğesi kullanılıyor…",
-          run_shell: "Kabuk komutu çalışıyor…",
-          list_dir: "Klasör okunuyor…",
-          read_file: "Dosya okunuyor…",
-          write_file: "Dosya yazılıyor…",
-          file_ops: "Dosya işlemi yapılıyor…",
-          search_files: "Dosya aranıyor…",
-          system_info: "Sistem bilgisi okunuyor…",
-          volume: "Ses ayarlanıyor…",
-          done: "Tamamlanıyor…",
-        };
-        lastLiveStep = labels[a.action] ?? `Adım: ${a.action}`;
+        const record = inner.record;
+        const label = describeActivityAction(record);
+        lastLiveStep = label;
+        setActivity(label, "active");
         render();
       }
       return;
     }
     case "voice": {
       const voiceEvent = event.event;
+      const lang = panelLang();
       if (voiceEvent.kind === "error") {
         lastError = voiceEvent.message;
+        setActivity(t(lang, "panel.activity.error"), "danger");
       } else if (voiceEvent.kind === "partial") {
         liveCaption = voiceEvent.text;
       } else if (voiceEvent.kind === "reply_partial") {
@@ -654,18 +783,25 @@ function handleAgentEvent(event: AgentEventView): void {
       } else if (voiceEvent.kind === "reply") {
         liveReplyText = voiceEvent.text;
         liveCaption = "";
+        setActivity(t(lang, "panel.activity.reply_ready"), "ok");
       } else if (voiceEvent.kind === "listening") {
         liveCaption = "";
         liveReplyText = "";
-      } else if (
-        voiceEvent.kind === "stopped" ||
-        voiceEvent.kind === "transcript" ||
-        voiceEvent.kind === "phase" ||
-        voiceEvent.kind === "barge_in"
-      ) {
+        setActivity(t(lang, "panel.activity.listening"), "active");
+      } else if (voiceEvent.kind === "transcript") {
         liveCaption = "";
-        if (voiceEvent.kind === "transcript" || voiceEvent.kind === "barge_in") {
-          liveReplyText = "";
+        liveReplyText = "";
+        setActivity(t(lang, "panel.activity.command"), "active");
+      } else if (voiceEvent.kind === "barge_in") {
+        liveCaption = "";
+        liveReplyText = "";
+        setActivity(t(lang, "panel.activity.barge_in"), "active");
+      } else if (voiceEvent.kind === "stopped") {
+        liveCaption = "";
+        if (!busy) setActivity(t(lang, "panel.activity.voice_stopped"), "idle");
+      } else if (voiceEvent.kind === "phase") {
+        if (!busy && voiceEvent.phase !== "off" && voiceEvent.phase !== "error") {
+          setActivity(`${livePhaseShortLabel(voiceEvent.phase)}…`, "active");
         }
       }
       render();
@@ -700,7 +836,9 @@ async function submitTask(): Promise<void> {
     if (result.accepted) {
       taskInput.value = "";
       busy = true;
-      render();
+      setActivity(t(panelLang(), "panel.activity.started"), "active");
+      if (panelOpen) setPanelOpen(false);
+      else render();
     } else {
       busy = false;
       setError(result.message || "Görev başlatılamadı.");
@@ -762,7 +900,13 @@ function wireEvents(): void {
     void skyfall
       .startListening()
       .then((result) => {
-        if (!result.ok) setError(result.message);
+        if (!result.ok) {
+          setError(result.message);
+          return;
+        }
+        setActivity(t(panelLang(), "panel.activity.listening"), "active");
+        if (panelOpen) setPanelOpen(false);
+        else render();
       })
       .catch((error: unknown) => {
         setError(error instanceof Error ? error.message : "Sesli komut başlatılamadı.");
@@ -791,7 +935,9 @@ function wireEvents(): void {
   });
   approveButton.addEventListener("click", () => resolveApproval(true));
   denyButton.addEventListener("click", () => resolveApproval(false));
+  launcher.addEventListener("click", () => setPanelOpen(true, true));
   openMainButton.addEventListener("click", () => openMain());
+  quickButton.addEventListener("click", () => openMain("general"));
   modeLabel.addEventListener("click", () => setModePickerOpen(!modePickerOpen));
   for (const btn of modeOptionButtons) {
     btn.addEventListener("click", () => {
@@ -866,6 +1012,8 @@ function wireEvents(): void {
       .then((result) => {
         if (result.ok) {
           liveReplyText = "";
+          activityHistory = [];
+          setActivity("", "idle");
           lastOutcome = {
             label: "Yeni oturum",
             detail: "Önceki sohbet bağlamdan çıkarıldı.",
@@ -884,7 +1032,19 @@ function wireEvents(): void {
   // Clicking empty panel chrome focuses the task field for quick typing.
   shell.addEventListener("mousedown", (event) => {
     const target = event.target as HTMLElement | null;
-    if (target?.closest("button, input, a, .panel-approval-action, .panel-sheet, .panel-reply, .panel-voice, .panel-mode-picker")) return;
+    if (!panelOpen) {
+      if (
+        target?.closest(
+          "button, .panel-approval, .panel-reply, .panel-error, .panel-banner, .panel-voice, .panel-activity",
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setPanelOpen(true, true);
+      return;
+    }
+    if (target?.closest("button, input, a, .panel-approval-action, .panel-sheet, .panel-reply, .panel-voice, .panel-mode-picker, .panel-activity")) return;
     if (window.getSelection()?.toString()) return;
     event.preventDefault();
     taskInput.focus();
@@ -903,6 +1063,12 @@ function wireEvents(): void {
       taskInput.focus();
       return;
     }
+    if (panelOpen) {
+      event.preventDefault();
+      setPanelOpen(false);
+      launcher.focus();
+      return;
+    }
     event.preventDefault();
     void skyfall.dismissFromScreen().catch(() => {});
   });
@@ -910,22 +1076,41 @@ function wireEvents(): void {
 
 /* ---------- Size + position persistence ---------- */
 
+// Expanded width requested from the main process. The collapsed window hugs
+// the icon (or whichever activity/reply rail is visible) so its transparent
+// margins never swallow desktop clicks.
+const PANEL_OPEN_WIDTH = 440;
+let lastRequestedWidth = -1;
 let lastRequestedHeight = -1;
 
 function reportHeight(): void {
   const contentHeight = content.getBoundingClientRect().height;
+  const shellWidth = shell.getBoundingClientRect().width;
   const shellStyle = getComputedStyle(shell);
   const rootStyle = getComputedStyle(root);
-  const chrome =
+  const chromeY =
     (parseFloat(shellStyle.paddingTop) || 0) +
     (parseFloat(shellStyle.paddingBottom) || 0) +
     (parseFloat(shellStyle.borderTopWidth) || 0) +
     (parseFloat(shellStyle.borderBottomWidth) || 0);
-  const rootPadding = (parseFloat(rootStyle.paddingTop) || 0) + (parseFloat(rootStyle.paddingBottom) || 0);
-  const desired = Math.max(1, Math.ceil(contentHeight + chrome + rootPadding));
-  if (Math.abs(desired - lastRequestedHeight) < 1) return;
-  lastRequestedHeight = desired;
-  void skyfall.resizePanel(desired).catch(() => {});
+  const chromeX =
+    (parseFloat(shellStyle.borderLeftWidth) || 0) +
+    (parseFloat(shellStyle.borderRightWidth) || 0);
+  const rootPadY = (parseFloat(rootStyle.paddingTop) || 0) + (parseFloat(rootStyle.paddingBottom) || 0);
+  const rootPadX = (parseFloat(rootStyle.paddingLeft) || 0) + (parseFloat(rootStyle.paddingRight) || 0);
+  const desiredHeight = Math.max(1, Math.ceil(contentHeight + chromeY + rootPadY));
+  const desiredWidth = panelOpen
+    ? PANEL_OPEN_WIDTH
+    : Math.max(1, Math.ceil(shellWidth + chromeX + rootPadX));
+  if (
+    Math.abs(desiredWidth - lastRequestedWidth) < 1 &&
+    Math.abs(desiredHeight - lastRequestedHeight) < 1
+  ) {
+    return;
+  }
+  lastRequestedWidth = desiredWidth;
+  lastRequestedHeight = desiredHeight;
+  void skyfall.resizePanel(desiredWidth, desiredHeight).catch(() => {});
 }
 
 function savePosition(bounds: { x: number; y: number }): void {
@@ -971,8 +1156,7 @@ async function init(): Promise<void> {
   skyfall.onKillSwitch((payload) => showKill(payload.ts));
   skyfall.onVoiceLevel((level) => applyVoiceLevel(level));
   skyfall.onFocusInput(() => {
-    taskInput.focus();
-    taskInput.select();
+    setPanelOpen(true, true);
   });
   window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
     if (state) document.documentElement.dataset.theme = resolveTheme(state.config.general.theme);

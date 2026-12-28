@@ -1799,18 +1799,36 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
     placePanelWindow(next);
     emitPanelBounds();
   });
-  ipcMain.handle("skyfall:panel-resize", (event, height: unknown) => {
+  ipcMain.handle("skyfall:panel-resize", (event, width: unknown, height: unknown) => {
     assertPanelSender(event);
     if (typeof height !== "number" || !Number.isFinite(height)) return;
     const win = panelWindow;
     if (!win || win.isDestroyed()) return;
-    const { x, y, width, height: currentHeight } = win.getBounds();
+    const bounds = win.getBounds();
+    const current = clampPanelBounds(
+      bounds,
+      workAreaForPoint({ x: bounds.x + bounds.width / 2, y: bounds.y + Math.max(1, bounds.height) / 2 }),
+      PANEL_MIN_HEIGHT,
+      PANEL_MAX_HEIGHT,
+    );
+    const desiredWidth =
+      typeof width === "number" && Number.isFinite(width)
+        ? Math.max(1, Math.min(PANEL_WIDTH, Math.round(width)))
+        : current.width;
     const workArea = workAreaForPoint({
-      x: x + width / 2,
-      y: y + Math.max(1, currentHeight) / 2,
+      x: current.x + current.width / 2,
+      y: current.y + Math.max(1, current.height) / 2,
     });
+    // Keep the right edge anchored so the orb/panel stays where the user put
+    // it while the collapsed window hugs its content.
+    const rightEdge = current.x + current.width;
     const next = clampPanelBounds(
-      { x, y, width, height: Math.max(PANEL_MIN_HEIGHT, Math.round(height)) },
+      {
+        x: rightEdge - desiredWidth,
+        y: current.y,
+        width: desiredWidth,
+        height: Math.max(PANEL_MIN_HEIGHT, Math.round(height)),
+      },
       workArea,
       PANEL_MIN_HEIGHT,
       PANEL_MAX_HEIGHT,

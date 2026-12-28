@@ -104,7 +104,8 @@ const api: SkyfallBridge = {
   panelReady: () => invoke("skyfall:panel-ready") as Promise<void>,
   restorePanelBounds: (position: { x: number; y: number }) =>
     invoke("skyfall:panel-restore-bounds", position) as Promise<void>,
-  resizePanel: (height: number) => invoke("skyfall:panel-resize", height) as Promise<void>,
+  resizePanel: (width: number, height: number) =>
+    invoke("skyfall:panel-resize", width, height) as Promise<void>,
   openMainWindow: (tab?: string) => invoke("skyfall:open-main", tab) as Promise<void>,
   onState: (cb: (state: HostState) => void) => {
     ipcRenderer.on("skyfall:state", (_event, state: HostState) => cb(state));

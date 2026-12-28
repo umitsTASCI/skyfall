@@ -1828,6 +1828,9 @@ function handleAgentEvent(event: AgentEventView): void {
         case "turn_started":
           appendActivity("info", `Tur ${inner.turn} başladı.`, undefined, event.at);
           return;
+        case "thought":
+          appendActivity("info", `Düşünüyor · tur ${inner.turn}`, undefined, event.at);
+          return;
         case "reflex":
           appendActivity(
             "info",
@@ -1880,6 +1883,7 @@ function handleAgentEvent(event: AgentEventView): void {
         case "approval_required":
           return;
       }
+      return;
     }
     case "voice":
       handleVoiceEvent(event.event, event.at);

@@ -559,7 +559,7 @@ export interface SkyfallBridge {
   setPanelVisible(visible: boolean): Promise<ConfigUpdateResult>;
   panelReady(): Promise<void>;
   restorePanelBounds(position: { x: number; y: number }): Promise<void>;
-  resizePanel(height: number): Promise<void>;
+  resizePanel(width: number, height: number): Promise<void>;
   openMainWindow(tab?: string): Promise<void>;
   onState(cb: (state: HostState) => void): void;
   onAgentEvent(cb: (event: AgentEventView) => void): void;

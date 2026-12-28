@@ -49,6 +49,7 @@ export interface ActionRecord {
 
 export type SessionEvent =
   | { type: "turn_started"; turn: number }
+  | { type: "thought"; turn: number }
   | { type: "reflex"; rule: string; actions: number }
   | { type: "action"; record: ActionRecord }
   | { type: "blocked"; action: Action; reason: string }
@@ -694,6 +695,9 @@ export class AgentSession {
       }
 
       const callTurn = async (): Promise<{ result: ProviderTurnResult | null; error: unknown }> => {
+        // Reasoning text can quote screen or task content, so the panel only
+        // receives this safe phase marker and never the raw chain of thought.
+        this.emit({ type: "thought", turn });
         try {
           const result = await turnFn({
             messages,
@@ -1112,6 +1116,7 @@ export class AgentSession {
         const parser = new ActionStreamParser();
         let turnOutcome: TerminalOutcome | null = null;
         try {
+          this.emit({ type: "thought", turn });
           const request = {
             ...activePrompt,
             signal: controller.signal,
