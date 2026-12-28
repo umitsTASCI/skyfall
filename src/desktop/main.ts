@@ -79,6 +79,9 @@ const OVERLAY_URL = `${APP_ORIGIN}/overlay.html`;
 const OVERLAY_PRELOAD_PATH = join(HERE, "overlay-preload.cjs");
 const OVERLAY_POLL_MS = 16;
 const SMOKE = process.env.SKYFALL_SMOKE_TEST === "1";
+const AUTO_CAL_PATH = !SMOKE ? (process.env.SKYFALL_CALIBRATION_AUTO_RUN?.trim() || "") : "";
+let calibrationActive = false;
+let autoCalStarted = false;
 
 const PANEL_WIDTH = 440;
 const PANEL_MIN_HEIGHT = 68;
@@ -507,6 +510,7 @@ function showPanelWindow(win: BrowserWindow): void {
 }
 
 function panelShouldStayVisible(): boolean {
+  if (calibrationActive) return false;
   if (!host) return false;
   return shouldShowFloatingPanel(host.getState().config.general);
 }
@@ -593,6 +597,10 @@ function setPanelPreference(visible: boolean): ConfigUpdateResult {
 function syncPanelVisibility(state: HostState): void {
   const win = panelWindow;
   if (!win || win.isDestroyed()) return;
+  if (calibrationActive) {
+    if (win.isVisible()) win.hide();
+    return;
+  }
   const shouldShow = shouldShowFloatingPanel(state.config.general);
   if (shouldShow && panelRendererReady) {
     if (!win.isVisible()) showPanelWindow(win);
@@ -1371,10 +1379,213 @@ function registerIpc(): void {
       return false;
     }
   });
+function computeMainViewportAndHwnd(win: BrowserWindow): {
+  ok: true;
+  viewport: { left: number; top: number; width: number; height: number };
+  windowHandle: string;
+  toPhysical: (pt: { fx: number; fy: number }) => { x: number; y: number };
+} | { ok: false; code: string; message: string } {
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+  const bounds = win.getContentBounds();
+  const display = screen.getDisplayMatching(bounds);
+  const primary = screen.getPrimaryDisplay();
+  if (display.id !== primary.id) {
+    return {
+      ok: false,
+      code: "not_primary_display",
+      message: "Kalibrasyon için ana pencereyi birincil ekrana getirin.",
+    };
+  }
+  const scale = display.scaleFactor > 0 ? display.scaleFactor : 1;
+  const viewport = {
+    left: Math.round(bounds.x * scale),
+    top: Math.round(bounds.y * scale),
+    width: Math.round(bounds.width * scale),
+    height: Math.round(bounds.height * scale),
+  };
+  const nativeHandle = win.getNativeWindowHandle();
+  const hwnd =
+    nativeHandle.length >= 8
+      ? nativeHandle.readBigUInt64LE(0)
+      : BigInt(nativeHandle.readUInt32LE(0));
+  const windowHandle = `0x${hwnd.toString(16).toUpperCase()}`;
+  const toPhysical = (pt: { fx: number; fy: number }) => ({
+    x: Math.round(viewport.left + pt.fx * viewport.width),
+    y: Math.round(viewport.top + pt.fy * viewport.height),
+  });
+  return { ok: true, viewport, windowHandle, toPhysical };
+}
+
+function nativeHwndHex(win: BrowserWindow): string {
+  const nativeHandle = win.getNativeWindowHandle();
+  const hwnd =
+    nativeHandle.length >= 8
+      ? nativeHandle.readBigUInt64LE(0)
+      : BigInt(nativeHandle.readUInt32LE(0));
+  return `0x${hwnd.toString(16).toUpperCase()}`;
+}
+
+async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
+  if (autoCalStarted) return;
+  autoCalStarted = true;
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+  let exitCode = 1;
+  try {
+    await sleep(550);
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) throw new Error("Ana pencere hazır değil.");
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    await sleep(250);
+    const report = await win.webContents.executeJavaScript(
+      `(() => {
+        const ob = document.getElementById("onboarding-overlay");
+        if (ob) ob.hidden = true;
+        if (typeof window.__skyfallRunCalibrationSuite !== "function") {
+          throw new Error("__skyfallRunCalibrationSuite tanımlı değil");
+        }
+        return window.__skyfallRunCalibrationSuite("full");
+      })()`,
+      true,
+    );
+    await mkdir(dirname(reportPath), { recursive: true });
+    await writeFile(reportPath, JSON.stringify(report, null, 2), "utf8");
+    exitCode = report?.ok === true && report?.failed === 0 ? 0 : 1;
+  } catch (err) {
+    try {
+      await mkdir(dirname(reportPath), { recursive: true });
+      await writeFile(
+        reportPath,
+        JSON.stringify({ ok: false, error: err instanceof Error ? err.stack || err.message : String(err) }, null, 2),
+        "utf8",
+      );
+    } catch {
+      // Ignore write errors during shutdown.
+    }
+    exitCode = 1;
+  } finally {
+    calibrationActive = false;
+    if (host) {
+      await host.setCalibrationInputLock(false).catch(() => {});
+      syncPanelVisibility(host.getState());
+    }
+    app.exit(exitCode);
+  }
+}
+
   ipcMain.handle("skyfall:calibration-lock", async (event, active: unknown) => {
     assertSender(event);
     if (!host) return { ok: false, locked: false, message: "Host hazır değil." };
-    return await host.setCalibrationInputLock(active === true);
+    const want = active === true;
+    if (want) {
+      calibrationActive = true;
+      panelWindow?.hide();
+      const res = await host.setCalibrationInputLock(true);
+      if (!res.ok) {
+        calibrationActive = false;
+        syncPanelVisibility(host.getState());
+      }
+      return res;
+    }
+    const res = await host.setCalibrationInputLock(false);
+    calibrationActive = false;
+    syncPanelVisibility(host.getState());
+    return res;
+  });
+  ipcMain.handle("skyfall:calibration-probe", async (event, request: unknown) => {
+    assertSender(event);
+    const failure = (code: string, message: string) => ({ ok: false as const, code, message });
+    if (!host) return failure("host_not_ready", "Host hazır değil.");
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return failure("window_missing", "Ana pencere bulunamadı.");
+    const op =
+      request && typeof request === "object" && typeof (request as { op?: unknown }).op === "string"
+        ? (request as { op: string }).op
+        : "";
+    if (op === "enable_accessibility") {
+      try {
+        app.setAccessibilitySupportEnabled(true);
+        await new Promise<void>((r) => setTimeout(r, 220));
+        return { ok: true as const, data: { enabled: app.isAccessibilitySupportEnabled() } };
+      } catch (err) {
+        return failure("a11y_failed", err instanceof Error ? err.message : "Erişilebilirlik açılamadı.");
+      }
+    }
+    const mainGeom = computeMainViewportAndHwnd(win);
+    const refocusMain = async () => {
+      try {
+        if (!win.isDestroyed()) {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+        }
+      } catch {
+        // Ignore teardown focus races.
+      }
+      await new Promise<void>((r) => setTimeout(r, 120));
+    };
+    if (op === "window_suite") {
+      const seed =
+        request && typeof request === "object" && typeof (request as { seed?: unknown }).seed === "string"
+          ? (request as { seed: string }).seed
+          : String(Date.now());
+      const probeWin = new BrowserWindow({
+        width: 420,
+        height: 280,
+        x: 120,
+        y: 120,
+        show: true,
+        frame: true,
+        title: "Skyfall Calibration Window Probe",
+        autoHideMenuBar: true,
+        backgroundColor: "#111111",
+        webPreferences: {
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+        },
+      });
+      try {
+        await probeWin.loadURL(
+          "data:text/html;charset=utf-8," +
+            encodeURIComponent(
+              "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"></head><body style='margin:0;background:#111;color:#eee;font:13px Segoe UI;display:flex;align-items:center;justify-content:center;height:100vh'>Skyfall Window Probe</body></html>",
+            ),
+        );
+        await new Promise<void>((r) => setTimeout(r, 180));
+        const probeHwnd = nativeHwndHex(probeWin);
+        const workArea = screen.getDisplayMatching(probeWin.getBounds()).workArea;
+        return await host.runWindowSuiteWithProbe(
+          {
+            hwnd: probeHwnd,
+            getBounds: () => probeWin.getBounds(),
+            isAlwaysOnTop: () => probeWin.isAlwaysOnTop(),
+            isMaximized: () => probeWin.isMaximized(),
+            isMinimized: () => probeWin.isMinimized(),
+            isDestroyed: () => probeWin.isDestroyed(),
+            workArea,
+          },
+          seed,
+          refocusMain,
+        );
+      } finally {
+        if (!probeWin.isDestroyed()) probeWin.destroy();
+        await refocusMain();
+      }
+    }
+    if (!mainGeom.ok) {
+      return failure(mainGeom.code, mainGeom.message);
+    }
+    return await host.calibrationProbe(request, {
+      viewport: mainGeom.viewport,
+      toPhysical: mainGeom.toPhysical,
+      windowHandle: mainGeom.windowHandle,
+      refocusMain,
+      contentProtectionOk: true,
+    });
   });
   ipcMain.handle("skyfall:calibration-click", async (event, point: unknown) => {
     assertSender(event);
@@ -1394,41 +1605,12 @@ function registerIpc(): void {
     if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) {
       return failure("invalid_point", "Kalibrasyon noktası pencere dışında.");
     }
-    if (win.isMinimized()) win.restore();
-    if (!win.isVisible()) win.show();
-    win.focus();
-    const bounds = win.getContentBounds();
-    const display = screen.getDisplayMatching(bounds);
-    const primary = screen.getPrimaryDisplay();
-    if (display.id !== primary.id) {
-      return failure(
-        "not_primary_display",
-        "Kalibrasyon için ana pencereyi birincil ekrana getirin.",
-      );
-    }
-    const scale = display.scaleFactor > 0 ? display.scaleFactor : 1;
-    const viewport = {
-      left: Math.round(bounds.x * scale),
-      top: Math.round(bounds.y * scale),
-      width: Math.round(bounds.width * scale),
-      height: Math.round(bounds.height * scale),
-    };
-    const expected = {
-      x: Math.round(viewport.left + x * viewport.width),
-      y: Math.round(viewport.top + y * viewport.height),
-    };
-    // The helper verifies the real OS foreground window before clicking, so
-    // hand it this window's native handle (Electron reports focus even when
-    // another app is actually in front).
-    const nativeHandle = win.getNativeWindowHandle();
-    const hwnd =
-      nativeHandle.length >= 8
-        ? nativeHandle.readBigUInt64LE(0)
-        : BigInt(nativeHandle.readUInt32LE(0));
-    const windowHandle = `0x${hwnd.toString(16).toUpperCase()}`;
-    const probe = await host.calibrateClick({ ...expected, windowHandle });
+    const geom = computeMainViewportAndHwnd(win);
+    if (!geom.ok) return failure(geom.code, geom.message);
+    const expected = geom.toPhysical({ fx: x, fy: y });
+    const probe = await host.calibrateClick({ ...expected, windowHandle: geom.windowHandle });
     if (!probe.ok) return probe;
-    return { ...probe, viewport };
+    return { ...probe, viewport: geom.viewport };
   });
   ipcMain.handle("skyfall:run", (event, task: unknown) => {
     assertAnySender(event);
@@ -1582,6 +1764,7 @@ function registerIpc(): void {
     flushPendingOpenSettings();
     sendOverlayCursorState();
     if (SMOKE) void finishSmoke();
+    else if (AUTO_CAL_PATH) void runAutoCalibrationSuite(AUTO_CAL_PATH);
     return true;
   });
 }

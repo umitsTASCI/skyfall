@@ -308,3 +308,127 @@ export function summarizeCalibrationErrors(
     maxPx: Math.round(Math.max(...errors) * 10) / 10,
   };
 }
+
+// Deterministic Mulberry32 PRNG for reproducible randomized calibration suites.
+export function createSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export interface StratifiedCalibrationTarget {
+  x: number;
+  y: number;
+  zone: string;
+  sizePx: number;
+}
+
+const SPATIAL_ZONES: Array<{ name: string; col: number; row: number }> = [
+  { name: "top-left", col: 0, row: 0 },
+  { name: "top", col: 1, row: 0 },
+  { name: "top-right", col: 2, row: 0 },
+  { name: "left", col: 0, row: 1 },
+  { name: "center", col: 1, row: 1 },
+  { name: "right", col: 2, row: 1 },
+  { name: "bottom-left", col: 0, row: 2 },
+  { name: "bottom", col: 1, row: 2 },
+  { name: "bottom-right", col: 2, row: 2 },
+];
+
+export function generateStratifiedCalibrationTargets(
+  boardWidth: number,
+  boardHeight: number,
+  edgeMargin: number,
+  count: number,
+  minJump: number,
+  random: () => number = Math.random,
+  sizePx = 18,
+): StratifiedCalibrationTarget[] {
+  const safeCount = Math.max(0, Math.floor(count));
+  if (safeCount === 0) return [];
+  const safeW = Number.isFinite(boardWidth) && boardWidth > 0 ? boardWidth : 1;
+  const safeH = Number.isFinite(boardHeight) && boardHeight > 0 ? boardHeight : 1;
+  const marginX = Math.min(Math.max(0, edgeMargin), Math.max(0, (safeW - 2) / 2));
+  const marginY = Math.min(Math.max(0, edgeMargin), Math.max(0, (safeH - 2) / 2));
+  const innerW = Math.max(1, safeW - marginX * 2);
+  const innerH = Math.max(1, safeH - marginY * 2);
+  const jump = Number.isFinite(minJump) && minJump > 0 ? minJump : 0;
+  const draw = (): number => {
+    const v = random();
+    return Number.isFinite(v) ? Math.min(0.999999, Math.max(0, v)) : 0;
+  };
+
+  // Build shuffled 9-zone schedule plus extra random zones when count > 9.
+  const zones: Array<{ name: string; col: number; row: number }> = [];
+  const base = [...SPATIAL_ZONES];
+  for (let i = base.length - 1; i > 0; i--) {
+    const j = Math.floor(draw() * (i + 1));
+    const tmp = base[i]!;
+    base[i] = base[j]!;
+    base[j] = tmp;
+  }
+  while (zones.length < safeCount) {
+    if (zones.length < base.length) {
+      zones.push(base[zones.length]!);
+    } else {
+      zones.push(SPATIAL_ZONES[Math.floor(draw() * SPATIAL_ZONES.length)]!);
+    }
+  }
+
+  const out: StratifiedCalibrationTarget[] = [];
+  for (let i = 0; i < safeCount; i++) {
+    const zone = zones[i]!;
+    const cellW = innerW / 3;
+    const cellH = innerH / 3;
+    const minX = marginX + zone.col * cellW;
+    const minY = marginY + zone.row * cellH;
+    const prev = out.length > 0 ? out[out.length - 1]! : null;
+    let chosenX = roundTo(minX + draw() * cellW, 1);
+    let chosenY = roundTo(minY + draw() * cellH, 1);
+    if (prev && jump > 0) {
+      for (let attempt = 1; attempt < 12; attempt++) {
+        if (Math.hypot(chosenX - prev.x, chosenY - prev.y) >= jump) break;
+        chosenX = roundTo(minX + draw() * cellW, 1);
+        chosenY = roundTo(minY + draw() * cellH, 1);
+      }
+      // If zone itself is close to prev, allow one fallback uniform draw across full board.
+      if (Math.hypot(chosenX - prev.x, chosenY - prev.y) < jump) {
+        const fbX = roundTo(marginX + draw() * innerW, 1);
+        const fbY = roundTo(marginY + draw() * innerH, 1);
+        if (Math.hypot(fbX - prev.x, fbY - prev.y) >= jump) {
+          chosenX = fbX;
+          chosenY = fbY;
+        }
+      }
+    }
+    out.push({
+      x: clamp(chosenX, marginX, safeW - marginX),
+      y: clamp(chosenY, marginY, safeH - marginY),
+      zone: zone.name,
+      sizePx,
+    });
+  }
+  return out;
+}
+
+export function summarizeCalibrationStats(
+  samples: Array<{ target: NormalizedPoint; actual: NormalizedPoint }>,
+  rect: PointerRect,
+): { meanPx: number; maxPx: number; p95Px: number; minPx: number } {
+  if (samples.length === 0) return { meanPx: 0, maxPx: 0, p95Px: 0, minPx: 0 };
+  const errors = samples
+    .map((sample) => calibrationErrorPx(sample.target, sample.actual, rect))
+    .sort((a, b) => a - b);
+  const sum = errors.reduce((acc, v) => acc + v, 0);
+  const p95Idx = Math.min(errors.length - 1, Math.max(0, Math.ceil(errors.length * 0.95) - 1));
+  return {
+    meanPx: roundTo(sum / errors.length, 2),
+    maxPx: roundTo(errors[errors.length - 1]!, 2),
+    p95Px: roundTo(errors[p95Idx]!, 2),
+    minPx: roundTo(errors[0]!, 2),
+  };
+}

@@ -21,6 +21,8 @@ function read(name: string): string {
 const mainHtml = read("index.html");
 const mainCss = read("styles.css");
 const rendererTs = read("renderer.ts");
+const calibrationUiTs = read("calibration-ui.ts");
+const combinedRendererTs = `${rendererTs}\n${calibrationUiTs}`;
 const panelHtml = read("panel.html");
 const panelCss = read("panel.css");
 const panelTs = read("panel.ts");
@@ -149,9 +151,9 @@ test("main renderer: every byId hook exists in index.html or is created at runti
   const staticIds = new Set(htmlIds(mainHtml));
   const runtimeIds = new Set(runtimeIdLiterals(rendererTs));
   const referenced = [
-    ...byIdLiterals(rendererTs),
-    ...getElementByIdLiterals(rendererTs),
-    ...querySelectorIdLiterals(rendererTs),
+    ...byIdLiterals(combinedRendererTs),
+    ...getElementByIdLiterals(combinedRendererTs),
+    ...querySelectorIdLiterals(combinedRendererTs),
   ];
   const missing = [...new Set(referenced)].filter(
     (id) => !staticIds.has(id) && !runtimeIds.has(id),
@@ -229,15 +231,19 @@ test("main renderer: required smoke and UI hook IDs are present", () => {
     "authority-body",
     "authority-settings",
     "authority-calibration",
-    // Pointer calibration UI hooks
+    // Pointer & full 14-domain calibration UI hooks
     "calibration-button",
     "calibration-backdrop",
     "calibration-dialog",
     "calibration-close",
     "calibration-close-btn",
+    "calibration-mode",
+    "calibration-reroll",
+    "calibration-progress-fill",
     "calibration-info",
     "calibration-board",
-    "calibration-dot",
+    "cal-target",
+    "cal-stage-uia",
     "calibration-result",
     "calibration-reset",
     "calibration-start",
@@ -341,15 +347,28 @@ test("main renderer: CSP, inline-script and inline-style lockdown", () => {
   assertLockedCsp(mainHtml, "index.html");
 });
 
-test("calibration modal renders one random dot with a 10-of-15 hit gate", () => {
-  assert.equal((mainHtml.match(/class="calibration-dot"/g) ?? []).length, 1);
-  assert.ok(!mainHtml.includes("calibration-dot-0"), "fixed numbered calibration dots must be gone");
-  assert.match(rendererTs, /const CALIBRATION_TARGET_HITS = 10;/);
-  assert.match(rendererTs, /const CALIBRATION_MAX_CLICKS = 15;/);
-  assert.match(rendererTs, /pickNextCalibrationTarget\(/);
-  assert.match(rendererTs, /style\.setProperty\(\s*"--calibration-dot-x"/);
-  assert.match(rendererTs, /style\.setProperty\(\s*"--calibration-dot-y"/);
-  assert.match(mainCss, /\.calibration-dot-gone\s*\{[^}]*display\s*:\s*none/);
+test("old 15-dot calibration is removed and full 14-domain calibration suite is wired", () => {
+  assert.ok(!mainHtml.includes("calibration-dot"), "old calibration-dot must be removed from index.html");
+  assert.ok(!mainCss.includes(".calibration-dot"), "old .calibration-dot CSS must be removed");
+  assert.ok(!rendererTs.includes("CALIBRATION_TARGET_HITS"), "old 10-of-15 hit gate must be removed");
+  assert.ok(!rendererTs.includes("CALIBRATION_MAX_CLICKS"), "old 15-click cap must be removed");
+  for (const stageId of [
+    "cal-stage-idle",
+    "cal-stage-spatial",
+    "cal-stage-clicks",
+    "cal-stage-drag",
+    "cal-stage-keyboard",
+    "cal-stage-web",
+    "cal-stage-ide",
+    "cal-stage-uia",
+    "cal-stage-vision",
+    "cal-stage-os",
+  ]) {
+    assert.ok(mainHtml.includes(`id="${stageId}"`), `missing stage #${stageId}`);
+  }
+  assert.match(calibrationUiTs, /generateStratifiedCalibrationTargets\(/);
+  assert.match(calibrationUiTs, /calibrationProbe\(/);
+  assert.match(calibrationUiTs, /__skyfallRunCalibrationSuite/);
 });
 
 /* ---------- Main window stylesheet contracts ---------- */
@@ -360,7 +379,7 @@ test("main stylesheet: covers every static and dynamically emitted renderer clas
     .sort();
   assert.deepEqual(missingStatic, [], "static index.html classes missing from styles.css");
 
-  const dynamicClasses = emittedRendererClasses(rendererTs);
+  const dynamicClasses = emittedRendererClasses(combinedRendererTs);
   const missingDynamic = [...dynamicClasses]
     .filter((className) => !hasClassSelector(mainCss, className))
     .sort();

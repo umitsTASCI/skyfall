@@ -381,6 +381,113 @@ export type CalibrationClickResult =
     }
   | { ok: false; code: string; message: string };
 
+export type CalibrationSuiteMode = "full" | "pointer" | "quick";
+
+export interface CalibrationCheckResult {
+  id: string;
+  phase: string;
+  label: string;
+  ok: boolean;
+  elapsedMs: number;
+  detail: string;
+  metric?: string;
+}
+
+export interface CalibrationViewportPoint {
+  fx: number;
+  fy: number;
+}
+
+export type CalibrationProbeRequest =
+  | { op: "enable_accessibility" }
+  | { op: "reset_calibration" }
+  | {
+      op: "pointer_move";
+      fx: number;
+      fy: number;
+      speedProfile?: "fast" | "human" | "slow";
+      humanized?: boolean;
+      durationMs?: number;
+    }
+  | {
+      op: "pointer_click";
+      fx: number;
+      fy: number;
+      button?: "left" | "right" | "middle" | "x1" | "x2";
+      count?: 1 | 2 | 3;
+      modifiers?: string[];
+      holdMs?: number;
+      speedProfile?: "fast" | "human" | "slow";
+      humanized?: boolean;
+      bypassCalibration?: boolean;
+    }
+  | {
+      op: "pointer_drag";
+      from: CalibrationViewportPoint;
+      to: CalibrationViewportPoint;
+      waypoints?: CalibrationViewportPoint[];
+      button?: "left" | "right" | "middle";
+      modifiers?: string[];
+      durationMs?: number;
+      holdMs?: number;
+      settleMs?: number;
+      humanized?: boolean;
+    }
+  | { op: "pointer_down"; fx: number; fy: number; button?: "left" | "right" | "middle" }
+  | { op: "pointer_up"; fx: number; fy: number; button?: "left" | "right" | "middle" }
+  | {
+      op: "pointer_scroll";
+      fx: number;
+      fy: number;
+      direction: "up" | "down" | "left" | "right";
+      amount: number;
+    }
+  | { op: "key_press"; key: string }
+  | { op: "key_type"; text: string; clear?: boolean; submit?: boolean; paste?: boolean }
+  | { op: "key_hotkey"; keys: string[] }
+  | { op: "key_down"; key: string }
+  | { op: "key_up"; key: string }
+  | { op: "clipboard_begin"; sentinel: string }
+  | { op: "clipboard_verify_restore"; sentinel: string }
+  | { op: "probe_secure_field" }
+  | {
+      op: "uia_probe";
+      kind:
+        | "invoke"
+        | "set_value"
+        | "toggle"
+        | "select"
+        | "expand"
+        | "collapse"
+        | "focus"
+        | "scroll_into_view";
+      fx: number;
+      fy: number;
+      text?: string;
+    }
+  | {
+      op: "wait_for_probe";
+      kind: "change" | "window" | "stable";
+      title?: string;
+      timeoutMs?: number;
+      stableMs?: number;
+      threshold?: number;
+    }
+  | { op: "window_suite"; seed: string }
+  | { op: "os_suite"; seed: string }
+  | { op: "fs_suite"; seed: string }
+  | {
+      op: "vision_suite";
+      seed: string;
+      ocrFrame?: { width: number; height: number; dataBase64: string };
+      ocrToken?: string;
+    }
+  | { op: "audio_system_suite" };
+
+export type CalibrationProbeResponse =
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; message: string };
+
 export interface OverlayCursorState {
   active: boolean;
 }
@@ -407,6 +514,7 @@ export interface SkyfallBridge {
   copyText(text: string): Promise<boolean>;
   calibrateClick(point: { x: number; y: number }): Promise<CalibrationClickResult>;
   setCalibrationLock(active: boolean): Promise<CalibrationLockResult>;
+  calibrationProbe(request: CalibrationProbeRequest): Promise<CalibrationProbeResponse>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;
   startListening(): Promise<VoiceActionResult>;

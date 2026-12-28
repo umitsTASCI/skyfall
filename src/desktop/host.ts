@@ -46,7 +46,9 @@ import type {
 import { NativeExecutor, type HelperSink } from "../native/executor.ts";
 import { PointerError, SkyfallPointer } from "../native/pointer.ts";
 import {
+  DEFAULT_POINTER_CORRECTION,
   applyPointerCorrection,
+  createSeededRng,
   pixelToNormalized,
 } from "../native/calibration.ts";
 import {
@@ -81,7 +83,7 @@ import {
 import type { OpenCodeRunner } from "../providers/opencode-cli.ts";
 import { FallbackPlannerProvider, type FallbackEntry } from "../providers/fallback.ts";
 import type { PlannerProvider, ProviderImage } from "../providers/types.ts";
-import { redactAction, type Action } from "../protocol/actions.ts";
+import { parseActionLine, redactAction, type Action } from "../protocol/actions.ts";
 import {
   PerceptionWorker,
   perceptionOptionsFromConfig,
@@ -144,6 +146,9 @@ import {
 } from "../voice/openai-realtime.ts";
 import type {
   AgentEventView,
+  CalibrationCheckResult,
+  CalibrationProbeRequest,
+  CalibrationProbeResponse,
   CatalogRefreshResult,
   ConfigUpdateResult,
   FetchModelsResponse,
@@ -168,6 +173,12 @@ import type {
   VoiceSummary,
   WhisperSummary,
 } from "./bridge.ts";
+import {
+  runAudioSystemSafetySuite,
+  runFsSuite,
+  runOsSuite,
+  runVisionSuite,
+} from "./calibration-suite.ts";
 import {
   canSendFramesToProvider,
   getProviderBlockers,
@@ -631,6 +642,7 @@ export class AgentHost {
   private pointerLockActive = false;
   private pointerLockQueue: Promise<void> = Promise.resolve();
   private calibrationClickBusy = false;
+  private calibrationClipboardBackup: string | null = null;
   private readonly cursorOverlaySink: ((state: CursorOverlayState) => void) | undefined;
   private cursorOverlayToken = 0;
   private cursorOverlayActive = false;
@@ -2689,6 +2701,7 @@ export class AgentHost {
     if (active !== true) {
       this.pointerLockCalibration = false;
       await this.syncPointerLock();
+      await this.restoreCalibrationClipboardIfNeeded();
       return { ok: true, locked: this.pointerLockActive };
     }
     if (!this.helper || !this.helperInfo.running) {
@@ -2881,6 +2894,548 @@ export class AgentHost {
     }
   }
 
+  private async restoreCalibrationClipboardIfNeeded(): Promise<void> {
+    if (this.calibrationClipboardBackup === null) return;
+    const saved = this.calibrationClipboardBackup;
+    this.calibrationClipboardBackup = null;
+    try {
+      if (this.helper && this.helperInfo.running && this.helperInfo.dryRun === false) {
+        await this.helper.clipboardWrite(saved);
+      }
+    } catch {
+      // Best-effort clipboard restore.
+    }
+  }
+
+  private createCalibrationPointer(
+    helper: NativeHelperClient,
+    opts?: {
+      speedProfile?: "fast" | "human" | "slow";
+      humanized?: boolean;
+      bypassCalibration?: boolean;
+      durationMs?: number;
+    },
+  ): SkyfallPointer {
+    const mouse = this.config.mouse;
+    return new SkyfallPointer(helper, {
+      smoothMove: true,
+      moveDurationMs: opts?.durationMs ?? mouse.moveDurationMs,
+      slowMode: false,
+      slowFactor: mouse.slowFactor,
+      humanized: opts?.humanized ?? mouse.humanized,
+      speedProfile: opts?.speedProfile ?? mouse.speedProfile,
+      calibration: opts?.bypassCalibration ? { ...DEFAULT_POINTER_CORRECTION } : mouse.calibration,
+      restoreCursor: false,
+      guardUserDrag: false,
+      takeoverDistancePx: mouse.takeoverDistancePx,
+      wheelRestMs: 20,
+      isUserInputLocked: () => this.pointerLockActive,
+      onPressChange: (pressed) => {
+        this.cursorOverlayPressed = pressed;
+        if (this.cursorOverlayActive) {
+          this.emitCursorOverlay({ active: true, pressed });
+        }
+      },
+    });
+  }
+
+  async runWindowSuiteWithProbe(
+    probe: {
+      hwnd: string;
+      getBounds: () => { x: number; y: number; width: number; height: number };
+      isAlwaysOnTop: () => boolean;
+      isMaximized: () => boolean;
+      isMinimized: () => boolean;
+      isDestroyed: () => boolean;
+      workArea: { x: number; y: number; width: number; height: number };
+    },
+    seed: string,
+    refocusMain: () => Promise<void>,
+  ): Promise<CalibrationProbeResponse> {
+    if (this.disposed) return { ok: false, code: "calibration_failed", message: "Skyfall kapanıyor." };
+    if (!this.helper || !this.helperInfo.running) {
+      return { ok: false, code: "helper_not_running", message: "Yerel yardımcı çalışmıyor." };
+    }
+    if (this.helperInfo.dryRun === true) {
+      return { ok: false, code: "dry_run", message: "Dry-run modunda pencere testi çalıştırılamaz." };
+    }
+    if (this.running) {
+      return { ok: false, code: "busy", message: "Bir görev sürerken kalibrasyon çalıştırılamaz." };
+    }
+    if (this.helperInfo.armed === false) {
+      return { ok: false, code: "kill_switch_active", message: "Acil durdurma devrede." };
+    }
+    const helper = this.helper;
+    const phase = "window";
+    const checks: CalibrationCheckResult[] = [];
+    let hash = 2166136261 >>> 0;
+    for (let i = 0; i < seed.length; i++) {
+      hash ^= seed.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    const rng = createSeededRng(hash);
+    const wa = probe.workArea;
+    const tol = 36;
+    const near = (a: number, b: number) => Math.abs(a - b) <= tol;
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const record = async (
+      id: string,
+      label: string,
+      fn: () => Promise<{ ok: boolean; detail: string; metric?: string }>,
+    ) => {
+      const t0 = performance.now();
+      try {
+        const res = await fn();
+        checks.push({
+          id,
+          phase,
+          label,
+          ok: res.ok,
+          elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+          detail: res.detail,
+          ...(res.metric ? { metric: res.metric } : {}),
+        });
+      } catch (err) {
+        checks.push({
+          id,
+          phase,
+          label,
+          ok: false,
+          elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+
+    try {
+      await record("win.list_windows", "Pencere listesi (bounds, PID, süreç adı, durum)", async () => {
+        const list = await helper.listWindows();
+        const hit = list.windows.find(
+          (w) => w.id.toLowerCase() === probe.hwnd.toLowerCase(),
+        ) as
+          | {
+              id: string;
+              title: string;
+              bounds?: { x: number; y: number; width: number; height: number };
+              pid?: number;
+              processName?: string;
+              state?: string;
+            }
+          | undefined;
+        const ok = Boolean(hit && hit.bounds && typeof hit.pid === "number" && hit.state);
+        return {
+          ok,
+          detail: hit
+            ? `Bulundu: "${hit.title}" pid=${hit.pid} state=${hit.state} proc=${hit.processName ?? "-"}`
+            : `Probe penceresi (${probe.hwnd}) listede bulunamadı`,
+          metric: `${list.windows.length} pencere`,
+        };
+      });
+
+      await record("win.move", "Pencereyi rastgele koordinata taşıma (move)", async () => {
+        const rx = 120 + Math.floor(rng() * 320);
+        const ry = 100 + Math.floor(rng() * 280);
+        await helper.windowControl({ op: "move", id: probe.hwnd, x: rx, y: ry });
+        await sleep(90);
+        const b = probe.getBounds();
+        const expX = Math.round(wa.x + (rx * wa.width) / 1000);
+        const expY = Math.round(wa.y + (ry * wa.height) / 1000);
+        const ok = near(b.x, expX) && near(b.y, expY);
+        return {
+          ok,
+          detail: `hedef (${expX},${expY}) → gerçek (${b.x},${b.y})`,
+          metric: `${b.x},${b.y}`,
+        };
+      });
+
+      await record("win.resize", "Pencereyi rastgele boyuta ölçekleme (resize)", async () => {
+        const rw = 340 + Math.floor(rng() * 180);
+        const rh = 340 + Math.floor(rng() * 180);
+        await helper.windowControl({ op: "resize", id: probe.hwnd, w: rw, h: rh });
+        await sleep(90);
+        const b = probe.getBounds();
+        const expW = Math.round((rw * wa.width) / 1000);
+        const expH = Math.round((rh * wa.height) / 1000);
+        const ok = near(b.width, expW) && near(b.height, expH);
+        return {
+          ok,
+          detail: `hedef ${expW}×${expH} → gerçek ${b.width}×${b.height}`,
+          metric: `${b.width}×${b.height}`,
+        };
+      });
+
+      const snapSpecs: Array<{
+        id: string;
+        op: string;
+        label: string;
+        ex: number;
+        ey: number;
+        ew: number;
+        eh: number;
+      }> = [
+        { id: "win.snap_left", op: "snap_left", label: "Sol yarıya yaslama (snap_left)", ex: wa.x, ey: wa.y, ew: wa.width / 2, eh: wa.height },
+        { id: "win.snap_right", op: "snap_right", label: "Sağ yarıya yaslama (snap_right)", ex: wa.x + wa.width / 2, ey: wa.y, ew: wa.width / 2, eh: wa.height },
+        { id: "win.snap_top_left", op: "snap_top_left", label: "Sol üst çeyrek yaslama", ex: wa.x, ey: wa.y, ew: wa.width / 2, eh: wa.height / 2 },
+        { id: "win.snap_top_right", op: "snap_top_right", label: "Sağ üst çeyrek yaslama", ex: wa.x + wa.width / 2, ey: wa.y, ew: wa.width / 2, eh: wa.height / 2 },
+        { id: "win.snap_bottom_left", op: "snap_bottom_left", label: "Sol alt çeyrek yaslama", ex: wa.x, ey: wa.y + wa.height / 2, ew: wa.width / 2, eh: wa.height / 2 },
+        { id: "win.snap_bottom_right", op: "snap_bottom_right", label: "Sağ alt çeyrek yaslama", ex: wa.x + wa.width / 2, ey: wa.y + wa.height / 2, ew: wa.width / 2, eh: wa.height / 2 },
+      ];
+      for (const s of snapSpecs) {
+        await record(s.id, s.label, async () => {
+          await helper.windowControl({ op: s.op, id: probe.hwnd });
+          await sleep(85);
+          const b = probe.getBounds();
+          const ok = near(b.x, s.ex) && near(b.y, s.ey) && near(b.width, s.ew) && near(b.height, s.eh);
+          return {
+            ok,
+            detail: `gerçek (${b.x},${b.y} ${b.width}×${b.height})`,
+            metric: `${b.width}×${b.height}`,
+          };
+        });
+      }
+
+      await record("win.always_on_top", "Her zaman üstte sabitleme/kaldırma (always_on_top)", async () => {
+        await helper.windowControl({ op: "always_on_top", id: probe.hwnd, on: true });
+        await sleep(70);
+        const onState = probe.isAlwaysOnTop();
+        await helper.windowControl({ op: "always_on_top", id: probe.hwnd, on: false });
+        await sleep(70);
+        const offState = probe.isAlwaysOnTop();
+        return {
+          ok: onState === true && offState === false,
+          detail: `on=${onState} → off=${offState}`,
+        };
+      });
+
+      await record("win.max_min_restore", "Büyütme, küçültme ve eski boyuta döndürme", async () => {
+        await helper.windowControl({ op: "maximize", id: probe.hwnd });
+        await sleep(160);
+        const maxOk = probe.isMaximized();
+        await helper.windowControl({ op: "minimize", id: probe.hwnd });
+        await sleep(160);
+        const minOk = probe.isMinimized();
+        await helper.windowControl({ op: "restore", id: probe.hwnd });
+        await sleep(180);
+        const restOk = !probe.isMinimized();
+        return {
+          ok: maxOk && minOk && restOk,
+          detail: `max=${maxOk}, min=${minOk}, restore=${restOk}`,
+        };
+      });
+
+      await record("win.focus_and_close", "Pencere odaklama ve temiz kapatma (focus + close)", async () => {
+        const foc = await helper.focusWindow({ id: probe.hwnd });
+        await sleep(60);
+        await helper.windowControl({ op: "close", id: probe.hwnd });
+        let destroyed = false;
+        for (let i = 0; i < 20; i++) {
+          if (probe.isDestroyed()) {
+            destroyed = true;
+            break;
+          }
+          await sleep(50);
+        }
+        return {
+          ok: foc.focused === true && destroyed,
+          detail: `focused=${foc.focused}, closed=${destroyed}`,
+        };
+      });
+    } finally {
+      await refocusMain();
+    }
+
+    return { ok: true, data: { checks } };
+  }
+
+  async calibrationProbe(
+    requestInput: unknown,
+    ctx: {
+      viewport?: { left: number; top: number; width: number; height: number };
+      toPhysical?: (pt: { fx: number; fy: number }) => { x: number; y: number };
+      windowHandle?: string | null;
+      refocusMain?: () => Promise<void>;
+      contentProtectionOk?: boolean;
+    } = {},
+  ): Promise<CalibrationProbeResponse> {
+    if (this.disposed) {
+      return { ok: false, code: "calibration_failed", message: "Skyfall kapanıyor." };
+    }
+    if (!this.helper || !this.helperInfo.running) {
+      return { ok: false, code: "helper_not_running", message: "Yerel yardımcı çalışmıyor." };
+    }
+    if (this.helperInfo.dryRun === true) {
+      return {
+        ok: false,
+        code: "dry_run",
+        message: "Kalibrasyon gerçek yardımcıyla çalışır; dry-run modunda çalıştırılamaz.",
+      };
+    }
+    if (this.running) {
+      return { ok: false, code: "busy", message: "Bir görev sürerken kalibrasyon başlatılamaz." };
+    }
+    if (this.helperInfo.armed === false) {
+      return { ok: false, code: "kill_switch_active", message: "Acil durdurma devrede." };
+    }
+    if (typeof requestInput !== "object" || requestInput === null || typeof (requestInput as { op?: unknown }).op !== "string") {
+      return { ok: false, code: "invalid_request", message: "Kalibrasyon isteği geçersiz." };
+    }
+    const req = requestInput as CalibrationProbeRequest;
+    const helper = this.helper;
+    const refocus = ctx.refocusMain ?? (async () => {});
+    const resolvePoint = async (fx: number, fy: number) => {
+      if (!ctx.toPhysical || !ctx.viewport) {
+        throw new Error("Viewport dönüşümü hazır değil.");
+      }
+      if (!Number.isFinite(fx) || !Number.isFinite(fy) || fx < 0 || fx > 1 || fy < 0 || fy > 1) {
+        throw new Error("Kalibrasyon noktası pencere dışında.");
+      }
+      const expected = ctx.toPhysical({ fx, fy });
+      const state = await helper.pointerState();
+      const primary = state.primary;
+      if (!primary || primary.width < 2 || primary.height < 2) {
+        throw new Error("Birincil ekran bilgisi alınamadı.");
+      }
+      const target = pixelToNormalized(expected, primary);
+      return { expected, primary, target, viewport: ctx.viewport };
+    };
+
+    try {
+      switch (req.op) {
+        case "reset_calibration": {
+          const res = this.updateConfig({ mouse: { calibration: { ...DEFAULT_POINTER_CORRECTION } } });
+          if (!res.ok) {
+            return { ok: false, code: "config_error", message: res.errors[0] ?? "Sıfırlanamadı." };
+          }
+          return { ok: true, data: { reset: true, calibration: res.state.config.mouse.calibration } };
+        }
+        case "pointer_move": {
+          const { expected, primary, target, viewport } = await resolvePoint(req.fx, req.fy);
+          const pointer = this.createCalibrationPointer(helper, {
+            speedProfile: req.speedProfile,
+            humanized: req.humanized,
+            durationMs: req.durationMs,
+          });
+          const t0 = performance.now();
+          const landed = await pointer.moveTo(target, req.durationMs !== undefined ? { durationMs: req.durationMs } : {});
+          return {
+            ok: true,
+            data: {
+              expected,
+              x: Math.round(landed.x),
+              y: Math.round(landed.y),
+              elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+              primary,
+              viewport,
+            },
+          };
+        }
+        case "pointer_click": {
+          const { expected, primary, target, viewport } = await resolvePoint(req.fx, req.fy);
+          const bypass = req.bypassCalibration === true;
+          const pointer = this.createCalibrationPointer(helper, {
+            speedProfile: req.speedProfile,
+            humanized: req.humanized,
+            bypassCalibration: bypass,
+          });
+          const activeCal = bypass ? DEFAULT_POINTER_CORRECTION : this.config.mouse.calibration;
+          const input = applyPointerCorrection(target, primary, activeCal);
+          const t0 = performance.now();
+          const cursor = await pointer.click(
+            target,
+            req.button ?? "left",
+            req.count ?? 1,
+            {
+              ...(req.modifiers ? { modifiers: req.modifiers } : {}),
+              ...(req.holdMs !== undefined ? { holdMs: req.holdMs } : {}),
+            },
+          );
+          return {
+            ok: true,
+            data: {
+              expected,
+              target,
+              input,
+              cursor: { x: Math.round(cursor.x), y: Math.round(cursor.y) },
+              primary,
+              viewport,
+              elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+            },
+          };
+        }
+        case "pointer_drag": {
+          const fromRes = await resolvePoint(req.from.fx, req.from.fy);
+          const toRes = await resolvePoint(req.to.fx, req.to.fy);
+          const wpNorms: Array<{ x: number; y: number }> = [];
+          if (Array.isArray(req.waypoints)) {
+            for (const wp of req.waypoints) {
+              const r = await resolvePoint(wp.fx, wp.fy);
+              wpNorms.push(r.target);
+            }
+          }
+          const pointer = this.createCalibrationPointer(helper, {
+            humanized: req.humanized ?? true,
+          });
+          const t0 = performance.now();
+          await pointer.drag(fromRes.target, toRes.target, req.durationMs ?? 220, {
+            button: req.button ?? "left",
+            ...(req.modifiers ? { modifiers: req.modifiers } : {}),
+            ...(req.holdMs !== undefined ? { holdMs: req.holdMs } : {}),
+            ...(req.settleMs !== undefined ? { settleMs: req.settleMs } : {}),
+            ...(wpNorms.length > 0 ? { waypoints: wpNorms } : {}),
+          });
+          return { ok: true, data: { elapsedMs: Math.round((performance.now() - t0) * 10) / 10 } };
+        }
+        case "pointer_down": {
+          const { target } = await resolvePoint(req.fx, req.fy);
+          const pointer = this.createCalibrationPointer(helper, { speedProfile: "fast" });
+          await pointer.mouseDown(target, req.button ?? "left");
+          return { ok: true, data: { down: true } };
+        }
+        case "pointer_up": {
+          const { target } = await resolvePoint(req.fx, req.fy);
+          const pointer = this.createCalibrationPointer(helper, { speedProfile: "fast" });
+          await pointer.mouseUp(target, req.button ?? "left");
+          return { ok: true, data: { up: true } };
+        }
+        case "pointer_scroll": {
+          const { target } = await resolvePoint(req.fx, req.fy);
+          const pointer = this.createCalibrationPointer(helper, { speedProfile: "fast" });
+          await pointer.scroll(req.direction, req.amount, target);
+          return { ok: true, data: { scrolled: true } };
+        }
+        case "key_press": {
+          await helper.input({ action: "press", key: req.key });
+          return { ok: true, data: { pressed: req.key } };
+        }
+        case "key_type": {
+          await helper.input({
+            action: "type",
+            text: req.text,
+            ...(req.clear === true ? { clear: true } : {}),
+            ...(req.submit === true ? { submit: true } : {}),
+            ...(req.paste === true ? { paste: true } : {}),
+          });
+          return { ok: true, data: { typed: true } };
+        }
+        case "key_hotkey": {
+          await helper.input({ action: "hotkey", keys: req.keys });
+          return { ok: true, data: { hotkey: req.keys } };
+        }
+        case "key_down": {
+          await helper.input({ action: "key_down", key: req.key });
+          return { ok: true, data: { down: req.key } };
+        }
+        case "key_up": {
+          await helper.input({ action: "key_up", key: req.key });
+          return { ok: true, data: { up: req.key } };
+        }
+        case "clipboard_begin": {
+          if (this.calibrationClipboardBackup === null) {
+            const existing = await helper.clipboardRead().catch(() => ({ text: "" }));
+            this.calibrationClipboardBackup = typeof existing.text === "string" ? existing.text : "";
+          }
+          await helper.clipboardWrite(req.sentinel);
+          const readBack = await helper.clipboardRead();
+          return { ok: true, data: { matched: readBack.text === req.sentinel } };
+        }
+        case "clipboard_verify_restore": {
+          let preserved = false;
+          try {
+            const readBack = await helper.clipboardRead();
+            preserved = readBack.text === req.sentinel;
+          } finally {
+            await this.restoreCalibrationClipboardIfNeeded();
+          }
+          return { ok: true, data: { preserved } };
+        }
+        case "probe_secure_field": {
+          let res = await helper.probeSecureField();
+          if (!res.secure) {
+            await new Promise<void>((r) => setTimeout(r, 140));
+            res = await helper.probeSecureField();
+          }
+          const gate = new SafetyGate();
+          const mustDeny = [
+            JSON.stringify({ action: "type", text: "secret" }),
+            JSON.stringify({ action: "hotkey", keys: ["ctrl", "v"] }),
+            JSON.stringify({ action: "key_down", key: "shift" }),
+            JSON.stringify({ action: "uia_action", op: "toggle", x: 100, y: 100 }),
+            JSON.stringify({ action: "write_file", path: "C:\\tmp\\x.txt", content: "1" }),
+            JSON.stringify({ action: "file_ops", op: "mkdir", path: "C:\\tmp\\d" }),
+            JSON.stringify({ action: "run_shell", command: "whoami" }),
+          ];
+          const gateBlockedAll = mustDeny.every((line) => {
+            const p = parseActionLine(line);
+            return gate.evaluate(p, { secureField: true }) === "deny";
+          });
+          return {
+            ok: true,
+            data: { secure: res.secure, method: res.method, gateBlockedAll },
+          };
+        }
+        case "uia_probe": {
+          const { target } = await resolvePoint(req.fx, req.fy);
+          const pt = { x: Math.round(target.x), y: Math.round(target.y) };
+          if (req.kind === "invoke") {
+            const res = await helper.uiaInvoke(pt);
+            return { ok: true, data: { performed: res.performed, name: res.name ?? "" } };
+          }
+          if (req.kind === "set_value") {
+            const res = await helper.uiaSetValue(pt, req.text ?? "");
+            return { ok: true, data: { performed: res.performed, name: res.name ?? "" } };
+          }
+          const res = await helper.uiaAction({ op: req.kind, x: pt.x, y: pt.y });
+          return { ok: true, data: { performed: res.performed, name: res.name ?? "" } };
+        }
+        case "wait_for_probe": {
+          const res = await helper.waitFor({
+            kind: req.kind,
+            ...(req.title !== undefined ? { title: req.title } : {}),
+            ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+            ...(req.stableMs !== undefined ? { stableMs: req.stableMs } : {}),
+            ...(req.threshold !== undefined ? { threshold: req.threshold } : {}),
+          });
+          return { ok: true, data: { ...res } };
+        }
+        case "os_suite": {
+          const checks = await runOsSuite(helper, req.seed, refocus);
+          return { ok: true, data: { checks } };
+        }
+        case "fs_suite": {
+          const checks = await runFsSuite(helper, req.seed);
+          return { ok: true, data: { checks } };
+        }
+        case "vision_suite": {
+          const checks = await runVisionSuite(helper, req.seed, req.ocrFrame, req.ocrToken);
+          return { ok: true, data: { checks } };
+        }
+        case "audio_system_suite": {
+          const checks = await runAudioSystemSafetySuite(
+            helper,
+            this.getState(),
+            () => this.listTtsVoices(),
+            ctx.contentProtectionOk !== false,
+          );
+          return { ok: true, data: { checks } };
+        }
+        default:
+          return { ok: false, code: "invalid_request", message: "Bilinmeyen kalibrasyon komutu." };
+      }
+    } catch (error) {
+      const code =
+        error instanceof PointerError
+          ? error.code
+          : typeof (error as { code?: unknown })?.code === "string"
+            ? String((error as { code: string }).code)
+            : "calibration_failed";
+      return {
+        ok: false,
+        code,
+        message: error instanceof Error ? error.message : "Kalibrasyon adımı başarısız.",
+      };
+    }
+  }
+
   // Kill switch, cancel and dispose must never leave a synthetic mouse button
   // stuck down. The helper's pointer_release_all is armed-independent.
   private releasePointerButtons(): void {
@@ -3060,6 +3615,7 @@ export class AgentHost {
     this.endCursorOverlay();
     this.releasePointerButtons();
     this.releaseAllPointerLocks();
+    void this.restoreCalibrationClipboardIfNeeded();
     // Put the render volume back before the helper closes stdin (the helper
     // also restores on exit as a second line of defence).
     this.audioDucker?.shutdown();

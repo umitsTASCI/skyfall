@@ -409,26 +409,194 @@
         >
           <header class="calibration-head">
             <div>
-              <h3 id="calibration-title">Fare kalibrasyonu</h3>
+              <h3 id="calibration-title">Tam Kalibrasyon ve Yetenek Doğrulama</h3>
               <p class="calibration-lead">
-                Skyfall rastgele yerlere çıkan noktalara gerçek tıklama yapar. Tıklanan nokta
-                kaybolur, anında rastgele yeni bir yerde yenisi çıkar. 15 tıklama içinde 10 isabet
-                gerekir. Test sürerken fare kilitlenir; siz müdahale edemezsiniz. Esc ×2 testi
-                anında durdurur, fareyi serbest bırakır. İsabetler ölçülüp koordinat düzeltmesi
-                otomatik kaydedilir.
+                Eski kalibrasyon sıfırlanır, rastgele tohumla yeni çok bölgeli koordinat kalibrasyonu
+                çıkarılır ve 14 alandaki (80+ test) tüm fare, sürükleme, klavye, pencere, dosya,
+                UIA, görsel/OCR, ses ve güvenlik özellikleri tek tek canlı doğrulanır. Test boyunca
+                fare kilitlenir; Esc ×2 anında durdurur.
               </p>
             </div>
             <button id="calibration-close" class="icon-btn" type="button" aria-label="Kalibrasyonu kapat">✕</button>
           </header>
-          <div id="calibration-info" class="calibration-info"></div>
-          <div id="calibration-board" class="calibration-board" aria-label="Tıklama testi hedef alanı">
-            <div id="calibration-dot" class="calibration-dot" aria-hidden="true"></div>
+
+          <div class="cal-toolbar">
+            <label class="cal-mode-wrap" for="calibration-mode">
+              <span class="cal-toolbar-label">Mod</span>
+              <select id="calibration-mode" class="cal-select">
+                <option value="full">Tam Paket — 14 Alan (80+ Test)</option>
+                <option value="pointer">Rastgele Fare ve Sürükleme</option>
+                <option value="quick">Hızlı Çekirdek Doğrulama</option>
+              </select>
+            </label>
+            <div class="cal-seed-wrap">
+              <span class="cal-toolbar-label">Tohum</span>
+              <code id="calibration-seed-value" class="cal-seed-code">—</code>
+              <button id="calibration-reroll" class="btn btn-ghost btn-sm" type="button">Yeni rastgele tohum</button>
+            </div>
           </div>
+
+          <div class="cal-progress-wrap">
+            <div class="cal-progress">
+              <div id="calibration-progress-fill" class="cal-progress-fill"></div>
+            </div>
+            <span id="calibration-progress-label" class="cal-progress-label">Hazır</span>
+          </div>
+
+          <div id="calibration-info" class="calibration-info"></div>
+
+          <div id="calibration-board" class="calibration-board" aria-label="Kalibrasyon ve yetenek test alanı">
+            <div id="cal-stage-idle" class="cal-stage cal-stage-idle">
+              <div class="cal-idle-title">14 Alan · 13 Faz · Canlı Doğrulama</div>
+              <div id="cal-idle-grid" class="cal-idle-grid"></div>
+            </div>
+
+            <div id="cal-stage-spatial" class="cal-stage cal-stage-spatial" hidden>
+              <div id="cal-target" class="cal-target" aria-hidden="true"></div>
+              <div id="cal-hover-row" class="cal-hover-row" hidden>
+                <div id="cal-hover-fast" class="cal-hover-pad">Hızlı (fast)</div>
+                <div id="cal-hover-human" class="cal-hover-pad">İnsan (human)</div>
+                <div id="cal-hover-slow" class="cal-hover-pad">Yavaş (slow)</div>
+              </div>
+            </div>
+
+            <div id="cal-stage-clicks" class="cal-stage cal-stage-clicks" hidden>
+              <div id="cal-click-pad" class="cal-click-pad" tabindex="0">Tıklama Test Alanı</div>
+              <p id="cal-triple-para" class="cal-triple-para">
+                Skyfall üçlü tıklama paragraf seçim testi burada canlı olarak doğrulanır.
+              </p>
+              <div id="cal-click-flags" class="cal-flag-row"></div>
+            </div>
+
+            <div id="cal-stage-drag" class="cal-stage cal-stage-drag" hidden>
+              <div class="cal-drag-col">
+                <input id="cal-slider" class="cal-slider" type="range" min="0" max="100" value="0" aria-label="Kalibrasyon kaydırıcısı" />
+                <div class="cal-dnd-row">
+                  <div id="cal-drag-src" class="cal-drag-src">TAŞI</div>
+                  <div id="cal-drop-dst" class="cal-drop-dst">BURAYA BIRAK</div>
+                </div>
+                <canvas id="cal-canvas" class="cal-canvas" width="240" height="96"></canvas>
+                <p id="cal-para" class="cal-para">Skyfall insan gibi hassas ve hızlı sürükleme seçimi testi</p>
+              </div>
+              <div class="cal-drag-col">
+                <div id="cal-alt-drag" class="cal-alt-drag">Sağ / Orta / Ctrl / Shift / Serbest Sürükleme</div>
+                <div id="cal-rubberband" class="cal-rubberband">
+                  <div class="cal-rb-tile" data-rb="0">1</div>
+                  <div class="cal-rb-tile" data-rb="1">2</div>
+                  <div class="cal-rb-tile" data-rb="2">3</div>
+                </div>
+                <div class="cal-scroll-row">
+                  <div id="cal-scroll-v" class="cal-scroll-v">
+                    <div class="cal-scroll-v-inner">Dikey kaydırma alanı</div>
+                  </div>
+                  <div id="cal-scroll-h" class="cal-scroll-h">
+                    <div class="cal-scroll-h-inner">Yatay kaydırma test alanı</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="cal-stage-keyboard" class="cal-stage cal-stage-keyboard" hidden>
+              <div id="cal-key-catcher" class="cal-key-catcher" tabindex="0">Tuş yakalayıcı</div>
+              <div class="cal-kb-grid">
+                <input id="cal-inp-type" class="cal-input" type="text" aria-label="Türkçe yazma testi" />
+                <form id="cal-submit-form" class="cal-form-inline">
+                  <input id="cal-inp-submit" class="cal-input" type="text" aria-label="Temizle ve gönder testi" />
+                </form>
+                <textarea id="cal-inp-paste" class="cal-textarea" aria-label="Çok satırlı yapıştırma testi"></textarea>
+                <input id="cal-inp-edit" class="cal-input" type="text" aria-label="Kısayol düzenleme testi" />
+                <input id="cal-inp-password" class="cal-input cal-input-password" type="password" aria-label="Kalibrasyon şifre koruması testi" />
+              </div>
+            </div>
+
+            <div id="cal-stage-web" class="cal-stage cal-stage-web" hidden>
+              <div class="cal-web-grid">
+                <form id="cal-web-form" class="cal-web-card">
+                  <input id="cal-form-a" class="cal-input" type="text" aria-label="Form alan A" />
+                  <input id="cal-form-b" class="cal-input" type="text" aria-label="Form alan B" />
+                  <button id="cal-form-submit" class="cal-hidden-submit" type="submit" tabindex="-1">Gönder</button>
+                  <span id="cal-form-status" class="cal-mini-status">Form hazır</span>
+                </form>
+                <div class="cal-web-card">
+                  <select id="cal-dropdown" class="cal-select" aria-label="Açılır liste testi">
+                    <option value="a">Seçenek A</option>
+                    <option value="b">Seçenek B</option>
+                    <option value="c">Seçenek C</option>
+                  </select>
+                  <div id="cal-popup" class="cal-popup">Açılır kutu (Esc ile kapat)</div>
+                </div>
+                <div class="cal-web-card">
+                  <div id="cal-richtext" class="cal-richtext" tabindex="0">Biçim (Ctrl+B/I/U)</div>
+                  <div class="cal-mini-grid">
+                    <input id="cal-grid-0" class="cal-cell" type="text" aria-label="Hücre 1" />
+                    <input id="cal-grid-1" class="cal-cell" type="text" aria-label="Hücre 2" />
+                    <input id="cal-grid-2" class="cal-cell" type="text" aria-label="Hücre 3" />
+                    <input id="cal-grid-3" class="cal-cell" type="text" aria-label="Hücre 4" />
+                  </div>
+                </div>
+                <div class="cal-web-card">
+                  <div class="cal-kanban-row">
+                    <div id="cal-kanban-card" class="cal-kanban-card">Kart</div>
+                    <div id="cal-kanban-done" class="cal-kanban-done">Bitti</div>
+                  </div>
+                  <input id="cal-timeline" class="cal-slider" type="range" min="0" max="100" value="0" aria-label="Zaman çizelgesi" />
+                </div>
+              </div>
+            </div>
+
+            <div id="cal-stage-ide" class="cal-stage cal-stage-ide" hidden>
+              <div id="cal-ide-catcher" class="cal-ide-catcher" tabindex="0">
+                IDE kısayol alanı (Ctrl+P / Ctrl+G / Ctrl+H / Ctrl+/ / Alt+↑ / Alt+↓)
+              </div>
+              <div class="cal-ide-bottom">
+                <div id="cal-ide-flags" class="cal-flag-row"></div>
+                <button id="cal-zoom-target" class="cal-zoom-target" type="button" aria-label="Zoom mikro hedef"></button>
+              </div>
+            </div>
+
+            <div id="cal-stage-uia" class="cal-stage cal-stage-uia" hidden>
+              <div class="cal-uia-grid">
+                <button id="cal-uia-btn" class="btn btn-sm" type="button">UIA Düğme</button>
+                <input id="cal-uia-input" class="cal-input" type="text" aria-label="UIA Metin" />
+                <label class="cal-uia-check-wrap">
+                  <input id="cal-uia-check" type="checkbox" aria-label="UIA Onay" />
+                  <span>Onay</span>
+                </label>
+                <label class="cal-uia-check-wrap">
+                  <input id="cal-uia-radio" type="radio" name="cal-uia-r" aria-label="UIA Seçim" />
+                  <span>Seçim</span>
+                </label>
+                <details id="cal-uia-details" class="cal-uia-details">
+                  <summary id="cal-uia-summary">Açılır Öğe</summary>
+                  <div class="cal-uia-details-body">Açık içerik</div>
+                </details>
+                <button id="cal-uia-expand-btn" class="btn btn-ghost btn-sm" type="button" aria-expanded="false">Genişlet</button>
+                <button id="cal-uia-focus" class="btn btn-ghost btn-sm" type="button">UIA Odak</button>
+                <div id="cal-uia-scrollbox" class="cal-uia-scrollbox">
+                  <div class="cal-uia-scrollpad"></div>
+                  <button id="cal-uia-scroll-target" class="cal-uia-scroll-target" type="button">Kaydırılacak Öğe</button>
+                  <div class="cal-uia-scrollpad-end"></div>
+                </div>
+              </div>
+            </div>
+
+            <div id="cal-stage-vision" class="cal-stage cal-stage-vision" hidden>
+              <canvas id="cal-ocr-canvas" class="cal-ocr-canvas" width="520" height="120"></canvas>
+              <div id="cal-flash-box" class="cal-flash-box">Değişim Algılama Kutusu</div>
+            </div>
+
+            <div id="cal-stage-os" class="cal-stage cal-stage-os" hidden>
+              <div id="cal-os-title" class="cal-os-title">Sistem Testi Çalışıyor</div>
+              <div id="cal-os-detail" class="cal-os-detail">Lütfen bekleyin…</div>
+            </div>
+          </div>
+
           <div id="calibration-result" class="calibration-result" aria-live="polite"></div>
+
           <footer class="modal-actions calibration-actions">
             <button id="calibration-reset" class="btn btn-ghost btn-sm" type="button">Sıfırla</button>
             <button id="calibration-close-btn" class="btn btn-ghost btn-sm" type="button">Kapat</button>
-            <button id="calibration-start" class="btn btn-primary btn-sm" type="button">Testi başlat</button>
+            <button id="calibration-start" class="btn btn-primary btn-sm" type="button">Tam testi başlat</button>
           </footer>
         </section>
       </div>

@@ -12,18 +12,7 @@ import {
 import { VoiceAudioEngine, type VoiceAudioSettings } from "./audio.ts";
 import { LivePcmPlayer } from "./playback.ts";
 import { installCursorLayer } from "./cursor-layer.ts";
-import {
-  DEFAULT_POINTER_CORRECTION,
-  calibrationErrorPx,
-  fitPointerCorrection,
-  pickNextCalibrationTarget,
-  pixelToNormalized,
-  summarizeCalibrationErrors,
-  type CalibrationSample,
-  type NormalizedPoint,
-  type PointerCorrection,
-} from "../../native/calibration.ts";
-import type { PointerRect } from "../../native/helper-client.ts";
+import { createCalibrationController } from "./calibration-ui.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -147,15 +136,6 @@ const paletteCloseButton = byId<HTMLButtonElement>("palette-close");
 const paletteList = byId<HTMLDivElement>("palette-list");
 const calibrationButton = byId<HTMLButtonElement>("calibration-button");
 const calibrationBackdrop = byId<HTMLDivElement>("calibration-backdrop");
-const calibrationDialog = byId<HTMLElement>("calibration-dialog");
-const calibrationClose = byId<HTMLButtonElement>("calibration-close");
-const calibrationCloseBtn = byId<HTMLButtonElement>("calibration-close-btn");
-const calibrationInfo = byId<HTMLDivElement>("calibration-info");
-const calibrationBoard = byId<HTMLDivElement>("calibration-board");
-const calibrationResult = byId<HTMLDivElement>("calibration-result");
-const calibrationReset = byId<HTMLButtonElement>("calibration-reset");
-const calibrationStart = byId<HTMLButtonElement>("calibration-start");
-const calibrationDot = byId<HTMLDivElement>("calibration-dot");
 const authorityButton = byId<HTMLButtonElement>("authority-button");
 const authorityBackdrop = byId<HTMLDivElement>("authority-backdrop");
 const authorityDialog = byId<HTMLElement>("authority-dialog");
@@ -166,13 +146,6 @@ const authorityNoticeBox = byId<HTMLDivElement>("authority-notice");
 const authorityBody = byId<HTMLDivElement>("authority-body");
 const authoritySettings = byId<HTMLButtonElement>("authority-settings");
 const authorityCalibration = byId<HTMLButtonElement>("authority-calibration");
-
-const CALIBRATION_TARGET_HITS = 10;
-const CALIBRATION_MAX_CLICKS = 15;
-const CALIBRATION_DOT_RADIUS_PX = 20;
-const CALIBRATION_DOT_EDGE_MARGIN_PX = 30;
-const CALIBRATION_DOT_MIN_JUMP_PX = 72;
-const CALIBRATION_ACCURATE_MEAN_PX = 2.5;
 
 const MODES: AgentMode[] = ["dry_run", "guide", "background", "drive", "live"];
 
@@ -346,21 +319,6 @@ let memoryEditing: { kind: "fact" | "preference"; index: number } | null = null;
 let sessionSignature = "";
 let geminiKeyNotice: { text: string; tone: "ok" | "error" } | null = null;
 let geminiKeyBusy = false;
-let calibrationBusy = false;
-let calibrationNotice: { text: string; tone: "ok" | "error" } | null = null;
-let calibrationAttempt = 0;
-let calibrationHits = 0;
-let calibrationTarget: { x: number; y: number } | null = null;
-let calibrationDotHidden = true;
-let calibrationReport: {
-  meanPx: number;
-  maxPx: number;
-  hits: number;
-  clicks: number;
-  rows: Array<{ index: number; errorPx: number | null; hit: boolean }>;
-  savedCorrection: PointerCorrection;
-  accurate: boolean;
-} | null = null;
 let authorityNotice: { text: string; tone: "ok" | "error" } | null = null;
 let authoritySignatureCache = "";
 
@@ -1483,7 +1441,7 @@ function renderAll(): void {
   renderRail();
   renderKillBanner();
   renderSettingsTab(false);
-  renderCalibration();
+  calibration.render();
   renderAuthority();
   renderOnboarding(false);
   renderPaletteIfVisible();
@@ -2055,7 +2013,7 @@ function clearIntegrationView(): void {
 
 function openSettings(tab?: string): void {
   if (tab) activeTab = tab;
-  if (!calibrationBackdrop.hidden && !calibrationBusy) closeCalibration();
+  if (calibration.isOpen() && !calibration.isBusy()) calibration.close();
   if (!authorityBackdrop.hidden) closeAuthority();
   closeStatusSheet();
   closePalette();
@@ -2079,436 +2037,48 @@ function closeSettings(): void {
   configTransferNotice = null;
 }
 
-/* ---------- Pointer calibration ---------- */
+/* ---------- Pointer & Full-Capability Calibration ---------- */
 
-function signedFixed(value: number, digits: number): string {
-  const text = value.toFixed(digits);
-  return value >= 0 ? `+${text}` : text;
-}
-
-function hasSavedCorrection(): boolean {
-  const cal = state?.config.mouse.calibration;
-  if (!cal || cal.screenWidth <= 0 || cal.screenHeight <= 0) return false;
-  return (
-    Math.abs(cal.scaleX - 1) > 0.0005 ||
-    Math.abs(cal.scaleY - 1) > 0.0005 ||
-    Math.abs(cal.offsetX) >= 0.05 ||
-    Math.abs(cal.offsetY) >= 0.05
-  );
-}
+const calibration = createCalibrationController({
+  skyfall,
+  getState: () => state,
+  applyState,
+  setSaveStatus,
+  closeOtherOverlays: () => {
+    if (!authorityBackdrop.hidden) closeAuthority();
+    if (!settingsDrawer.hidden) closeSettings();
+    closeStatusSheet();
+    closePalette();
+  },
+});
 
 function calibrationSummaryLabel(): string {
-  const cal = state?.config.mouse.calibration;
-  if (!cal || cal.screenWidth <= 0 || cal.screenHeight <= 0) {
-    return "Henüz kalibrasyon yok — varsayılan eşleme kullanılıyor.";
-  }
-  const text = `X ×${cal.scaleX.toFixed(3)} (${signedFixed(cal.offsetX, 1)}), Y ×${cal.scaleY.toFixed(3)} (${signedFixed(cal.offsetY, 1)}) · ${cal.screenWidth}×${cal.screenHeight}`;
-  return cal.enabled
-    ? `Kayıtlı düzeltme: ${text}`
-    : `Düzeltme kapalı (kayıtlı: ${text})`;
-}
-
-function calibrationHelperBlocker(): string | null {
-  if (!state) return "Durum yükleniyor…";
-  if (!state.helper.running) return "Yerel yardımcı çalışmıyor; önce yardımcıyı başlatın.";
-  if (state.helper.dryRun === true) {
-    return "Yardımcı dry-run modunda; kalibrasyon gerçek tıklama gerektirir.";
-  }
-  if (!state.killSwitch.armed) {
-    return "Acil durdurma devrede; önce Esc ×2 korumasını yeniden etkinleştirin.";
-  }
-  if (state.agent.running) return "Bir görev sürüyor; görev bitince kalibre edin.";
-  return null;
-}
-
-function placeCalibrationTarget(target: { x: number; y: number }): void {
-  calibrationTarget = target;
-  calibrationDot.style.setProperty("--calibration-dot-x", `${target.x.toFixed(1)}px`);
-  calibrationDot.style.setProperty("--calibration-dot-y", `${target.y.toFixed(1)}px`);
-}
-
-// Next target on the visible board: uniformly random inside the edge margin,
-// and at least CALIBRATION_DOT_MIN_JUMP_PX away from the previous spot when
-// the board has room, so every replacement dot visibly appears somewhere new.
-function nextCalibrationTarget(): { x: number; y: number } | null {
-  const rect = calibrationBoard.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  return pickNextCalibrationTarget(
-    rect.width,
-    rect.height,
-    CALIBRATION_DOT_EDGE_MARGIN_PX,
-    calibrationTarget,
-    CALIBRATION_DOT_MIN_JUMP_PX,
-  );
-}
-
-function placePreviewCalibrationDot(): void {
-  const next = nextCalibrationTarget();
-  if (!next) {
-    calibrationDotHidden = true;
-    return;
-  }
-  placeCalibrationTarget(next);
-  calibrationDotHidden = false;
-}
-
-function renderCalibration(): void {
-  if (calibrationBackdrop.hidden) return;
-  calibrationInfo.replaceChildren();
-  const blocker = calibrationHelperBlocker();
-  const status =
-    blocker ??
-    (calibrationBusy
-      ? `Test sürüyor — ${calibrationHits} / ${CALIBRATION_TARGET_HITS} isabet, ${calibrationAttempt} / ${CALIBRATION_MAX_CLICKS} tıklama. Fare kilitli; Esc ×2 durdurur.`
-      : `Hazır — ${CALIBRATION_MAX_CLICKS} tıklama içinde ${CALIBRATION_TARGET_HITS} rastgele noktaya isabet gerekir. Test sırasında fare kilitlenir; Esc ×2 durdurur.`);
-  const info: Array<[string, string]> = [
-    ["Durum", status],
-    ["Kayıtlı düzeltme", calibrationSummaryLabel()],
-    [
-      "Pencere",
-      `${Math.round(window.innerWidth)}×${Math.round(window.innerHeight)} CSS px · ana pencere önde olmalı`,
-    ],
-  ];
-  for (const [key, value] of info) {
-    const row = h("div", "calibration-info-row");
-    row.append(h("span", "calibration-info-key", key), h("span", "calibration-info-value", value));
-    calibrationInfo.append(row);
-  }
-
-  const dotGone = calibrationDotHidden || calibrationTarget === null;
-  calibrationDot.classList.toggle("calibration-dot-gone", dotGone);
-  calibrationDot.classList.toggle("calibration-dot-current", calibrationBusy && !dotGone);
-
-  calibrationResult.replaceChildren();
-  if (calibrationBusy) {
-    const head = h("div", "calibration-result-head");
-    head.append(
-      badge("TEST SÜRÜYOR", "info"),
-      h(
-        "span",
-        "calibration-result-text",
-        `İsabet ${calibrationHits} / ${CALIBRATION_TARGET_HITS} · Tıklama ${calibrationAttempt} / ${CALIBRATION_MAX_CLICKS}`,
-      ),
-    );
-    calibrationResult.append(
-      head,
-      h(
-        "p",
-        "calibration-result-text",
-        "Skyfall imleci rastgele çıkan hedefe taşıyıp gerçek tıklama yapıyor; tıklanan nokta kaybolur, anında rastgele yeni bir yerde yenisi çıkar. Test sırasında fare kilitli; kullanıcı müdahale edemez. Esc ×2 testi durdurur ve fareyi serbest bırakır.",
-      ),
-    );
-  } else if (calibrationNotice) {
-    const head = h("div", "calibration-result-head");
-    head.append(
-      badge(
-        calibrationNotice.tone === "ok" ? "TAMAM" : "KALİBRASYON OLMADI",
-        calibrationNotice.tone === "ok" ? "mint" : "danger",
-      ),
-    );
-    calibrationResult.append(
-      head,
-      h("p", "calibration-result-text", calibrationNotice.text),
-    );
-  } else if (calibrationReport) {
-    const report = calibrationReport;
-    const head = h("div", "calibration-result-head");
-    head.append(
-      report.accurate
-        ? badge("İSABETLİ", "mint")
-        : badge("DÜZELTME KAYDEDİLDİ", "info"),
-      h(
-        "span",
-        "calibration-result-text",
-        `${report.hits} / ${report.clicks} isabet · Ortalama sapma ${report.meanPx.toFixed(1)} px · en büyük ${report.maxPx.toFixed(1)} px`,
-      ),
-    );
-    calibrationResult.append(head);
-    const explanation = report.accurate
-      ? "Sistem zaten isabetli görünüyor. Ölçülen küçük sapma yine de kaydedildi; sonraki tıklamalar bu düzeltmeyi kullanır."
-      : `Düzeltme kaydedildi: X ×${report.savedCorrection.scaleX.toFixed(3)} (${signedFixed(report.savedCorrection.offsetX, 1)}), Y ×${report.savedCorrection.scaleY.toFixed(3)} (${signedFixed(report.savedCorrection.offsetY, 1)}). Sonraki tıklamalar bu düzeltmeyle yapılacak.`;
-    calibrationResult.append(h("p", "calibration-result-text", explanation));
-    const rows = h("div", "calibration-result-rows");
-    for (const row of report.rows) {
-      const line = h("div", "calibration-result-row");
-      line.append(h("span", "calibration-result-label", `${row.index + 1}. tıklama`));
-      if (row.hit) {
-        line.append(
-          h(
-            "span",
-            "calibration-result-value calibration-result-value-hit",
-            `${(row.errorPx ?? 0).toFixed(1)} px · isabet`,
-          ),
-        );
-      } else {
-        line.append(
-          h(
-            "span",
-            "calibration-result-value calibration-result-value-miss",
-            row.errorPx === null
-              ? "tıklama pencereye ulaşmadı"
-              : `${row.errorPx.toFixed(1)} px · ıskaladı`,
-          ),
-        );
-      }
-      rows.append(line);
-    }
-    calibrationResult.append(rows);
-  } else {
-    calibrationResult.append(
-      h(
-        "p",
-        "calibration-result-text",
-        `Testi başlatın. Rastgele çıkan noktaya gerçek tıklama yapılır; tıklanan nokta kaybolur ve anında rastgele yeni bir yerde yenisi çıkar. ${CALIBRATION_MAX_CLICKS} tıklama içinde ${CALIBRATION_TARGET_HITS} isabet gerekir; fare test boyunca kilitlenir (Esc ×2 durdurur). İsabetler ölçülüp koordinat düzeltmesi otomatik kaydedilir.`,
-      ),
-    );
-  }
-
-  calibrationStart.disabled = calibrationBusy;
-  calibrationStart.textContent = calibrationBusy ? "Test sürüyor…" : "Testi başlat";
-  calibrationReset.disabled = calibrationBusy || !hasSavedCorrection();
-  calibrationClose.disabled = calibrationBusy;
-  calibrationCloseBtn.disabled = calibrationBusy;
-}
-
-function openCalibration(): void {
-  if (calibrationBusy) return;
-  if (!authorityBackdrop.hidden) closeAuthority();
-  if (!settingsDrawer.hidden) closeSettings();
-  closeStatusSheet();
-  closePalette();
-  calibrationNotice = null;
-  calibrationReport = null;
-  calibrationAttempt = 0;
-  calibrationHits = 0;
-  calibrationTarget = null;
-  calibrationDotHidden = true;
-  calibrationBackdrop.hidden = false;
-  placePreviewCalibrationDot();
-  renderCalibration();
-}
-
-function closeCalibration(): void {
-  if (calibrationBusy) return;
-  calibrationBackdrop.hidden = true;
-}
-
-async function resetCalibration(): Promise<void> {
-  if (calibrationBusy) return;
-  const result = await skyfall.updateConfig({
-    mouse: { calibration: { ...DEFAULT_POINTER_CORRECTION } },
-  });
-  if (result.ok) {
-    applyState(result.state);
-    calibrationReport = null;
-    calibrationNotice = { text: "Kalibrasyon düzeltmesi sıfırlandı; varsayılan eşleme kullanılıyor.", tone: "ok" };
-    if (calibrationBackdrop.hidden) setSaveStatus("Kalibrasyon sıfırlandı.", "ok");
-  } else {
-    calibrationNotice = { text: result.errors[0] ?? "Kalibrasyon sıfırlanamadı.", tone: "error" };
-    if (calibrationBackdrop.hidden) setSaveStatus(calibrationNotice.text, "error");
-  }
-  if (!calibrationBackdrop.hidden) renderCalibration();
-}
-
-function captureNextPointerDown(timeoutMs: number): {
-  promise: Promise<PointerEvent | null>;
-  cancel: () => void;
-} {
-  let settled = false;
-  let handler: ((event: PointerEvent) => void) | null = null;
-  let timer = 0;
-  let resolvePromise: (event: PointerEvent | null) => void = () => {};
-  const cleanup = () => {
-    if (handler) window.removeEventListener("pointerdown", handler, true);
-    handler = null;
-    if (timer) window.clearTimeout(timer);
-    timer = 0;
-  };
-  const finish = (event: PointerEvent | null) => {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    resolvePromise(event);
-  };
-  const promise = new Promise<PointerEvent | null>((resolve) => {
-    resolvePromise = resolve;
-    handler = (event: PointerEvent) => finish(event);
-    window.addEventListener("pointerdown", handler, true);
-    timer = window.setTimeout(() => finish(null), timeoutMs);
-  });
-  return {
-    promise,
-    cancel: () => finish(null),
-  };
-}
-
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-async function runCalibrationTest(): Promise<void> {
-  if (calibrationBusy) return;
-  const blocker = calibrationHelperBlocker();
-  if (blocker) {
-    calibrationNotice = { text: blocker, tone: "error" };
-    calibrationReport = null;
-    renderCalibration();
-    return;
-  }
-  calibrationBusy = true;
-  calibrationNotice = null;
-  calibrationReport = null;
-  calibrationAttempt = 0;
-  calibrationHits = 0;
-  calibrationDotHidden = true;
-  const samples: CalibrationSample[] = [];
-  const comparisons: Array<{ target: NormalizedPoint; actual: NormalizedPoint }> = [];
-  const rows: Array<{ index: number; errorPx: number | null; hit: boolean }> = [];
-  let primary: PointerRect | null = null;
-  let calibrationLockRequested = false;
-  renderCalibration();
-  try {
-    // Hold the helper's mouse lock for the whole calibration run so physical
-    // mouse input cannot knock the pointer off the random targets. Esc x2.
-    calibrationLockRequested = true;
-    const lock = await skyfall.setCalibrationLock(true);
-    if (!lock.ok) {
-      throw new Error(lock.message ?? "Fare kilidi etkinleştirilemedi; kalibrasyon başlatılmadı.");
-    }
-    while (
-      calibrationHits < CALIBRATION_TARGET_HITS &&
-      calibrationAttempt < CALIBRATION_MAX_CLICKS
-    ) {
-      const target = nextCalibrationTarget();
-      if (!target) throw new Error("Kalibrasyon tahtası bulunamadı.");
-      placeCalibrationTarget(target);
-      calibrationDotHidden = false;
-      renderCalibration();
-      // Let the fresh dot paint before the real pointer starts moving.
-      await waitMs(calibrationAttempt === 0 ? 260 : 180);
-      const rect = calibrationDot.getBoundingClientRect();
-      const fx = Math.max(
-        0,
-        Math.min(1, (rect.left + rect.width / 2) / Math.max(1, window.innerWidth)),
-      );
-      const fy = Math.max(
-        0,
-        Math.min(1, (rect.top + rect.height / 2) / Math.max(1, window.innerHeight)),
-      );
-      const clickIndex = calibrationAttempt;
-      const capture = captureNextPointerDown(12000);
-      let result: import("../bridge.ts").CalibrationClickResult;
-      try {
-        result = await skyfall.calibrateClick({ x: fx, y: fy });
-      } catch (error) {
-        capture.cancel();
-        throw error;
-      }
-      if (!result.ok) {
-        capture.cancel();
-        throw new Error(result.message);
-      }
-      // The synthetic click lands while the host call is in flight; give the
-      // renderer event loop a moment to deliver pointerdown before scoring.
-      await waitMs(100);
-      capture.cancel();
-      const event = await capture.promise;
-      let hit = false;
-      let errorPx: number | null = null;
-      if (event) {
-        if (!primary) primary = result.primary;
-        const landingPhysical = {
-          x: result.viewport.left + (event.clientX / Math.max(1, window.innerWidth)) * result.viewport.width,
-          y: result.viewport.top + (event.clientY / Math.max(1, window.innerHeight)) * result.viewport.height,
-        };
-        const actual = pixelToNormalized(landingPhysical, result.primary);
-        const scoredTarget = pixelToNormalized(result.expected, result.primary);
-        errorPx = calibrationErrorPx(scoredTarget, actual, result.primary);
-        hit = errorPx <= CALIBRATION_DOT_RADIUS_PX;
-        samples.push({ input: result.input, actual });
-        comparisons.push({ target: scoredTarget, actual });
-      }
-      rows.push({
-        index: clickIndex,
-        errorPx: errorPx === null ? null : Math.round(errorPx * 10) / 10,
-        hit,
-      });
-      calibrationAttempt += 1;
-      if (hit) calibrationHits += 1;
-      // The clicked dot disappears at once; the loop places the next dot at a
-      // new random spot after a short gap.
-      calibrationDotHidden = true;
-      renderCalibration();
-      await waitMs(120);
-    }
-    if (calibrationHits < CALIBRATION_TARGET_HITS) {
-      throw new Error(
-        `${CALIBRATION_MAX_CLICKS} tıklamada ${CALIBRATION_TARGET_HITS} isabet gerekliyken ${calibrationHits} isabet oldu; kalibrasyon kaydedilmedi. Tekrar deneyin.`,
-      );
-    }
-    if (!primary || samples.length < 3) {
-      throw new Error(
-        "Yeterli tıklama ölçülemedi; kalibrasyon kaydedilmedi. Ana pencereyi öne getirip tekrar deneyin.",
-      );
-    }
-    const correction = fitPointerCorrection(samples, primary.width, primary.height);
-    const summary = summarizeCalibrationErrors(comparisons, primary);
-    const saved = await skyfall.updateConfig({ mouse: { calibration: correction } });
-    if (!saved.ok) throw new Error(saved.errors[0] ?? "Kalibrasyon kaydedilemedi.");
-    applyState(saved.state);
-    calibrationReport = {
-      meanPx: summary.meanPx,
-      maxPx: summary.maxPx,
-      hits: calibrationHits,
-      clicks: calibrationAttempt,
-      rows,
-      savedCorrection: correction,
-      accurate:
-        summary.meanPx <= CALIBRATION_ACCURATE_MEAN_PX && rows.every((row) => row.hit),
-    };
-  } catch (error) {
-    calibrationDotHidden = true;
-    calibrationNotice = {
-      text: error instanceof Error ? error.message : "Kalibrasyon başarısız oldu.",
-      tone: "error",
-    };
-  } finally {
-    if (calibrationLockRequested) {
-      try {
-        await skyfall.setCalibrationLock(false);
-      } catch {
-        // The helper also drops the lock on its exit path.
-      }
-    }
-    calibrationBusy = false;
-    placePreviewCalibrationDot();
-    renderCalibration();
-  }
+  return calibration.summaryLabel();
 }
 
 function appendCalibrationControls(panel: HTMLElement): void {
   const group = h("section", "settings-group");
-  group.dataset.groupTitle = "FARE KALİBRASYONU";
-  group.append(h("div", "settings-group-title", "FARE KALİBRASYONU"));
+  group.dataset.groupTitle = "TAM KALİBRASYON";
+  group.append(h("div", "settings-group-title", "TAM KALİBRASYON"));
   const row = h("div", "field");
   const info = h("div", "field-info");
   info.append(
-    h("span", "field-label", "Tıklama doğruluğu"),
+    h("span", "field-label", "14 Alanlı rastgele doğrulama ve koordinat düzeltmesi"),
     h(
       "span",
       "field-help",
-      `${calibrationSummaryLabel()} Rastgele noktalı test, 15 tıklama içinde 10 isabet ister; tıklamaların hedefe göre sapmasını ölçer ve koordinat düzeltmesini kaydeder.`,
+      `${calibrationSummaryLabel()} Eski kalibrasyonu temizler, rastgele tohumla yeni koordinat düzeltmesi çıkarır ve fare, sürükleme, klavye, pencere, dosya, UIA, görsel/OCR, ses ve güvenlik dahil 80+ testi canlı çalıştırır.`,
     ),
   );
   const control = h("div", "field-control calibration-settings-actions");
-  const open = h("button", "btn btn-sm", "Kalibrasyonu aç");
+  const open = h("button", "btn btn-sm", "Tam kalibrasyonu aç");
   open.type = "button";
-  open.addEventListener("click", () => openCalibration());
+  open.addEventListener("click", () => calibration.open());
   const reset = h("button", "btn btn-ghost btn-sm", "Sıfırla");
   reset.type = "button";
-  reset.disabled = !hasSavedCorrection();
+  reset.disabled = !calibration.hasSavedCorrection();
   reset.addEventListener("click", () => {
-    void resetCalibration();
+    void calibration.reset();
   });
   control.append(open, reset);
   row.append(info, control);
@@ -3138,7 +2708,7 @@ function renderAuthority(force = false): void {
     ...AUTHORITY_RULE_GROUPS[0]!.kinds.map((kind) => authorityRuleRow(kind)),
     authorityInfoRow(
       "Kalibrasyon",
-      "Rastgele noktalı tıklama testi, 15 tıklama içinde 10 isabet ister; tıklamaların gerçekte nereye indiğini ölçer ve yalnızca bu ekran çözünürlüğünde geçerli bir düzeltme kaydeder.",
+      "14 alanlı rastgele doğrulama eski kalibrasyonu temizler, yeni koordinat düzeltmesini kaydeder ve 80+ yeteneği canlı test eder.",
       calibrationSummaryLabel(),
     ),
     authorityInfoRow(
@@ -3500,8 +3070,8 @@ function renderAuthority(force = false): void {
 }
 
 function openAuthority(): void {
-  if (calibrationBusy) return;
-  if (!calibrationBackdrop.hidden) closeCalibration();
+  if (calibration.isBusy()) return;
+  if (calibration.isOpen()) calibration.close();
   if (!settingsDrawer.hidden) closeSettings();
   closeStatusSheet();
   closePalette();
@@ -7905,18 +7475,7 @@ function wireEvents(): void {
   });
 
   confirmCancel.addEventListener("click", closeConfirm);
-  calibrationButton.addEventListener("click", () => openCalibration());
-  calibrationClose.addEventListener("click", () => closeCalibration());
-  calibrationCloseBtn.addEventListener("click", () => closeCalibration());
-  calibrationBackdrop.addEventListener("click", (event) => {
-    if (event.target === calibrationBackdrop) closeCalibration();
-  });
-  calibrationStart.addEventListener("click", () => {
-    void runCalibrationTest();
-  });
-  calibrationReset.addEventListener("click", () => {
-    void resetCalibration();
-  });
+  calibrationButton.addEventListener("click", () => calibration.open());
   authorityButton.addEventListener("click", () => {
     if (authorityBackdrop.hidden) openAuthority();
     else closeAuthority();
@@ -7927,7 +7486,7 @@ function wireEvents(): void {
     if (event.target === authorityBackdrop) closeAuthority();
   });
   authoritySettings.addEventListener("click", () => openSettings("safety"));
-  authorityCalibration.addEventListener("click", () => openCalibration());
+  authorityCalibration.addEventListener("click", () => calibration.open());
   confirmOk.addEventListener("click", () => {
     const mode = pendingMode;
     const action = pendingConfirmAction;
@@ -7960,8 +7519,8 @@ function wireEvents(): void {
       return;
     }
     if (event.key !== "Escape") return;
-    if (!calibrationBackdrop.hidden) {
-      if (!calibrationBusy) closeCalibration();
+    if (calibration.isOpen()) {
+      if (!calibration.isBusy()) calibration.close();
       event.preventDefault();
       return;
     }

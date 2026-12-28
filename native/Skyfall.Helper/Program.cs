@@ -1565,6 +1565,12 @@ internal static class Program
         ["down"] = 0x28,
         ["left"] = 0x25,
         ["right"] = 0x27,
+        ["arrowup"] = 0x26,
+        ["arrowdown"] = 0x28,
+        ["arrowleft"] = 0x25,
+        ["arrowright"] = 0x27,
+        ["esc"] = 0x1B,
+        ["return"] = 0x0D,
         ["capslock"] = 0x14,
         ["printscreen"] = 0x2C,
         ["pause"] = 0x13,
@@ -3211,6 +3217,7 @@ internal static class Program
         bool focused = ActivateLaunchedWindow(process, before, foregroundBefore);
         return new
         {
+            opened = true,
             launched = true,
             pid = process?.Id,
             resolved,
@@ -3236,6 +3243,7 @@ internal static class Program
         bool focused = ActivateLaunchedWindow(process, before, foregroundBefore);
         return new
         {
+            opened = true,
             launched = true,
             pid = process?.Id,
             resolved,
@@ -3378,6 +3386,119 @@ internal static class Program
         return (px, py);
     }
 
+    private static bool MatchAnyPattern(AutomationElement current, string[] patternNames, out string patternName)
+    {
+        patternName = string.Empty;
+        foreach (string name in patternNames)
+        {
+            try
+            {
+                if (name == "invoke" && current.TryGetCurrentPattern(InvokePattern.Pattern, out _))
+                {
+                    patternName = name;
+                    return true;
+                }
+                if (name == "toggle" && current.TryGetCurrentPattern(TogglePattern.Pattern, out _))
+                {
+                    patternName = name;
+                    return true;
+                }
+                if (name == "select" && current.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _))
+                {
+                    patternName = name;
+                    return true;
+                }
+                if (name == "value" && current.TryGetCurrentPattern(ValuePattern.Pattern, out _))
+                {
+                    patternName = name;
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+            {
+                // Try the next pattern.
+            }
+        }
+        return false;
+    }
+
+    // Chromium/Electron's managed FromPoint can stop at an outer Document/Pane.
+    // Descend through the foreground window's ControlView tree pruned by bounds
+    // to find the smallest matching leaf element covering (px, py).
+    private static AutomationElement? FindDeepestUiaAtPoint(
+        int px,
+        int py,
+        Func<AutomationElement, bool> predicate,
+        int maxNodes = 800,
+        int maxMs = 600)
+    {
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return null;
+        AutomationElement? root;
+        try { root = AutomationElement.FromHandle(fg); }
+        catch { return null; }
+        if (root is null) return null;
+
+        Stopwatch sw = Stopwatch.StartNew();
+        TreeWalker walker = TreeWalker.ControlViewWalker;
+        Queue<AutomationElement> queue = new();
+        queue.Enqueue(root);
+        int visited = 0;
+        AutomationElement? best = null;
+        double bestArea = double.MaxValue;
+
+        while (queue.Count > 0 && visited < maxNodes && sw.ElapsedMilliseconds < maxMs)
+        {
+            AutomationElement el = queue.Dequeue();
+            visited++;
+
+            bool hasBounds = false;
+            double area = double.MaxValue;
+            try
+            {
+                System.Windows.Rect r = el.Current.BoundingRectangle;
+                if (!r.IsEmpty && r.Width > 0 && r.Height > 0 &&
+                    double.IsFinite(r.Left) && double.IsFinite(r.Top) &&
+                    double.IsFinite(r.Right) && double.IsFinite(r.Bottom))
+                {
+                    if (px < r.Left - 4 || px > r.Right + 4 || py < r.Top - 4 || py > r.Bottom + 4)
+                        continue;
+                    hasBounds = true;
+                    area = r.Width * r.Height;
+                }
+            }
+            catch
+            {
+                // Keep descending when bounds cannot be read.
+            }
+
+            if (hasBounds && area < bestArea)
+            {
+                try
+                {
+                    if (predicate(el))
+                    {
+                        best = el;
+                        bestArea = area;
+                    }
+                }
+                catch
+                {
+                    // Ignore transient COM/UIA failures while scanning.
+                }
+            }
+
+            AutomationElement? child = null;
+            try { child = walker.GetFirstChild(el); } catch { child = null; }
+            while (child is not null && visited + queue.Count < maxNodes)
+            {
+                queue.Enqueue(child);
+                try { child = walker.GetNextSibling(child); } catch { child = null; }
+            }
+        }
+        return best;
+    }
+
     private static AutomationElement? FindUiaElementWithPatterns(
         JsonElement payload,
         string[] patternNames,
@@ -3385,48 +3506,20 @@ internal static class Program
     {
         patternName = string.Empty;
         (int px, int py) = PixelFromNormalized(payload);
-        AutomationElement? current;
+        AutomationElement? current = null;
         try
         {
             current = AutomationElement.FromPoint(new System.Windows.Point(px, py));
         }
         catch (Exception ex) when (ex is ElementNotAvailableException or COMException or ArgumentException)
         {
-            return null;
+            current = null;
         }
         TreeWalker walker = TreeWalker.ControlViewWalker;
         for (int depth = 0; depth <= UiaMaxAncestors && current is not null; depth++)
         {
-            foreach (string name in patternNames)
-            {
-                try
-                {
-                    if (name == "invoke" && current.TryGetCurrentPattern(InvokePattern.Pattern, out _))
-                    {
-                        patternName = name;
-                        return current;
-                    }
-                    if (name == "toggle" && current.TryGetCurrentPattern(TogglePattern.Pattern, out _))
-                    {
-                        patternName = name;
-                        return current;
-                    }
-                    if (name == "select" && current.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _))
-                    {
-                        patternName = name;
-                        return current;
-                    }
-                    if (name == "value" && current.TryGetCurrentPattern(ValuePattern.Pattern, out _))
-                    {
-                        patternName = name;
-                        return current;
-                    }
-                }
-                catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
-                {
-                    // Try the next pattern or ancestor.
-                }
-            }
+            if (MatchAnyPattern(current, patternNames, out patternName))
+                return current;
             try
             {
                 current = walker.GetParent(current);
@@ -3436,6 +3529,13 @@ internal static class Program
                 current = null;
             }
         }
+
+        AutomationElement? deep = FindDeepestUiaAtPoint(
+            px,
+            py,
+            el => MatchAnyPattern(el, patternNames, out _));
+        if (deep is not null && MatchAnyPattern(deep, patternNames, out patternName))
+            return deep;
         return null;
     }
 
@@ -3526,14 +3626,84 @@ internal static class Program
             throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before UIA actions.");
 
         (int px, int py) = PixelFromNormalized(payload);
-        AutomationElement? element;
+        bool MatchesOp(AutomationElement el)
+        {
+            try
+            {
+                return op switch
+                {
+                    "focus" => el.Current.IsKeyboardFocusable,
+                    "toggle" => el.TryGetCurrentPattern(TogglePattern.Pattern, out _),
+                    "select" => el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _),
+                    "expand" or "collapse" => el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out _),
+                    "scroll_into_view" => el.TryGetCurrentPattern(ScrollItemPattern.Pattern, out _),
+                    _ => false,
+                };
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        AutomationElement? ExecuteOn(AutomationElement el)
+        {
+            if (op == "focus")
+            {
+                el.SetFocus();
+                return el;
+            }
+            if (op == "toggle" && el.TryGetCurrentPattern(TogglePattern.Pattern, out object tp))
+            {
+                ((TogglePattern)tp).Toggle();
+                return el;
+            }
+            if (op == "select" && el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object sp))
+            {
+                ((SelectionItemPattern)sp).Select();
+                return el;
+            }
+            if ((op == "expand" || op == "collapse") && el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object ep))
+            {
+                var ecp = (ExpandCollapsePattern)ep;
+                if (op == "expand") ecp.Expand();
+                else ecp.Collapse();
+                return el;
+            }
+            if (op == "scroll_into_view" && el.TryGetCurrentPattern(ScrollItemPattern.Pattern, out object sip))
+            {
+                ((ScrollItemPattern)sip).ScrollIntoView();
+                return el;
+            }
+            return null;
+        }
+
+        // For scroll_into_view prefer deepest leaf target directly so we hit the
+        // inner item instead of an outer scrollable pane.
+        if (op == "scroll_into_view" || op == "focus")
+        {
+            AutomationElement? deepFirst = FindDeepestUiaAtPoint(px, py, MatchesOp);
+            if (deepFirst is not null)
+            {
+                string deepName = SafeAutomationName(deepFirst);
+                try
+                {
+                    if (ExecuteOn(deepFirst) is not null)
+                        return new { performed = true, op, name = deepName };
+                }
+                catch (Exception ex) when (ex is ElementNotAvailableException or ElementNotEnabledException or InvalidOperationException or COMException)
+                {
+                    throw new HelperException("uia_action_failed", $"UIA {op} failed: {ex.Message}");
+                }
+            }
+        }
+
+        AutomationElement? element = null;
         try { element = AutomationElement.FromPoint(new System.Windows.Point(px, py)); }
         catch (Exception ex) when (ex is ElementNotAvailableException or COMException or ArgumentException)
         {
-            throw new HelperException("uia_not_found", "No UI Automation control found at those coordinates.");
+            element = null;
         }
-        if (element is null)
-            throw new HelperException("uia_not_found", "No UI Automation control found at those coordinates.");
 
         TreeWalker walker = TreeWalker.ControlViewWalker;
         for (int depth = 0; depth <= UiaMaxAncestors && element is not null; depth++)
@@ -3541,33 +3711,8 @@ internal static class Program
             string name = SafeAutomationName(element);
             try
             {
-                if (op == "focus")
-                {
-                    element.SetFocus();
+                if (MatchesOp(element) && ExecuteOn(element) is not null)
                     return new { performed = true, op, name };
-                }
-                if (op == "toggle" && element.TryGetCurrentPattern(TogglePattern.Pattern, out object tp))
-                {
-                    ((TogglePattern)tp).Toggle();
-                    return new { performed = true, op, name };
-                }
-                if (op == "select" && element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object sp))
-                {
-                    ((SelectionItemPattern)sp).Select();
-                    return new { performed = true, op, name };
-                }
-                if ((op == "expand" || op == "collapse") && element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object ep))
-                {
-                    var ecp = (ExpandCollapsePattern)ep;
-                    if (op == "expand") ecp.Expand();
-                    else ecp.Collapse();
-                    return new { performed = true, op, name };
-                }
-                if (op == "scroll_into_view" && element.TryGetCurrentPattern(ScrollItemPattern.Pattern, out object sip))
-                {
-                    ((ScrollItemPattern)sip).ScrollIntoView();
-                    return new { performed = true, op, name };
-                }
             }
             catch (Exception ex) when (ex is ElementNotAvailableException or ElementNotEnabledException or InvalidOperationException or COMException)
             {
@@ -3575,6 +3720,21 @@ internal static class Program
             }
             try { element = walker.GetParent(element); }
             catch { element = null; }
+        }
+
+        AutomationElement? fallback = FindDeepestUiaAtPoint(px, py, MatchesOp);
+        if (fallback is not null)
+        {
+            string fbName = SafeAutomationName(fallback);
+            try
+            {
+                if (ExecuteOn(fallback) is not null)
+                    return new { performed = true, op, name = fbName };
+            }
+            catch (Exception ex) when (ex is ElementNotAvailableException or ElementNotEnabledException or InvalidOperationException or COMException)
+            {
+                throw new HelperException("uia_action_failed", $"UIA {op} failed: {ex.Message}");
+            }
         }
         throw new HelperException("uia_pattern_missing", $"Control does not support UIA {op}.");
     }
@@ -3630,7 +3790,7 @@ internal static class Program
             throw new HelperException("invalid_action", "wait_for kind must be change, window or stable.");
 
         byte[] prev;
-        lock (CaptureGate) prev = CaptureFrame(0.2, out _, out _, out _, out _, 0);
+        lock (CaptureGate) prev = (byte[])CaptureFrame(0.2, out _, out _, out _, out _, 0).Clone();
 
         long lastChangeMs = sw.ElapsedMilliseconds;
         while (sw.ElapsedMilliseconds < timeoutMs)
@@ -3648,7 +3808,7 @@ internal static class Program
                 if (diff >= threshold)
                 {
                     lastChangeMs = sw.ElapsedMilliseconds;
-                    prev = curr;
+                    prev = (byte[])curr.Clone();
                 }
                 else if (sw.ElapsedMilliseconds - lastChangeMs >= stableMs)
                 {
