@@ -124,12 +124,57 @@ function clip(text: string, max: number): string {
   return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 }
 
+// Genuine image/content rejections only. Transient failures (429/5xx, network,
+// timeouts, stalls, empty replies) must surface as-is and must not disable
+// screen frames for the rest of the run.
+const IMAGE_REJECTION_RE =
+  /(?:image|images|vision|visual|multimodal|multi-modal|image_url|content[-_ ]?type|inline_data|media_type|screenshot)[\s\S]{0,120}?(?:not support(?:ed)?|unsupported|not allowed|disabl(?:ed|es)|not enabled|reject(?:ed|s)?|invalid|unable|cannot|can't|only supports? text|text[- ]only|not available|too (?:large|big|small)|must be)/i;
+
+const IMAGE_REJECTION_REVERSE_RE =
+  /(?:not support(?:ed)?|unsupported|not allowed|disabl(?:ed|es)|not enabled|only supports? text|text[- ]only|cannot|can't|does not accept|doesn't accept|reject(?:ed|s)?)[\s\S]{0,80}?(?:image|images|vision|visual|multimodal|multi-modal|content[-_ ]?type|inline_data|screenshot)/i;
+
+const IMAGE_INVALID_RE =
+  /\binvalid\s+(?:the\s+)?(?:image|images|image_url|vision|visual|multimodal|multi-modal|content[-_ ]?type|inline_data|media_type|screenshot)\b/i;
+
+const IMAGE_REJECTION_ONLY_RE =
+  /(?:only supports? text|text[- ]only|enable[-_ ]?multimodal|no endpoints? found that support (?:image|vision|multimodal))/i;
+
+// Some text-only servers answer multipart content with a schema error instead
+// of naming images. On an image-bearing turn that still proves the model takes
+// plain string content only.
+const CONTENT_STRING_ONLY_RE =
+  /(?:content|messages?(?:\[\d+\])?\.content)[\s\S]{0,40}?(?:must|should|expected|needs? to|has to) be (?:a )?(?:plain )?string|expected (?:a )?string[\s\S]{0,40}?got (?:an? )?array|(?:array|multi-?part)[\s\S]{0,40}?(?:not supported|unsupported|not allowed)/i;
+
+const IMAGE_PROCESS_RE =
+  /(?:failed|unable|cannot|can't|could not)[\s\S]{0,30}?(?:load|process|decode|read|parse|open)[\s\S]{0,20}?(?:the )?(?:image|screenshot|image_url)|(?:image|screenshot)[\s\S]{0,30}?(?:decode|parse|processing)[\s\S]{0,20}?(?:failed|error|unsupported)/i;
+
+function isImageRejectionMessage(message: string): boolean {
+  return (
+    IMAGE_REJECTION_RE.test(message) ||
+    IMAGE_REJECTION_REVERSE_RE.test(message) ||
+    IMAGE_INVALID_RE.test(message) ||
+    IMAGE_REJECTION_ONLY_RE.test(message) ||
+    CONTENT_STRING_ONLY_RE.test(message) ||
+    IMAGE_PROCESS_RE.test(message)
+  );
+}
+
 function shouldRetryWithoutImages(error: unknown): boolean {
   if (error instanceof ActionParseError) return false;
   if (error instanceof ProviderError) {
-    return error.status !== 401 && error.status !== 402 && error.status !== 403;
+    if (error.transport || error.code !== undefined) return false;
+    if (error.status !== undefined) {
+      // 415 is an unambiguous media-type rejection on an image-bearing turn.
+      if (error.status === 415) return true;
+      if (error.status === 400 || error.status === 404 || error.status === 413 || error.status === 422) {
+        return isImageRejectionMessage(error.message);
+      }
+      return false;
+    }
+    return isImageRejectionMessage(error.message);
   }
-  return true;
+  if (error instanceof Error) return isImageRejectionMessage(error.message);
+  return false;
 }
 
 function describeAction(action: Action, target: Point | null): string {
@@ -662,7 +707,7 @@ export class AgentSession {
         this.emit({
           type: "notice",
           message:
-            "Sağlayıcı ekran görüntüsünü kabul etmedi; görev metin hedefleriyle sürdürülüyor. Görüntülü tam performans için Google Gemini / OpenAI / Anthropic / OpenRouter gibi çalışan bir görsel model seçin.",
+            "Sağlayıcı ekran görüntüsünü kabul etmedi; görev metin hedefleriyle sürdürülüyor. Görüntülü tam performans için görüntü (vision) destekleyen bir model kullanın veya profil ayarlarında görüntü desteğini açın.",
         });
         pruneOldImages(messages);
         const lastMsg = messages[messages.length - 1];

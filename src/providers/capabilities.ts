@@ -11,7 +11,7 @@ import { OpenAICompatibleProvider, chatCompletionsUrl, modelsUrl } from "./opena
 import { ProviderError } from "./types.ts";
 
 // Explicit, user-triggered capability probe for one provider profile. It sends
-// only a fixed text probe and a synthetic 1x1 PNG; it never includes the
+// only a fixed text probe and a synthetic 64x64 PNG; it never includes the
 // user's task, screen frames, target labels or typed text. Cloud profiles must
 // pass the same policy gate (local-only, consent, key, allowlist) as a run
 // before any request is made.
@@ -55,13 +55,14 @@ const DEFAULT_GATEWAY_TIMEOUT_MS = 20000;
 const MIN_STEP_TIMEOUT_MS = 100;
 const TEXT_PROBE_SYSTEM = "You are a connection probe. Follow the instruction exactly.";
 const TEXT_PROBE_USER = "Reply with the single word: OK";
-// 1x1 transparent PNG generated for the probe. It is never a user frame.
-const PROBE_PNG_DATA_URL =
-  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+// 64x64 opaque PNG generated for the probe. It is never a user frame. The
+// 64px size clears the default minimum-pixel limits of local VLMs (for example
+// Qwen2.5-VL's 56x56) that a 1x1 probe would trip and misreport as no vision.
 const PROBE_PNG_BASE64 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAU0lEQVR42u3ZwQ0AMAjEsNt/aToFiCJnA7+T+rwAAAAAAAAAAAAAAIwB0hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwD6AQwMAAAAAAAAAAABwBvAAY9LeDlguGIEAAAAASUVORK5CYII=";
+const PROBE_PNG_DATA_URL = `data:image/png;base64,${PROBE_PNG_BASE64}`;
 const VISION_UNSUPPORTED =
-  /(image|vision|multimodal|multi-modal|image_url|content[-_ ]?type|only supports? text|text[- ]only|unsupported content|invalid.*content)/i;
+  /(image|vision|multimodal|multi-modal|image_url|content[-_ ]?type|inline_data|media_type|only supports? text|text[- ]only|unsupported content|invalid.*content|content.*(?:must|should|expected|needs? to|has to) be (?:a )?(?:plain )?string|expected (?:a )?string.*got (?:an? )?array|(?:array|multi-?part).*(?:not supported|unsupported|not allowed))/i;
 const PROBE_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i;
 
 function isAnthropicProfile(providerId: string, profile: ProviderProfile): boolean {
@@ -280,7 +281,7 @@ export async function probeProviderCapabilities(
     return { ...result, durationMs: Math.max(0, Math.round(now() - checkedAt)) };
   }
 
-  // 3. Vision probe: a synthetic 1x1 PNG in a single non-streaming request.
+  // 3. Vision probe: a synthetic 64x64 PNG in a single non-streaming request.
   if (outOfTime()) {
     result.visionError = "Capability probe timed out before the vision check.";
     result.ok = result.reachable === true && result.textOk;
@@ -384,15 +385,20 @@ export async function probeProviderCapabilities(
         } catch {
           payload = null;
         }
-        const error = (payload as { error?: { message?: unknown } } | null)?.error;
-        if (error && typeof error === "object") {
-          const message = typeof error.message === "string" ? error.message : "provider error";
-          if (VISION_UNSUPPORTED.test(message)) {
-            result.visionSupported = false;
-            result.visionError = redact(message, apiKey);
-          } else {
-            result.visionError = redact(message, apiKey);
-          }
+        const error = (payload as { error?: unknown } | null)?.error;
+        let errorText: string | null = null;
+        if (typeof error === "string" && error.trim().length > 0) {
+          errorText = error;
+        } else if (error && typeof error === "object") {
+          const message = (error as { message?: unknown }).message;
+          errorText =
+            typeof message === "string" && message.trim().length > 0 ? message : "provider error";
+        }
+        if (errorText !== null) {
+          if (VISION_UNSUPPORTED.test(errorText)) result.visionSupported = false;
+          result.visionError = redact(errorText, apiKey);
+        } else if (payload === null || typeof payload !== "object") {
+          result.visionError = "Vision probe returned an unreadable response.";
         } else {
           result.visionSupported = true;
         }
@@ -449,7 +455,7 @@ function recordGatewayProbeError(
   return message;
 }
 
-// Gateway probe: same fixed text probe and synthetic 1x1 PNG as the direct
+// Gateway probe: same fixed text probe and synthetic 64x64 PNG as the direct
 // probe, but routed through the OpenCode CLI gateway. No Skyfall API key is
 // involved; OpenCode owns its provider credentials.
 async function probeGatewayCapabilities(
@@ -541,7 +547,7 @@ async function probeGatewayCapabilities(
   }
   if (!result.textOk) return finish();
 
-  // 2. Vision probe: synthetic 1x1 PNG through a private, deleted session.
+  // 2. Vision probe: synthetic 64x64 PNG through a private, deleted session.
   if (outOfTime()) {
     result.visionError = "Görüntü kontrolünden önce yetkinlik testi zaman aşımına uğradı.";
     result.ok = result.reachable === true && result.textOk;

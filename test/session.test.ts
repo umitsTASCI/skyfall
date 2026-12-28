@@ -522,7 +522,7 @@ test("empty provider response does not loop and reports incomplete", async () =>
   assert.equal(provider.prompts.length, 1);
 });
 
-function imageRejectingProvider(scripts: string[], status = 503) {
+function imageRejectingProvider(scripts: string[], status = 400) {
   const prompts: ProviderPrompt[] = [];
   return {
     id: "vision",
@@ -532,7 +532,7 @@ function imageRejectingProvider(scripts: string[], status = 503) {
     async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
       prompts.push(prompt);
       if (prompt.images?.length) {
-        throw new ProviderError("content safety screening is temporarily unavailable", { status });
+        throw new ProviderError("This model does not support image input.", { status });
       }
       const script = scripts.shift() ?? "";
       if (script) yield script;
@@ -594,9 +594,157 @@ test("auth rejection on an image request is not retried text-only", async () => 
     },
   }).run("görev");
   assert.equal(result.status, "failed");
-  assert.ok(result.error?.includes("screening"));
+  assert.ok(result.error?.includes("does not support image input"));
   assert.equal(provider.prompts.length, 1);
   assert.equal(frames, 1);
+});
+
+test("transient errors on a vision turn fail with the real error and do not drop frames", async () => {
+  const cases: Array<{ name: string; error: ProviderError }> = [
+    {
+      name: "503",
+      error: new ProviderError(
+        "Provider returned HTTP 503: content safety screening is temporarily unavailable",
+        { status: 503 },
+      ),
+    },
+    {
+      name: "429",
+      error: new ProviderError("Provider returned HTTP 429: rate limit exceeded", { status: 429 }),
+    },
+    {
+      name: "status-less screening outage",
+      error: new ProviderError("Provider error: content safety screening is temporarily unavailable"),
+    },
+    {
+      name: "transport",
+      error: new ProviderError("Provider request failed: fetch failed", { transport: true }),
+    },
+    {
+      name: "transport mentioning image",
+      error: new ProviderError("Provider request failed: upload image socket hang up", {
+        transport: true,
+      }),
+    },
+    {
+      name: "timeout",
+      error: new ProviderError("Provider 20 saniye içinde yanıtı tamamlamadı; zaman aşımı.", {
+        code: "timeout",
+      }),
+    },
+    {
+      name: "unrelated 400",
+      error: new ProviderError("Provider returned HTTP 400: max_tokens is too large", { status: 400 }),
+    },
+    {
+      name: "unrelated 400 mentioning a vision model",
+      error: new ProviderError(
+        "Provider returned HTTP 400: Invalid request: max_tokens must be <= 8192 for vision models",
+        { status: 400 },
+      ),
+    },
+  ];
+  for (const item of cases) {
+    const prompts: ProviderPrompt[] = [];
+    const events: SessionEvent[] = [];
+    let frames = 0;
+    const provider = {
+      id: "flaky-vision",
+      model: "flaky-vision-1",
+      supportsVision: true,
+      async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+        prompts.push(prompt);
+        throw item.error;
+      },
+    };
+    const result = await new AgentSession({
+      provider,
+      executor: new DryRunExecutor(),
+      mode: "live",
+      getWorld: () => world(),
+      captureFrame: () => {
+        frames++;
+        return { mimeType: "image/jpeg", dataBase64: "ZmFrZQ==" };
+      },
+      onEvent: (event) => events.push(event),
+    }).run("görev");
+    assert.equal(result.status, "failed", item.name);
+    assert.equal(result.error, item.error.message, item.name);
+    assert.equal(prompts.length, 1, `${item.name}: must not retry text-only`);
+    assert.equal(prompts[0]?.images?.length, 1, item.name);
+    assert.equal(frames, 1, item.name);
+    assert.equal(events.filter((event) => event.type === "notice").length, 0, item.name);
+  }
+});
+
+test("status-less multimodal rejection retries the turn text-only", async () => {
+  const prompts: ProviderPrompt[] = [];
+  const events: SessionEvent[] = [];
+  const provider = {
+    id: "no-multimodal",
+    model: "text-only-wrapper",
+    supportsVision: true,
+    async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+      prompts.push(prompt);
+      if (prompt.images?.length) {
+        throw new ProviderError(
+          "Provider error: Received multimodal data but multimodal processing is not enabled. Use --enable-multimodal flag to enable multimodal processing.",
+        );
+      }
+      yield '{"action":"done","message":"metin"}\n';
+    },
+  };
+  let frames = 0;
+  const result = await new AgentSession({
+    provider,
+    executor: new DryRunExecutor(),
+    mode: "live",
+    getWorld: () => world(),
+    captureFrame: () => {
+      frames++;
+      return { mimeType: "image/jpeg", dataBase64: "ZmFrZQ==" };
+    },
+    onEvent: (event) => events.push(event),
+  }).run("görev");
+  assert.equal(result.status, "done");
+  assert.equal(result.message, "metin");
+  assert.equal(frames, 1);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0]?.images?.length, 1);
+  assert.equal(prompts[1]?.images, undefined);
+  assert.equal(events.filter((event) => event.type === "notice").length, 1);
+});
+
+test("multipart content schema rejections retry the turn text-only", async () => {
+  const messages = [
+    "Provider returned HTTP 400: messages[1].content: expected a string, got array",
+    "Provider returned HTTP 422: content must be a string",
+  ];
+  for (const message of messages) {
+    const prompts: ProviderPrompt[] = [];
+    const provider = {
+      id: "text-only-schema",
+      model: "text-only-schema",
+      supportsVision: true,
+      async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+        prompts.push(prompt);
+        if (prompt.images?.length) throw new ProviderError(message, { status: 400 });
+        yield '{"action":"done","message":"metin"}\n';
+      },
+    };
+    const result = await new AgentSession({
+      provider,
+      executor: new DryRunExecutor(),
+      mode: "live",
+      getWorld: () => world(),
+      captureFrame: () => ({ mimeType: "image/jpeg", dataBase64: "ZmFrZQ==" }),
+    }).run("görev");
+    assert.equal(result.status, "done", message);
+    assert.equal(result.message, "metin", message);
+    assert.equal(prompts.length, 2, message);
+    assert.equal(prompts[0]?.images?.length, 1, message);
+    assert.equal(prompts[1]?.images, undefined, message);
+  }
 });
 
 test("provider failure after an action executed is not replayed text-only", async () => {
@@ -652,10 +800,10 @@ test("failed text-only retry reports the retry error", async () => {
     supportsVision: true,
     async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
       prompts.push(prompt);
-      throw new ProviderError(
-        prompt.images?.length ? "images rejected" : "text endpoint unavailable",
-        { status: 503 },
-      );
+      if (prompt.images?.length) {
+        throw new ProviderError("This model does not support image input.", { status: 400 });
+      }
+      throw new ProviderError("text endpoint unavailable", { status: 503 });
     },
   };
   const result = await new AgentSession({

@@ -295,6 +295,7 @@ export interface AddProviderInput {
   local?: boolean;
   vision?: boolean;
   consent?: boolean;
+  consentToSendFrames?: boolean;
   transport?: ProviderTransport;
   reasoningEffort?: ReasoningEffort;
 }

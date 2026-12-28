@@ -1140,7 +1140,8 @@ export class AgentHost {
   // Adds a user-defined OpenAI-compatible provider profile from the UI
   // (explicit base URL, model and optional API key). The endpoint host is
   // added to the allowlist so the profile is reachable immediately, while
-  // cloud consent is only recorded when the caller explicitly passes true.
+  // cloud and frame-sharing consent are only recorded when the caller
+  // explicitly passes true.
   async addProvider(input: unknown): Promise<ConfigUpdateResult> {
     if (typeof input !== "object" || input === null || Array.isArray(input)) {
       return { ok: false, errors: ["Sağlayıcı bilgileri geçersiz."] };
@@ -1185,6 +1186,7 @@ export class AgentHost {
     const local = isLoopbackHost(endpoint.hostname);
     const vision = raw.vision !== false;
     const consent = raw.consent === true;
+    const consentToSendFrames = raw.consentToSendFrames === true;
     const reasoningEffort: ReasoningEffort =
       typeof raw.reasoningEffort === "string" &&
       REASONING_EFFORTS.includes(raw.reasoningEffort as ReasoningEffort)
@@ -1197,7 +1199,7 @@ export class AgentHost {
       model,
       local,
       vision,
-      consentToSendFrames: false,
+      consentToSendFrames,
       maxTokens: 4096,
       temperature: 0.2,
       reasoningEffort,
@@ -1224,7 +1226,12 @@ export class AgentHost {
       const rawNext = structuredClone(previous);
       rawNext.providers.profiles[id] = profile;
       rawNext.providers.active = id;
-      if (!local) rawNext.privacy.providerConsent[id] = consent;
+      if (!local) {
+        rawNext.privacy.providerConsent[id] = consent;
+        // Explicit cloud provider consent plus explicit frame consent turns on
+        // the global cloud frame switch; neither is enabled without both.
+        if (consent && consentToSendFrames) rawNext.privacy.shareFramesWithCloud = true;
+      }
       if (!hostAllowed(endpoint.hostname, rawNext.network.allowedHosts)) {
         rawNext.network.allowedHosts.push(endpoint.hostname);
       }
@@ -3711,8 +3718,9 @@ export class AgentHost {
         model: profile.model,
         local: profile.local,
         framesAllowed,
-        reason:
-          "AI Görerek Test için görüntülü model ve ekran karesi paylaşım izni gerekir (Gizlilik → Bulutla ekran karesi paylaş + sağlayıcı kare izni).",
+        reason: profile.local
+          ? "AI Görerek Test için görüntülü model ve ekran karesi izni gerekir (Sağlayıcı & Model → Ekran karelerini bu sağlayıcıya gönder)."
+          : "AI Görerek Test için görüntülü model ve ekran karesi paylaşım izni gerekir (Gizlilik → Bulutla ekran karesi paylaş + sağlayıcı kare izni).",
       };
     }
     return {

@@ -211,6 +211,12 @@ test("capability probe reports streaming text, vision support and model listing"
   const image = parts[1]?.image_url as { url?: string };
   assert.equal(parts[1]?.type, "image_url");
   assert.ok(image.url?.startsWith("data:image/png;base64,"));
+  // The probe image must be a decodable 64x64 PNG so local VLMs with
+  // minimum-pixel limits accept it.
+  const probePng = Buffer.from(image.url.slice("data:image/png;base64,".length), "base64");
+  assert.deepEqual([...probePng.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.equal(probePng.readUInt32BE(16), 64);
+  assert.equal(probePng.readUInt32BE(20), 64);
 
   assert.equal(JSON.stringify(result).includes(KEY), false);
 });
@@ -304,6 +310,77 @@ test("capability probe classifies vision rejections and transient failures", asy
   assert.equal(unreachableVision.ok, true);
   assert.equal(unreachableVision.visionSupported, null);
   assert.ok(unreachableVision.visionError?.includes("Vision probe request failed"));
+
+  // HTTP 200 envelopes that carry an error instead of a completion.
+  const statuslessNoMultimodal = fakeFetch(
+    defaultHandler({
+      vision: () =>
+        jsonResponse(200, {
+          error:
+            "Received multimodal data but multimodal processing is not enabled. Use --enable-multimodal flag to enable multimodal processing.",
+        }),
+    }),
+  );
+  const statuslessRejected = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: statuslessNoMultimodal.fetchImpl,
+  });
+  assert.equal(statuslessRejected.ok, true);
+  assert.equal(statuslessRejected.textOk, true);
+  assert.equal(statuslessRejected.visionSupported, false);
+  assert.ok(statuslessRejected.visionError?.includes("multimodal processing is not enabled"));
+
+  const statuslessScreening = fakeFetch(
+    defaultHandler({
+      vision: () =>
+        jsonResponse(200, {
+          error: { message: "content safety screening is temporarily unavailable" },
+        }),
+    }),
+  );
+  const statuslessTransient = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: statuslessScreening.fetchImpl,
+  });
+  assert.equal(statuslessTransient.ok, true);
+  assert.equal(statuslessTransient.visionSupported, null);
+  assert.ok(statuslessTransient.visionError?.includes("content safety screening"));
+
+  const schemaRejected = fakeFetch(
+    defaultHandler({
+      vision: () =>
+        jsonResponse(200, {
+          error: { message: "messages[1].content: expected a string, got array" },
+        }),
+    }),
+  );
+  const statuslessSchema = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: schemaRejected.fetchImpl,
+  });
+  assert.equal(statuslessSchema.ok, true);
+  assert.equal(statuslessSchema.visionSupported, false);
+
+  const unreadable = fakeFetch(
+    defaultHandler({
+      vision: () => new Response("{not-json", { status: 200, headers: { "content-type": "application/json" } }),
+    }),
+  );
+  const unreadableVision = await probeProviderCapabilities({
+    config: cloudConfig(),
+    providerId: "opencode-zen",
+    apiKey: KEY,
+    fetchImpl: unreadable.fetchImpl,
+  });
+  assert.equal(unreadableVision.ok, true);
+  assert.equal(unreadableVision.visionSupported, null);
+  assert.ok(unreadableVision.visionError?.includes("unreadable response"));
 });
 
 test("capability probe surfaces auth rejection and redacts the key", async () => {

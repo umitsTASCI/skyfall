@@ -2552,7 +2552,11 @@ function authorityProviderRow(s: HostState, provider: HostState["providers"][num
   const frameConsent = s.config.providers.profiles[provider.id]?.consentToSendFrames === true;
   const blocker = provider.blockers[0]?.message;
   const helpText = provider.local
-    ? lx("Yerel uç nokta; bulut izni gerekmez.")
+    ? !provider.vision
+      ? lx("Yerel uç nokta; bu profil görüntü kabul etmiyor.")
+      : provider.framesAllowed
+        ? lx("Yerel uç nokta; ekran kareleri bu sağlayıcıya gönderilebilir.")
+        : lx("Yerel uç nokta; ekran kareleri için kare izni gerekir.")
     : blocker
       ? blocker
       : provider.framesAllowed
@@ -2561,7 +2565,23 @@ function authorityProviderRow(s: HostState, provider: HostState["providers"][num
   info.append(h("span", "authority-row-help", helpText));
   const control = h("div", "authority-row-control authority-switches");
   if (provider.local) {
-    control.append(badge(lx("YEREL"), "mint"));
+    control.append(
+      badge(lx("YEREL"), "mint"),
+      authoritySwitchButton(
+        lx("Kare"),
+        frameConsent,
+        lxT("{{0}} kare izni", [provider.name]),
+        (provider.vision ? lxT("{{0}} ekran karesi izni: {{1}}", [provider.name, (frameConsent ? lx("açık") : lx("kapalı"))]) : lxT("{{0}} görüntü kabul etmiyor", [provider.name])),
+        (next) => {
+          void applyAuthorityPatch(
+            { providers: { profiles: { [provider.id]: { consentToSendFrames: next } } } },
+            lxT("{{0}}: ekran karesi izni {{1}}.", [provider.name, (next ? lx("açıldı") : lx("kapatıldı"))]),
+          );
+        },
+        !provider.vision,
+        `provider:${provider.id}:frames`,
+      ),
+    );
   } else {
     const textConsent = s.config.privacy.providerConsent[provider.id] === true;
     control.append(
@@ -4549,7 +4569,7 @@ function buildProviderTab(panel: HTMLElement): void {
     h(
       "p",
       "tab-note",
-      lx("Listede olmayan OpenAI uyumlu bir sağlayıcıyı base URL'siyle ekleyin (yerel sunucu, proxy veya farklı bir API). Eklendiğinde etkin sağlayıcı olur ve alan adı ağ listesine eklenir. Bulut izni yalnızca siz işaretlerseniz verilir."),
+      lx("Listede olmayan OpenAI uyumlu bir sağlayıcıyı base URL'siyle ekleyin (yerel sunucu, proxy veya farklı bir API). Eklendiğinde etkin sağlayıcı olur ve alan adı ağ listesine eklenir. Bulut izni ve ekran karesi paylaşımı yalnızca siz işaretlerseniz verilir."),
     ),
   );
   const addFormRow = (label: string, help: string, control: HTMLElement): HTMLElement => {
@@ -4637,6 +4657,25 @@ function buildProviderTab(panel: HTMLElement): void {
   addConsentControl.append(addConsentSwitch);
   addConsentRow.append(addConsentInfo, addConsentControl);
   addGroupEl.append(addConsentRow);
+  const addFrameConsentInput = h("input");
+  addFrameConsentInput.type = "checkbox";
+  addFrameConsentInput.id = "provider-add-frames";
+  const addFrameConsentSwitch = h("label", "switch");
+  addFrameConsentSwitch.append(addFrameConsentInput, h("span", "track"));
+  const addFrameConsentRow = h("div", "field");
+  const addFrameConsentInfo = h("div", "field-info");
+  addFrameConsentInfo.append(
+    h("span", "field-label", lx("Ekran karelerini bu sağlayıcıya gönder")),
+    h(
+      "span",
+      "field-help",
+      lx("Ekran karelerini bu sağlayıcıya gönderir. Yerel (loopback) adreslerde yalnızca bu onay yeterlidir; bulut adreslerinde \"Bulut sağlayıcı izni\" de işaretlenmelidir. Bulut adresinde ikisi birlikte işaretlenirse Gizlilik sekmesindeki \"Bulutla kare paylaş\" da açılır."),
+    ),
+  );
+  const addFrameConsentControl = h("div", "field-control");
+  addFrameConsentControl.append(addFrameConsentSwitch);
+  addFrameConsentRow.append(addFrameConsentInfo, addFrameConsentControl);
+  addGroupEl.append(addFrameConsentRow);
   const addError = h("p", "tab-note integration-error");
   addError.hidden = true;
   addGroupEl.append(addError);
@@ -4681,6 +4720,7 @@ function buildProviderTab(panel: HTMLElement): void {
       baseUrl,
       model,
       consent: addConsentInput.checked,
+      consentToSendFrames: addFrameConsentInput.checked,
       reasoningEffort: chosenEffort,
       ...(key ? { apiKey: key } : {}),
     };
@@ -5278,7 +5318,7 @@ function buildProviderTab(panel: HTMLElement): void {
       h(
         "p",
         "tab-note cap-note",
-        lx("Bu profil için henüz test çalıştırılmadı. Test yalnızca sabit bir metin istemi ve sentetik 1×1 PNG gönderir; göreviniz, ekran kareleriniz veya yazdıklarınız gönderilmez. Bulut profilleri için izin, API anahtarı ve ağ listesi kuralları önce yerelde denetlenir."),
+        lx("Bu profil için henüz test çalıştırılmadı. Test yalnızca sabit bir metin istemi ve sentetik 64×64 PNG gönderir; göreviniz, ekran kareleriniz veya yazdıklarınız gönderilmez. Bulut profilleri için izin, API anahtarı ve ağ listesi kuralları önce yerelde denetlenir."),
       ),
     );
   }
@@ -5333,7 +5373,9 @@ function buildProviderTab(panel: HTMLElement): void {
       patch: (value) => buildPatch(`privacy.providerConsent.${active.id}`, value),
     },
     fToggle(lx("Ekran karelerini bu sağlayıcıya gönder"), `providers.profiles.${active.id}.consentToSendFrames`, {
-      help: lxT("Etkili olması için Gizlilik sekmesinde \"Bulutla kare paylaş\" da açık olmalı. Şu an: {{0}}.", [(active.framesAllowed ? lx("paylaşım izinli") : lx("paylaşım kapalı"))]),
+      help: active.local
+        ? lxT("Yerel (loopback) sağlayıcıda ekran kareleri için yalnızca bu izin gerekir. Şu an: {{0}}.", [(active.framesAllowed ? lx("paylaşım izinli") : lx("paylaşım kapalı"))])
+        : lxT("Etkili olması için \"Bulut sağlayıcı izni\", Gizlilik sekmesindeki \"Bulutla kare paylaş\" ve açık alan adı gerekir. Şu an: {{0}}.", [(active.framesAllowed ? lx("paylaşım izinli") : lx("paylaşım kapalı"))]),
     }),
   ]);
 

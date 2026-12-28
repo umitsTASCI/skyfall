@@ -1741,6 +1741,24 @@ test("host: frame egress reaches vision providers only with full consent and nev
     assert.equal(blocked.accepted === false && blocked.code, "local_only");
     assert.equal(prompts.length, 4);
     assert.equal(fake.captureImageCalls(), 2);
+
+    // Custom loopback vision provider with explicit frame consent gets frames
+    // even while cloud frame sharing is off and local-only mode is on.
+    host.updateConfig({ privacy: { localOnly: true, shareFramesWithCloud: false } });
+    const added = await host.addProvider({
+      id: "local-vlm",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "qwen2.5vl:7b",
+      consentToSendFrames: true,
+    });
+    assert.equal(added.ok, true);
+    assert.deepEqual(host.run("yerel görsel bak"), { accepted: true });
+    await waitFor(() => finishedCount() === 5);
+    assert.equal(prompts.length, 5);
+    assert.equal(prompts[4]?.images?.length, 1);
+    assert.equal(prompts[4]?.images?.[0]?.mimeType, "image/jpeg");
+    assert.equal(fake.captureImageCalls(), 3);
+    await waitFor(() => host.getState().agent.running === false);
   } finally {
     host.dispose();
   }

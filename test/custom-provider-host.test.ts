@@ -6,6 +6,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentHost } from "../src/desktop/host.ts";
+import { canSendFramesToProvider } from "../src/desktop/policy.ts";
 import type { AgentEventView, HostChannel, HostState } from "../src/desktop/bridge.ts";
 import type { SecretVault } from "../src/config/vault.ts";
 import type {
@@ -540,6 +541,99 @@ test("custom provider: catalog-colliding id stays self-contained while preset pr
       host.getState().config.network.allowedHosts.includes("proxy.example.test"),
       false,
     );
+    host.dispose();
+  } finally {
+    vault.entries.clear();
+  }
+});
+
+test("custom provider: frame consent is explicit and cloud sharing needs both consents", async () => {
+  const configPath = testConfigPath();
+  const vault = new MemoryVault();
+  const host = new AgentHost({ configPath, vault, helper: null });
+  try {
+    // Loopback: frame consent alone allows frames; cloud frame sharing stays off.
+    const local = await host.addProvider({
+      id: "local-vision",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "qwen2.5vl:7b",
+      consentToSendFrames: true,
+    });
+    assert.equal(local.ok, true);
+    let state = host.getState();
+    let profile = state.config.providers.profiles["local-vision"];
+    assert.equal(profile?.local, true);
+    assert.equal(profile?.vision, true);
+    assert.equal(profile?.consentToSendFrames, true);
+    assert.equal(state.config.privacy.shareFramesWithCloud, false);
+    assert.equal(canSendFramesToProvider("local-vision", state.config), true);
+    let summary = state.providers.find((provider) => provider.id === "local-vision");
+    assert.equal(summary?.framesAllowed, true);
+
+    // Non-boolean values never grant consent.
+    const coerced = await host.addProvider({
+      id: "local-coerced",
+      baseUrl: "http://localhost:11434/v1",
+      model: "m",
+      consentToSendFrames: "yes",
+    });
+    assert.equal(coerced.ok, true);
+    assert.equal(
+      host.getState().config.providers.profiles["local-coerced"]?.consentToSendFrames,
+      false,
+    );
+
+    // Cloud with provider consent but no frame consent: no cloud share, no frames.
+    await host.addProvider({
+      id: "cloud-no-frames",
+      baseUrl: "https://vision.example.test/v1",
+      model: "vision-1",
+      apiKey: "sk-cloud-frame-1",
+      consent: true,
+      consentToSendFrames: false,
+    });
+    state = host.getState();
+    assert.equal(state.config.privacy.providerConsent["cloud-no-frames"], true);
+    assert.equal(state.config.privacy.shareFramesWithCloud, false);
+    assert.equal(state.config.providers.profiles["cloud-no-frames"]?.consentToSendFrames, false);
+    assert.equal(canSendFramesToProvider("cloud-no-frames", state.config), false);
+
+    // Cloud with frame consent but no provider consent: still no cloud share.
+    await host.addProvider({
+      id: "cloud-no-consent",
+      baseUrl: "https://vision2.example.test/v1",
+      model: "vision-2",
+      apiKey: "sk-cloud-frame-2",
+      consent: false,
+      consentToSendFrames: true,
+    });
+    state = host.getState();
+    assert.equal(state.config.privacy.providerConsent["cloud-no-consent"], false);
+    assert.equal(state.config.privacy.shareFramesWithCloud, false);
+    assert.equal(state.config.providers.profiles["cloud-no-consent"]?.consentToSendFrames, true);
+    assert.equal(canSendFramesToProvider("cloud-no-consent", state.config), false);
+
+    // Both explicit consents on a cloud profile enable frames and the global cloud switch.
+    await host.addProvider({
+      id: "cloud-vision",
+      baseUrl: "https://vision3.example.test/v1",
+      model: "vision-3",
+      apiKey: "sk-cloud-frame-3",
+      consent: true,
+      consentToSendFrames: true,
+    });
+    state = host.getState();
+    assert.equal(state.config.privacy.providerConsent["cloud-vision"], true);
+    assert.equal(state.config.privacy.shareFramesWithCloud, true);
+    assert.equal(state.config.providers.profiles["cloud-vision"]?.consentToSendFrames, true);
+    assert.equal(canSendFramesToProvider("cloud-vision", state.config), true);
+    summary = state.providers.find((provider) => provider.id === "cloud-vision");
+    assert.equal(summary?.framesAllowed, true);
+
+    // Keys never appear in state or persisted config.
+    const persisted = readFileSync(configPath, "utf8");
+    assert.equal(persisted.includes("sk-cloud-frame"), false);
+    assert.equal(JSON.stringify(state).includes("sk-cloud-frame"), false);
     host.dispose();
   } finally {
     vault.entries.clear();
