@@ -1,6 +1,6 @@
 {
   "name": "skyfall",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "Skyfall — local-first, model-agnostic voice and screen desktop agent.",
   "type": "module",
