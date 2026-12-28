@@ -703,6 +703,8 @@ export class AgentHost {
   private pendingSpeaks = 0;
   private hotkeyRegistered = false;
   private hotkeyError: string | undefined;
+  private micHotkeyRegistered = false;
+  private micHotkeyError: string | undefined;
   private readonly capabilityResults = new Map<string, ProviderCapabilityResult>();
   private readonly capabilityTests = new Map<string, Promise<TestProviderResult>>();
   private perception: PerceptionWorker | null = null;
@@ -1185,7 +1187,7 @@ export class AgentHost {
       local,
       vision,
       consentToSendFrames: false,
-      maxTokens: 1024,
+      maxTokens: 4096,
       temperature: 0.2,
       reasoningEffort,
     };
@@ -4106,6 +4108,27 @@ export class AgentHost {
     if (!this.disposed) this.emitState();
   }
 
+  // Registration state of the global microphone toggle shortcut.
+  setVoiceMicHotkeyStatus(registered: boolean, error?: string): void {
+    const nextError = registered ? undefined : error;
+    if (this.micHotkeyRegistered === registered && this.micHotkeyError === nextError) return;
+    this.micHotkeyRegistered = registered;
+    this.micHotkeyError = nextError;
+    if (!this.disposed) this.emitState();
+  }
+
+  // Global mic shortcut: idle starts listening, an active one-shot listen stops,
+  // and a live session toggles microphone mute without closing the session.
+  toggleMicrophone(source: "hotkey" | "button" = "hotkey"): VoiceActionResult {
+    if (this.disposed) return { ok: false, code: "disposed", message: "Skyfall kapanıyor." };
+    if (this.liveActive) return this.setVoiceMuted(!this.voiceMuted);
+    if (this.listening) {
+      this.stopListening();
+      return { ok: true };
+    }
+    return this.startListening(source);
+  }
+
   startListening(source: "hotkey" | "button" = "button"): VoiceActionResult {
     if (this.disposed) return { ok: false, code: "disposed", message: "Skyfall kapanıyor." };
     if (!this.config.voice.enabled) {
@@ -6727,10 +6750,13 @@ export class AgentHost {
       listening: this.listening || this.liveActive,
       speaking: this.pendingSpeaks > 0 || geminiSpeaking || openaiSpeaking,
       hotkey: voice.hotkey,
+      micHotkey: voice.micHotkey,
       pushToTalk: voice.pushToTalk,
       wakeWord: voice.wakeWord,
       hotkeyRegistered: this.hotkeyRegistered,
       ...(this.hotkeyError === undefined ? {} : { hotkeyError: this.hotkeyError }),
+      micHotkeyRegistered: this.micHotkeyRegistered,
+      ...(this.micHotkeyError === undefined ? {} : { micHotkeyError: this.micHotkeyError }),
       liveMode: voice.liveMode,
       bargeIn: voice.bargeIn,
       effects: voice.effects,

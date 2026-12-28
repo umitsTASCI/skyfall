@@ -58,20 +58,34 @@ export interface PlannerProvider {
   turn?(request: ProviderTurnRequest): Promise<ProviderTurnResult>;
 }
 
+export type ProviderErrorCode =
+  | "timeout"
+  | "stall"
+  | "reasoning_stall"
+  | "reasoning_only";
+
 export class ProviderError extends Error {
   readonly status?: number;
   // True when the request never reached an HTTP response (DNS, connect, TLS,
   // socket or timeout). Distinguishes transport failures from provider replies.
   readonly transport: boolean;
+  // Machine-readable failure class for adaptive retries in the provider layer.
+  readonly code?: ProviderErrorCode;
 
   constructor(
     message: string,
-    options: { status?: number; cause?: unknown; transport?: boolean } = {},
+    options: {
+      status?: number;
+      cause?: unknown;
+      transport?: boolean;
+      code?: ProviderErrorCode;
+    } = {},
   ) {
     super(message);
     this.name = "ProviderError";
     if (options.status !== undefined) this.status = options.status;
     if (options.cause !== undefined) this.cause = options.cause;
     this.transport = options.transport === true;
+    if (options.code !== undefined) this.code = options.code;
   }
 }

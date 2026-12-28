@@ -1212,7 +1212,7 @@ function renderComposer(): void {
   document.documentElement.dataset.voicePhase = phase;
   if (phase === "off") {
     smoothedVoiceLevel = 0;
-    document.documentElement.style.setProperty("--voice-level", "0");
+    voiceLive.style.setProperty("--voice-level", "0");
   }
 
   micButton.disabled = !voice.enabled || voice.stt.mode === "off";
@@ -1284,7 +1284,7 @@ function applyVoiceLevel(level: { rms: number; peak: number; speaking: boolean }
     target > smoothedVoiceLevel
       ? target
       : smoothedVoiceLevel * 0.8 + target * 0.2;
-  document.documentElement.style.setProperty("--voice-level", smoothedVoiceLevel.toFixed(3));
+  voiceLive.style.setProperty("--voice-level", smoothedVoiceLevel.toFixed(3));
 }
 
 function ensureVoiceAudioEngine(): VoiceAudioEngine {
@@ -1583,13 +1583,30 @@ function prefersLightScheme(): boolean {
   return window.matchMedia("(prefers-color-scheme: light)").matches;
 }
 
+let appliedThemeKey = "";
+
+function themeFingerprint(theme: string, custom: CustomThemeLike, light: boolean): string {
+  if (theme !== "custom") return `${theme}|${light ? 1 : 0}`;
+  const image = typeof custom.backgroundImage === "string" ? custom.backgroundImage : "";
+  const rest = { ...custom, backgroundImage: "" };
+  return `custom|${light ? 1 : 0}|${JSON.stringify(rest)}|${image.length}|${image.slice(0, 48)}|${image.slice(-48)}`;
+}
+
 function applyThemeCandidate(theme: string, custom: CustomThemeLike): void {
+  // Preview writes bypass the cache so the next state sync always repaints.
+  appliedThemeKey = "";
   applyThemeToDocument(document.documentElement, theme, custom, prefersLightScheme());
 }
 
 function applyTheme(): void {
   if (!state) return;
-  applyThemeCandidate(state.config.general.theme, state.config.general.customTheme);
+  const theme = state.config.general.theme;
+  const custom = state.config.general.customTheme;
+  const light = prefersLightScheme();
+  const key = themeFingerprint(theme, custom, light);
+  if (key === appliedThemeKey) return;
+  appliedThemeKey = key;
+  applyThemeToDocument(document.documentElement, theme, custom, light);
 }
 
 function applyState(next: HostState): void {
@@ -1672,7 +1689,7 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
       appendActivity(
         "info",
         (event.source === "hotkey" ? lx("Dinleniyor…") : (state?.voice.live.available ? lx("Canlı ses başlatıldı.") : lx("Dinleniyor…"))),
-        (event.source === "hotkey" ? lxT("Kısayol: {{0}}", [(state?.config.voice.hotkey ?? "")]) : (state?.voice.live.available ? lx("Mikrofon açık; konuşmaya hazır.") : lx("Mikrofon düğmesi"))),
+        (event.source === "hotkey" ? lxT("Kısayol: {{0}}", [(state?.config.voice.micHotkey ?? "")]) : (state?.voice.live.available ? lx("Mikrofon açık; konuşmaya hazır.") : lx("Mikrofon düğmesi"))),
         at,
       );
       renderComposer();
@@ -2654,19 +2671,21 @@ function authorityDuckStatus(s: HostState): { text: string; tone: AuthorityTone;
 function authorityMicStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
   const v = s.voice;
   const hotkey = `${v.hotkey} · ${v.hotkeyRegistered ? lx("kısayol kayıtlı") : lxT("kısayol kayıtlı değil{{0}}", [(v.hotkeyError ? ` (${v.hotkeyError})` : "")])}`;
+  const micHotkey = `${v.micHotkey} · ${v.micHotkeyRegistered ? lx("kısayol kayıtlı") : lxT("kısayol kayıtlı değil{{0}}", [(v.micHotkeyError ? ` (${v.micHotkeyError})` : "")])}`;
+  const shortcuts = `${hotkey} · ${micHotkey}`;
   if (!v.enabled) {
-    return { text: lx("KAPALI"), tone: "muted", detail: lxT("Ses özelliği kapalı · {{0}}", [hotkey]) };
+    return { text: lx("KAPALI"), tone: "muted", detail: lxT("Ses özelliği kapalı · {{0}}", [shortcuts]) };
   }
   if (v.live.active) {
     return {
       text: lx("CANLI"),
       tone: v.live.muted ? "amber" : "mint",
-      detail: lxT("Canlı oturum{{0}} · {{1}}", [(v.live.muted ? lx(" · mikrofon sessize alındı") : ""), hotkey]),
+      detail: lxT("Canlı oturum{{0}} · {{1}}", [(v.live.muted ? lx(" · mikrofon sessize alındı") : ""), shortcuts]),
     };
   }
-  if (v.listening) return { text: lx("DİNLİYOR"), tone: "info", detail: lxT("Mikrofon açık · {{0}}", [hotkey]) };
-  if (v.speaking) return { text: lx("KONUŞUYOR"), tone: "info", detail: lxT("Yanıt seslendiriliyor · {{0}}", [hotkey]) };
-  return { text: lx("HAZIR"), tone: "muted", detail: lxT("Mikrofon kapalı; kısayol veya düğmeyle açılır · {{0}}", [hotkey]) };
+  if (v.listening) return { text: lx("DİNLİYOR"), tone: "info", detail: lxT("Mikrofon açık · {{0}}", [shortcuts]) };
+  if (v.speaking) return { text: lx("KONUŞUYOR"), tone: "info", detail: lxT("Yanıt seslendiriliyor · {{0}}", [shortcuts]) };
+  return { text: lx("HAZIR"), tone: "muted", detail: lxT("Mikrofon kapalı; kısayol veya düğmeyle açılır · {{0}}", [shortcuts]) };
 }
 
 function authorityGeminiStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
@@ -2762,6 +2781,7 @@ function authoritySignatureOf(s: HostState): string {
       s.config.voice.enabled,
       s.config.voice.duck,
       s.config.voice.hotkey,
+      s.config.voice.micHotkey,
       s.config.voice.liveMode,
       s.config.privacy.localOnly,
       s.config.privacy.shareFramesWithCloud,
@@ -2786,6 +2806,8 @@ function authoritySignatureOf(s: HostState): string {
       s.voice.live.phase,
       s.voice.hotkeyRegistered,
       s.voice.hotkeyError,
+      s.voice.micHotkeyRegistered,
+      s.voice.micHotkeyError,
       s.voice.gemini.permitted,
       s.voice.gemini.keyConfigured,
       s.voice.gemini.model,
@@ -5644,6 +5666,12 @@ function buildVoiceTab(panel: HTMLElement): void {
         voice.hotkeyError ? ` · ${voice.hotkeyError}` : ""
       }`,
     ),
+    fInfo(
+      lx("Mikrofon aç/kapat kısayolu"),
+      `${voice.micHotkey} · ${voice.micHotkeyRegistered ? lx("kayıtlı") : lx("kayıtlı değil")}${
+        voice.micHotkeyError ? ` · ${voice.micHotkeyError}` : ""
+      }`,
+    ),
   ];
   if (voice.stt.error) statusFields.push(fInfo(lx("STT hatası"), voice.stt.error));
   if (voice.tts.error) statusFields.push(fInfo(lx("TTS hatası"), voice.tts.error));
@@ -5956,6 +5984,9 @@ function buildVoiceTab(panel: HTMLElement): void {
     }),
     fText(lx("Skyfall'ı ekrana getir kısayolu"), "voice.hotkey", {
       help: lx("Varsayılan Ctrl+Shift+Space. Skyfall'ı ekrana geri getirir, mikrofonu açmaz. Esc ekrandan gizler."),
+    }),
+    fText(lx("Mikrofon aç/kapat kısayolu"), "voice.micHotkey", {
+      help: lx("Varsayılan Alt+Space. Mikrofonu açar/kapatır: boştayken dinlemeyi başlatır, canlı oturumda mikrofonu sessize alır/açar."),
     }),
     fText(lx("Uyandırma kelimesi"), "voice.wakeWord", { level: "advanced" }),
     fSelect(

@@ -7,6 +7,7 @@
   ipcMain,
   Menu,
   nativeImage,
+  Notification,
   powerMonitor,
   protocol,
   safeStorage,
@@ -208,6 +209,8 @@ function resolveAppVersion(): string {
 
 let registeredVoiceHotkey: string | null = null;
 let registeredVoiceHotkeyError: string | undefined;
+let registeredVoiceMicHotkey: string | null = null;
+let registeredVoiceMicHotkeyError: string | undefined;
 
 const ACCELERATOR_MODIFIERS = new Set([
   "CommandOrControl",
@@ -315,7 +318,7 @@ function applyVoiceHotkey(state: HostState): void {
   const rawHotkey = voice.hotkey.trim();
   if (rawHotkey.length > 0) {
     desired = validateAccelerator(rawHotkey);
-    if (!desired) error = "GeÃ§ersiz kÄ±sayol biÃ§imi (Ã¶rn. Ctrl+Shift+Space).";
+    if (!desired) error = "Geçersiz kısayol biçimi (örn. Ctrl+Shift+Space).";
   }
   if (registeredVoiceHotkey !== null && registeredVoiceHotkey !== desired) {
     try {
@@ -325,15 +328,26 @@ function applyVoiceHotkey(state: HostState): void {
     }
     registeredVoiceHotkey = null;
   }
+  // If the microphone shortcut currently owns the accelerator this summon
+  // shortcut is taking over (for example after the two were swapped), release
+  // it first; applyMicHotkey runs right after and re-registers its own key.
+  if (desired !== null && registeredVoiceMicHotkey === desired) {
+    try {
+      globalShortcut.unregister(registeredVoiceMicHotkey);
+    } catch {
+      // Ignore teardown races; the microphone shortcut state is synced below.
+    }
+    registeredVoiceMicHotkey = null;
+  }
   if (desired !== null && registeredVoiceHotkey === null) {
     try {
       const registered = globalShortcut.register(desired, () => {
         summonSkyfallFromHotkey();
       });
       if (registered) registeredVoiceHotkey = desired;
-      else error = "KÄ±sayol kaydedilemedi; baÅŸka bir uygulama kullanÄ±yor olabilir.";
+      else error = "Kısayol kaydedilemedi; başka bir uygulama kullanıyor olabilir.";
     } catch {
-      error = "KÄ±sayol kaydedilemedi; geÃ§ersiz veya kullanÄ±mda.";
+      error = "Kısayol kaydedilemedi; geçersiz veya kullanımda.";
     }
   }
   const registered = registeredVoiceHotkey !== null;
@@ -392,6 +406,65 @@ function showMainWindow(): void {
   if (win.isMinimized()) win.restore();
   if (!win.isVisible()) win.show();
   win.focus();
+}
+
+function toggleMicrophoneFromHotkey(): void {
+  const result = host?.toggleMicrophone("hotkey");
+  if (!result || result.ok) return;
+  try {
+    if (Notification.isSupported()) {
+      new Notification({ title: "Skyfall", body: result.message, silent: true }).show();
+    }
+  } catch {
+    // Feedback is best effort; the settings panel still shows the shortcut state.
+  }
+}
+
+function applyMicHotkey(state: HostState): void {
+  if (SMOKE) return;
+  const voice = state.config.voice;
+  let desired: string | null = null;
+  let error: string | undefined;
+  const rawHotkey = voice.micHotkey.trim();
+  const summon = validateAccelerator(voice.hotkey.trim());
+  if (rawHotkey.length > 0) {
+    desired = validateAccelerator(rawHotkey);
+    if (!desired) {
+      error = "Geçersiz mikrofon kısayolu biçimi (örn. Alt+Space).";
+    } else if (summon !== null && desired.toLowerCase() === summon.toLowerCase()) {
+      desired = null;
+      error = "Mikrofon kısayolu Skyfall kısayoluyla aynı olamaz.";
+    }
+  }
+  if (registeredVoiceMicHotkey !== null && registeredVoiceMicHotkey !== desired) {
+    try {
+      globalShortcut.unregister(registeredVoiceMicHotkey);
+    } catch {
+      // Ignore teardown races; registration state is tracked below.
+    }
+    registeredVoiceMicHotkey = null;
+  }
+  if (desired !== null && registeredVoiceMicHotkey === null) {
+    try {
+      const registered = globalShortcut.register(desired, () => {
+        toggleMicrophoneFromHotkey();
+      });
+      if (registered) registeredVoiceMicHotkey = desired;
+      else error = "Mikrofon kısayolu kaydedilemedi; başka bir uygulama kullanıyor olabilir.";
+    } catch {
+      error = "Mikrofon kısayolu kaydedilemedi; geçersiz veya kullanımda.";
+    }
+  }
+  const registered = registeredVoiceMicHotkey !== null;
+  const finalError = registered ? undefined : error;
+  if (
+    registeredVoiceMicHotkeyError !== finalError ||
+    state.voice.micHotkeyRegistered !== registered ||
+    (state.voice.micHotkeyError ?? undefined) !== finalError
+  ) {
+    registeredVoiceMicHotkeyError = finalError;
+    host?.setVoiceMicHotkeyStatus(registered, finalError);
+  }
 }
 
 function hideMainWindow(): void {
@@ -1133,7 +1206,11 @@ function shutdownOverlayWindows(): void {
 }
 
 function emitToRenderer(channel: HostChannel, payload: unknown): void {
-  if (channel === "skyfall:state") applyVoiceHotkey(payload as HostState);
+  if (channel === "skyfall:state") {
+    const state = payload as HostState;
+    applyVoiceHotkey(state);
+    applyMicHotkey(state);
+  }
   if (channel === "skyfall:live-audio") {
     // Gemini Live audio plays only in the main window renderer.
     sendToRendererWindow(mainWindow, channel, payload);
@@ -1318,7 +1395,7 @@ function registerIpc(): void {
     if (!host || !mainWindow) return { ok: false, errors: ["Host not ready."] };
     try {
       const picked = await dialog.showSaveDialog(mainWindow, {
-        title: "Skyfall yapÄ±landÄ±rmasÄ±nÄ± dÄ±ÅŸa aktar",
+        title: "Skyfall yapılandırmasını dışa aktar",
         defaultPath: "skyfall-config.json",
         filters: [{ name: "JSON", extensions: ["json"] }],
         properties: ["createDirectory", "showOverwriteConfirmation"],
@@ -1338,7 +1415,7 @@ function registerIpc(): void {
     if (!host || !mainWindow) return { ok: false, errors: ["Host not ready."] };
     try {
       const picked = await dialog.showOpenDialog(mainWindow, {
-        title: "Skyfall yapÄ±landÄ±rmasÄ±nÄ± iÃ§e aktar",
+        title: "Skyfall yapılandırmasını içe aktar",
         properties: ["openFile"],
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
@@ -1464,7 +1541,7 @@ function computeMainViewportAndHwnd(win: BrowserWindow): {
     return {
       ok: false,
       code: "not_primary_display",
-      message: "Kalibrasyon iÃ§in ana pencereyi birincil ekrana getirin.",
+      message: "Kalibrasyon için ana pencereyi birincil ekrana getirin.",
     };
   }
   const scale = display.scaleFactor > 0 ? display.scaleFactor : 1;
@@ -2874,6 +2951,7 @@ if (!gotLock) {
       // Shortcut teardown is best effort during shutdown.
     }
     registeredVoiceHotkey = null;
+    registeredVoiceMicHotkey = null;
     try {
       tray?.destroy();
     } catch {

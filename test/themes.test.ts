@@ -125,8 +125,12 @@ test("themes: every built-in theme ships rich main-window tokens and component s
     const overrideCount = (stylesCss.match(new RegExp(`:root\\[data-theme="${id}"\\]\\s+\\.[a-z]`, "g")) ?? []).length;
     assert.ok(overrideCount >= 3, `${id}: expected component overrides beyond color tokens`);
   }
-  assert.match(stylesCss, /#app\.app::before[\s\S]*?background:\s*var\(--theme-bg-backdrop/);
-  assert.match(stylesCss, /#app\.app::before[\s\S]*?filter:\s*blur\(var\(--theme-bg-blur/);
+  const backdropRule = cssBlock(stylesCss, "\n#app.app::before {");
+  assert.match(backdropRule, /background:\s*var\(--theme-bg-backdrop/);
+  // The backdrop filter comes from --theme-bg-filter ("none" without blur) so
+  // unblurred themes never pay for a full-window filter layer.
+  assert.match(backdropRule, /filter:\s*var\(--theme-bg-filter,\s*none\)/);
+  assert.doesNotMatch(backdropRule, /filter:\s*blur\(/);
   assert.match(stylesCss, /\.main-pane\s*\{[^}]*background:\s*transparent/);
   assert.match(stylesCss, /var\(--font-display\)/);
 });
@@ -244,6 +248,7 @@ test("themes: buildCustomTheme derives main and panel token sets from the user d
     "--font-display",
     "--theme-bg-backdrop",
     "--theme-bg-blur",
+    "--theme-bg-filter",
     "--theme-panel-background",
     "--panel-shell-radius",
     "--panel-shell-radius-collapsed",
@@ -265,6 +270,8 @@ test("themes: buildCustomTheme derives main and panel token sets from the user d
   assert.match(vars["--theme-panel-background"]!, /^linear-gradient\(180deg,/);
   assert.match(vars["--theme-panel-background"]!, /#0e1420$/);
   assert.equal(vars["--theme-bg-blur"], "0px");
+  assert.equal(vars["--theme-bg-filter"], "none");
+  assert.equal(buildCustomTheme({ backgroundBlur: 12 }).vars["--theme-bg-filter"], "blur(12px)");
 
   const light = buildCustomTheme({ base: "light" });
   assert.equal(light.base, "light");
@@ -300,6 +307,7 @@ test("themes: buildCustomTheme clamps ranges and sanitizes every field", () => {
   assert.equal(built.vars["--panel-shell-radius"], "36px");
   assert.equal(built.vars["--panel-shell-radius-collapsed"], "28px");
   assert.equal(built.vars["--theme-bg-blur"], "0px");
+  assert.equal(built.vars["--theme-bg-filter"], "none");
   assert.match(built.vars["--font-sans"]!, /Segoe UI/);
   assert.ok(!built.vars["--theme-bg-backdrop"]!.includes("abcdef") || built.vars["--theme-bg-backdrop"]!.endsWith("#abcdef"));
   assert.ok(!/NaN|undefined/.test(Object.values(built.vars).join(" ")));

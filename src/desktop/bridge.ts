@@ -161,10 +161,13 @@ export interface VoiceSummary {
   listening: boolean;
   speaking: boolean;
   hotkey: string;
+  micHotkey: string;
   pushToTalk: boolean;
   wakeWord: string;
   hotkeyRegistered: boolean;
   hotkeyError?: string;
+  micHotkeyRegistered: boolean;
+  micHotkeyError?: string;
   liveMode: boolean;
   bargeIn: boolean;
   effects: boolean;

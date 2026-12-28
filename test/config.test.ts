@@ -267,7 +267,7 @@ test("loadConfig gives unknown legacy profiles neutral defaults and resets inval
     local: false,
     vision: false,
     consentToSendFrames: false,
-    maxTokens: 1024,
+    maxTokens: 4096,
     temperature: 0.2,
     reasoningEffort: "auto",
   });
@@ -448,11 +448,14 @@ test("voice live defaults are valid and legacy configs coerce the new voice fiel
   assert.equal(base.voice.ttsVoice, "");
   assert.equal(base.voice.ttsRate, 0);
   assert.equal(base.voice.ttsVolume, 100);
+  assert.equal(base.voice.hotkey, "Ctrl+Shift+Space");
+  assert.equal(base.voice.micHotkey, "Alt+Space");
 
   const legacy = coerceConfig({
     voice: { enabled: true, stt: "local_whisper", hotkey: "Ctrl+Space" },
   });
   assert.equal(legacy.voice.hotkey, "Ctrl+Space");
+  assert.equal(legacy.voice.micHotkey, "Alt+Space");
   assert.equal(legacy.voice.liveMode, true);
   assert.equal(legacy.voice.pushToTalk, true);
   assert.equal(legacy.voice.bargeIn, true);
@@ -467,6 +470,7 @@ test("voice live defaults are valid and legacy configs coerce the new voice fiel
       bargeIn: false,
       effects: false,
       wakeWord: "merhaba",
+      micHotkey: "Ctrl+Alt+Space",
       silenceMs: 300,
       minSpeechMs: 100,
       maxUtteranceMs: 30000,
@@ -483,6 +487,7 @@ test("voice live defaults are valid and legacy configs coerce the new voice fiel
   assert.equal(tuned.voice.bargeIn, false);
   assert.equal(tuned.voice.effects, false);
   assert.equal(tuned.voice.wakeWord, "merhaba");
+  assert.equal(tuned.voice.micHotkey, "Ctrl+Alt+Space");
   assert.equal(tuned.voice.silenceMs, 300);
   assert.equal(tuned.voice.maxUtteranceMs, 30000);
   assert.equal(tuned.voice.followUpMs, 0);
@@ -503,6 +508,7 @@ test("voice live defaults are valid and legacy configs coerce the new voice fiel
   assert.throws(() => mergeConfig(base, { voice: { stt: "cloud" } as never }), ConfigError);
   assert.throws(() => mergeConfig(base, { voice: { tts: "cloud" } as never }), ConfigError);
   assert.throws(() => mergeConfig(base, { voice: { liveMode: "yes" } as never }), ConfigError);
+  assert.throws(() => mergeConfig(base, { voice: { micHotkey: 42 } as never }), ConfigError);
 });
 
 test("voice Gemini Live and spoken-reply fields have safe defaults and validate", () => {

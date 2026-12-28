@@ -170,6 +170,8 @@ export interface SkyfallConfig {
     bargeIn: boolean;
     effects: boolean;
     hotkey: string;
+    // Global microphone toggle: starts listening when idle, mutes/unmutes in a live session.
+    micHotkey: string;
     wakeWord: string;
     stt: "local_whisper" | "provider" | "off";
     tts: "neural" | "system" | "local" | "off";
@@ -496,6 +498,7 @@ export function createDefaultConfig(): SkyfallConfig {
       bargeIn: true,
       effects: true,
       hotkey: "Ctrl+Shift+Space",
+      micHotkey: "Alt+Space",
       wakeWord: "skyfall",
       stt: "local_whisper",
       tts: "neural",
@@ -741,6 +744,7 @@ const CONFIG_SPEC = obj({
     bargeIn: bool(),
     effects: bool(),
     hotkey: str(),
+    micHotkey: str(),
     wakeWord: str(),
     stt: str(["local_whisper", "provider", "off"]),
     tts: str(["neural", "system", "local", "off"]),

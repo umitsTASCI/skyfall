@@ -39,8 +39,8 @@ if (layer instanceof HTMLElement && bridge) {
       hide();
       return;
     }
-    docEl.style.setProperty("--cursor-x", `${feed.x}px`);
-    docEl.style.setProperty("--cursor-y", `${feed.y}px`);
+    layer.style.setProperty("--cursor-x", `${feed.x}px`);
+    layer.style.setProperty("--cursor-y", `${feed.y}px`);
     if (!lastVisible) {
       lastVisible = true;
       docEl.dataset.cursorVisible = "true";

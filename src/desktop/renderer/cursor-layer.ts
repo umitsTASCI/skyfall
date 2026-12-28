@@ -24,11 +24,16 @@ export function installCursorLayer(): void {
   let releaseTimer = 0;
   let nextX = -100;
   let nextY = -100;
+  let lastInteractive = false;
 
+  // Write the position on the cursor layer itself instead of :root. A root
+  // custom-property change invalidates style for the entire document, which
+  // made every pointermove recalculate the full app (and its theme backdrop)
+  // on large screens / custom themes.
   const paint = (): void => {
     frame = 0;
-    docEl.style.setProperty("--cursor-x", `${nextX}px`);
-    docEl.style.setProperty("--cursor-y", `${nextY}px`);
+    layer.style.setProperty("--cursor-x", `${nextX}px`);
+    layer.style.setProperty("--cursor-y", `${nextY}px`);
   };
 
   const schedulePaint = (): void => {
@@ -50,6 +55,8 @@ export function installCursorLayer(): void {
   const setInteractive = (target: EventTarget | null): void => {
     const interactive =
       target instanceof Element && target.closest(INTERACTIVE_SELECTOR) !== null;
+    if (interactive === lastInteractive) return;
+    lastInteractive = interactive;
     layer.classList.toggle("is-interactive", interactive);
   };
 

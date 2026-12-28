@@ -312,7 +312,7 @@ function applyVoiceLevel(level: { rms: number; peak: number; speaking: boolean }
   const target = Math.min(1, Math.sqrt(rms * 5));
   smoothedVoiceLevel =
     target > smoothedVoiceLevel ? target : smoothedVoiceLevel * 0.8 + target * 0.2;
-  document.documentElement.style.setProperty("--voice-level", smoothedVoiceLevel.toFixed(3));
+  panelVoice.style.setProperty("--voice-level", smoothedVoiceLevel.toFixed(3));
 }
 
 function truncate(text: string, max: number): string {
@@ -329,13 +329,21 @@ function formatAction(action: unknown): string {
   }
 }
 
+let appliedPanelThemeKey = "";
+
 function applyPanelTheme(next: HostState): void {
-  applyThemeToDocument(
-    document.documentElement,
-    next.config.general.theme,
-    next.config.general.customTheme,
-    window.matchMedia("(prefers-color-scheme: light)").matches,
-  );
+  const theme = next.config.general.theme;
+  const custom = next.config.general.customTheme;
+  const light = window.matchMedia("(prefers-color-scheme: light)").matches;
+  const image = typeof custom.backgroundImage === "string" ? custom.backgroundImage : "";
+  const rest = { ...custom, backgroundImage: "" };
+  const key =
+    theme === "custom"
+      ? `custom|${light ? 1 : 0}|${JSON.stringify(rest)}|${image.length}|${image.slice(0, 48)}|${image.slice(-48)}`
+      : `${theme}|${light ? 1 : 0}`;
+  if (key === appliedPanelThemeKey) return;
+  appliedPanelThemeKey = key;
+  applyThemeToDocument(document.documentElement, theme, custom, light);
 }
 
 function setError(message: string): void {
@@ -487,7 +495,7 @@ function render(): void {
   document.documentElement.dataset.voicePhase = phase;
   if (phase === "off") {
     smoothedVoiceLevel = 0;
-    document.documentElement.style.setProperty("--voice-level", "0");
+    panelVoice.style.setProperty("--voice-level", "0");
   }
   panelVoice.hidden = !live.active;
   panelVoiceStop.disabled = !live.active;
@@ -551,7 +559,7 @@ function render(): void {
     : live.active
       ? `${backendLabel} · ${live.muted ? t(lang, "panel.pill.muted") : livePhaseShortLabel(live.phase)}`
       : backendLabel;
-  menuHotkey.textContent = voice.hotkey || "—";
+  menuHotkey.textContent = voice.micHotkey ? `${voice.hotkey} · ${voice.micHotkey}` : voice.hotkey || "—";
 
   // Memory + session footer
   const memory = state.memory;

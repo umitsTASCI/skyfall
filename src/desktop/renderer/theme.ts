@@ -423,6 +423,7 @@ const CUSTOM_THEME_VARS = [
   "--radius-xl",
   "--theme-bg-backdrop",
   "--theme-bg-blur",
+  "--theme-bg-filter",
   "--theme-panel-background",
   "--panel-shell-radius",
   "--panel-shell-radius-collapsed",
@@ -644,6 +645,7 @@ export function buildCustomTheme(custom: CustomThemeLike | null | undefined): Cu
 
     "--theme-bg-backdrop": appLayers.join(", "),
     "--theme-bg-blur": `${Math.round(backgroundBlur)}px`,
+    "--theme-bg-filter": backgroundBlur > 0 ? `blur(${Math.round(backgroundBlur)}px)` : "none",
     "--theme-panel-background": panelLayers.join(", "),
     "--panel-shell-radius": `${r === 0 ? 0 : Math.round(r * 1.3)}px`,
     "--panel-shell-radius-collapsed": `${r}px`,

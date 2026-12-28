@@ -24,6 +24,97 @@ export interface OpenAICompatibleOptions {
   headers?: Record<string, string>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  // Abort a request/stream when no bytes arrive for this long. Defaults to
+  // min(20s, timeoutMs) so dead or silently-buffering models fail fast.
+  idleTimeoutMs?: number;
+  // Abort when a model only streams reasoning without content/tool calls for
+  // this long (auto/off reasoning only), then retry with thinking disabled.
+  reasoningTimeoutMs?: number;
+}
+
+// Tracks three independent deadlines for one request/stream:
+//  - total: overall wall clock (options.timeoutMs)
+//  - idle: no bytes arrived for too long (dead or silently buffering models)
+//  - reasoning: only reasoning streamed, no answer/tool call yet (auto/off)
+interface StreamWatchdog {
+  armIdle(): void;
+  armReasoning(): void;
+  clearReasoning(): void;
+  kind(): "total" | "idle" | "reasoning" | null;
+  dispose(): void;
+}
+
+export function resolveWatchdogLimits(
+  timeoutMs: number | undefined,
+  idleTimeoutMs: number | undefined,
+  reasoningTimeoutMs: number | undefined,
+): { totalMs: number | undefined; idleMs: number; reasoningMs: number } {
+  const totalMs = timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : undefined;
+  const fallback = Math.min(20_000, totalMs ?? 20_000);
+  const idleMs = idleTimeoutMs === undefined ? fallback : Math.max(0, idleTimeoutMs);
+  const reasoningMs = reasoningTimeoutMs === undefined ? fallback : Math.max(0, reasoningTimeoutMs);
+  return { totalMs, idleMs, reasoningMs };
+}
+
+function createWatchdog(options: {
+  controller: AbortController;
+  totalMs?: number;
+  idleMs: number;
+  reasoningMs: number;
+}): StreamWatchdog {
+  const { controller, totalMs, idleMs, reasoningMs } = options;
+  let abortKind: "total" | "idle" | "reasoning" | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let reasoningTimer: ReturnType<typeof setTimeout> | undefined;
+  const totalTimer =
+    totalMs !== undefined
+      ? setTimeout(() => {
+          if (abortKind === null) abortKind = "total";
+          controller.abort(new Error("Provider timeout"));
+        }, totalMs)
+      : undefined;
+  const armIdle = (): void => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (idleMs <= 0 || abortKind !== null) return;
+    idleTimer = setTimeout(() => {
+      if (abortKind === null) abortKind = "idle";
+      controller.abort(new Error("Provider idle timeout"));
+    }, idleMs);
+  };
+  const clearReasoning = (): void => {
+    if (reasoningTimer) {
+      clearTimeout(reasoningTimer);
+      reasoningTimer = undefined;
+    }
+  };
+  const armReasoning = (): void => {
+    if (reasoningTimer || abortKind !== null || reasoningMs <= 0) return;
+    reasoningTimer = setTimeout(() => {
+      if (abortKind === null) abortKind = "reasoning";
+      controller.abort(new Error("Provider reasoning stall"));
+    }, reasoningMs);
+  };
+  return {
+    armIdle,
+    armReasoning,
+    clearReasoning,
+    kind: () => abortKind,
+    dispose: () => {
+      if (totalTimer) clearTimeout(totalTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (reasoningTimer) clearTimeout(reasoningTimer);
+    },
+  };
+}
+
+function extractReasoningText(payload: unknown): string {
+  if (typeof payload !== "object" || payload === null) return "";
+  const choices = (payload as StreamPayload).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return "";
+  const first = choices[0];
+  if (!first) return "";
+  const delta = first.delta ?? first.message;
+  return contentText(delta?.reasoning_content ?? delta?.reasoning);
 }
 
 interface StreamToolCallDelta {
@@ -511,6 +602,13 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   private omitReasoning = false;
   private omitReasoningEffortKeepTemplate = false;
   private useTemplateKwargsForOff = false;
+  // Thinking models on NVIDIA NIM (Nemotron/Qwen/GLM/etc.) default to emitting
+  // reasoning_content when no template flag is sent, which can starve tool
+  // calls and hang agent turns. Default thinking to off for "auto"; explicit
+  // user efforts still win and a 400 on the parameter falls back cleanly.
+  private autoThinkingOff: boolean;
+  private forceThinkingOff = false;
+  private thinkingRecoveryDisabled = false;
 
   constructor(options: OpenAICompatibleOptions) {
     if (!options.baseUrl.trim()) throw new ProviderError("Provider baseUrl is required.");
@@ -523,17 +621,186 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     this.useMaxCompletionTokens = isReasoningSeries;
     this.omitTemperature = isReasoningSeries;
     this.effectiveReasoningEffort = options.reasoningEffort ?? "auto";
+    this.autoThinkingOff = isNvidiaNimUrl(options.baseUrl);
+  }
+
+  // Builds the provider-specific reasoning controls for one request body.
+  private applyReasoningParams(body: Record<string, unknown>, baseUrl: string): void {
+    if (this.omitReasoning) return;
+    const configured = this.effectiveReasoningEffort;
+    let effort: ReasoningEffort | null = configured === "auto" ? null : configured;
+    if (configured === "auto") {
+      if (this.forceThinkingOff) effort = "off";
+      else if (isNvidiaNimUrl(baseUrl) && this.autoThinkingOff) effort = "off";
+    }
+    if (effort === null) return;
+    if (isOpenRouterUrl(baseUrl)) {
+      body.reasoning = effort === "off" ? { enabled: false } : { effort };
+    } else if (isNvidiaNimUrl(baseUrl)) {
+      if (effort === "off") {
+        body.chat_template_kwargs = { enable_thinking: false };
+      } else {
+        body.chat_template_kwargs = { enable_thinking: true };
+        if (!this.omitReasoningEffortKeepTemplate) {
+          body.reasoning_effort = effort;
+        }
+      }
+    } else if (isGeminiOpenAIUrl(baseUrl)) {
+      body.reasoning_effort = effort === "off" ? "none" : effort;
+    } else if (effort === "off") {
+      if (this.useTemplateKwargsForOff) {
+        body.chat_template_kwargs = { enable_thinking: false };
+      } else {
+        body.reasoning_effort = "none";
+      }
+    } else {
+      body.reasoning_effort = effort;
+    }
+  }
+
+  // One automatic recovery per turn: if an "auto" request stalls or only
+  // returns reasoning, retry with thinking explicitly disabled.
+  private enableThinkingOffRecovery(baseUrl: string): boolean {
+    if (this.thinkingRecoveryDisabled) return false;
+    if (this.effectiveReasoningEffort !== "auto") return false;
+    if (this.omitReasoning || this.forceThinkingOff) return false;
+    if (isNvidiaNimUrl(baseUrl) && this.autoThinkingOff) return false;
+    this.forceThinkingOff = true;
+    return true;
+  }
+
+  // Watchdog aborts happen after the connection is established, so they are
+  // typed provider failures rather than transport errors (no gateway detour).
+  private watchdogError(kind: "total" | "idle" | "reasoning", limitMs: number): ProviderError {
+    if (kind === "reasoning") {
+      return new ProviderError(
+        "Model yalnızca düşünme üretiyor, yanıt vermiyor (düşünme zaman aşımı).",
+        { code: "reasoning_stall" },
+      );
+    }
+    const seconds = Math.max(0.1, Math.round(limitMs / 100) / 10);
+    if (kind === "idle") {
+      return new ProviderError(
+        `Sağlayıcı ${seconds} saniye boyunca yeni veri göndermedi; akış durdu.`,
+        { code: "stall" },
+      );
+    }
+    return new ProviderError(
+      `Sağlayıcı ${seconds} saniye içinde yanıtı tamamlamadı; zaman aşımı.`,
+      { code: "timeout" },
+    );
+  }
+
+  // Adapts provider state after an HTTP 400/422 reasoning-parameter rejection.
+  // Returns true when a retry with a reduced parameter shape should happen.
+  private adaptReasoningParamError(error: ProviderError): boolean {
+    if (error.status !== 400 && error.status !== 422) return false;
+    if (!REASONING_PARAM_UNSUPPORTED_RE.test(error.message)) return false;
+    if (this.effectiveReasoningEffort === "auto") {
+      if (isNvidiaNimUrl(this.options.baseUrl) && this.autoThinkingOff) {
+        // Server/model rejects the default thinking-off template kwarg:
+        // omit reasoning params from now on.
+        this.autoThinkingOff = false;
+        this.thinkingRecoveryDisabled = true;
+        return true;
+      }
+      if (this.forceThinkingOff) {
+        this.forceThinkingOff = false;
+        this.thinkingRecoveryDisabled = true;
+        return true;
+      }
+      return false;
+    }
+    if (this.omitReasoning) return false;
+    if (this.effectiveReasoningEffort === "xhigh") {
+      this.effectiveReasoningEffort = "high";
+      return true;
+    }
+    if (this.effectiveReasoningEffort === "minimal") {
+      this.effectiveReasoningEffort = "low";
+      return true;
+    }
+    if (
+      isNvidiaNimUrl(this.options.baseUrl) &&
+      this.effectiveReasoningEffort !== "off" &&
+      !this.omitReasoningEffortKeepTemplate
+    ) {
+      this.omitReasoningEffortKeepTemplate = true;
+      return true;
+    }
+    if (
+      this.effectiveReasoningEffort === "off" &&
+      !isOpenRouterUrl(this.options.baseUrl) &&
+      !isNvidiaNimUrl(this.options.baseUrl) &&
+      !isOpenAIUrl(this.options.baseUrl) &&
+      !isGeminiOpenAIUrl(this.options.baseUrl) &&
+      !this.useTemplateKwargsForOff
+    ) {
+      this.useTemplateKwargsForOff = true;
+      return true;
+    }
+    this.omitReasoning = true;
+    return true;
   }
 
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
     const hadTools = Boolean(request.tools && request.tools.length > 0);
     let transportRetries = 0;
-    for (let attempt = 0; attempt < 8; attempt++) {
+    let thinkingRecoveries = 0;
+    let stallRetries = 0;
+    for (let attempt = 0; attempt < 16; attempt++) {
       const useTools = !this.toolsUnsupported && hadTools;
       try {
-        return await this.executeTurn(request, useTools, hadTools && !useTools);
+        const result = await this.executeTurn(request, useTools, hadTools && !useTools);
+        const emptyOutput = result.text.trim().length === 0 && result.toolCalls.length === 0;
+        if (emptyOutput && result.finishReason !== "aborted" && !request.signal?.aborted) {
+          const reasoningOnly =
+            typeof result.reasoning === "string" && result.reasoning.trim().length > 0;
+          if (
+            reasoningOnly &&
+            thinkingRecoveries < 1 &&
+            this.enableThinkingOffRecovery(this.options.baseUrl)
+          ) {
+            thinkingRecoveries++;
+            continue;
+          }
+          if (result.finishReason === "length") {
+            throw new ProviderError(
+              reasoningOnly
+                ? "Model yanıtı düşünme aşamasında token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın."
+                : "Model yanıtı token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın.",
+              reasoningOnly ? { code: "reasoning_only" } : {},
+            );
+          }
+          if (reasoningOnly) {
+            throw new ProviderError(
+              "Model yalnızca düşünme üretti ve yanıt vermedi; düşünme ayarını Kapat yapın veya farklı bir model seçin.",
+              { code: "reasoning_only" },
+            );
+          }
+        }
+        return result;
       } catch (error) {
         if (request.signal?.aborted || !(error instanceof ProviderError)) throw error;
+        // Reasoning-only output or a stalled stream under "auto" means the
+        // model spent its budget/turn thinking; retry once with it disabled.
+        if (
+          (error.code === "reasoning_stall" ||
+            error.code === "stall" ||
+            error.code === "reasoning_only") &&
+          thinkingRecoveries < 1 &&
+          this.enableThinkingOffRecovery(this.options.baseUrl)
+        ) {
+          thinkingRecoveries++;
+          continue;
+        }
+        // A stream that stalls after HTTP 200 is often transient; give it one
+        // more try before surfacing a failure.
+        if ((error.code === "stall" || error.code === "reasoning_stall") && stallRetries < 1) {
+          stallRetries++;
+          await waitForRetry(350, request.signal);
+          continue;
+        }
         if (retryableTransportError(error, request.signal) && transportRetries < 1) {
           transportRetries++;
           await waitForRetry(350, request.signal);
@@ -551,41 +818,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           }
         }
         if (status === 400 || status === 422) {
-          if (
-            !this.omitReasoning &&
-            this.effectiveReasoningEffort !== "auto" &&
-            REASONING_PARAM_UNSUPPORTED_RE.test(error.message)
-          ) {
-            if (this.effectiveReasoningEffort === "xhigh") {
-              this.effectiveReasoningEffort = "high";
-              continue;
-            }
-            if (this.effectiveReasoningEffort === "minimal") {
-              this.effectiveReasoningEffort = "low";
-              continue;
-            }
-            if (
-              isNvidiaNimUrl(this.options.baseUrl) &&
-              this.effectiveReasoningEffort !== "off" &&
-              !this.omitReasoningEffortKeepTemplate
-            ) {
-              this.omitReasoningEffortKeepTemplate = true;
-              continue;
-            }
-            if (
-              this.effectiveReasoningEffort === "off" &&
-              !isOpenRouterUrl(this.options.baseUrl) &&
-              !isNvidiaNimUrl(this.options.baseUrl) &&
-              !isOpenAIUrl(this.options.baseUrl) &&
-              !isGeminiOpenAIUrl(this.options.baseUrl) &&
-              !this.useTemplateKwargsForOff
-            ) {
-              this.useTemplateKwargsForOff = true;
-              continue;
-            }
-            this.omitReasoning = true;
-            continue;
-          }
+          if (this.adaptReasoningParamError(error)) continue;
           if (!this.useMaxCompletionTokens && MAX_TOKENS_PARAM_RE.test(error.message)) {
             this.useMaxCompletionTokens = true;
             continue;
@@ -606,8 +839,10 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         throw error;
       }
     }
-    const useTools = !this.toolsUnsupported && hadTools;
-    return await this.executeTurn(request, useTools, hadTools && !useTools);
+    throw new ProviderError(
+      "Sağlayıcı isteği birden çok uyarlama denemesinden sonra tamamlanamadı.",
+      { code: "stall" },
+    );
   }
 
   private async executeTurn(
@@ -636,31 +871,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     if (maxTokens !== undefined) {
       body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
     }
-    if (!this.omitReasoning && this.effectiveReasoningEffort !== "auto") {
-      const effort = this.effectiveReasoningEffort;
-      if (isOpenRouterUrl(baseUrl)) {
-        body.reasoning = effort === "off" ? { enabled: false } : { effort };
-      } else if (isNvidiaNimUrl(baseUrl)) {
-        if (effort === "off") {
-          body.chat_template_kwargs = { enable_thinking: false };
-        } else {
-          body.chat_template_kwargs = { enable_thinking: true };
-          if (!this.omitReasoningEffortKeepTemplate) {
-            body.reasoning_effort = effort;
-          }
-        }
-      } else if (isGeminiOpenAIUrl(baseUrl)) {
-        body.reasoning_effort = effort === "off" ? "none" : effort;
-      } else if (effort === "off") {
-        if (this.useTemplateKwargsForOff) {
-          body.chat_template_kwargs = { enable_thinking: false };
-        } else {
-          body.reasoning_effort = "none";
-        }
-      } else {
-        body.reasoning_effort = effort;
-      }
-    }
+    this.applyReasoningParams(body, baseUrl);
 
     const requestController = new AbortController();
     const onAbort = () => requestController.abort(request.signal?.reason);
@@ -668,9 +879,30 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       if (request.signal.aborted) requestController.abort(request.signal.reason);
       else request.signal.addEventListener("abort", onAbort, { once: true });
     }
-    const timeout = timeoutMs
-      ? setTimeout(() => requestController.abort(new Error("Provider timeout")), timeoutMs)
-      : undefined;
+    const limits = resolveWatchdogLimits(
+      timeoutMs,
+      this.options.idleTimeoutMs,
+      this.options.reasoningTimeoutMs,
+    );
+    const reasoningWatch =
+      this.effectiveReasoningEffort === "auto" || this.effectiveReasoningEffort === "off";
+    const watchdog = createWatchdog({
+      controller: requestController,
+      totalMs: limits.totalMs,
+      idleMs: limits.idleMs,
+      reasoningMs: reasoningWatch ? limits.reasoningMs : 0,
+    });
+    const watchdogFailure = (): ProviderError | null => {
+      const kind = watchdog.kind();
+      if (!kind) return null;
+      const limit =
+        kind === "idle"
+          ? limits.idleMs
+          : kind === "reasoning"
+            ? limits.reasoningMs
+            : (limits.totalMs ?? 0);
+      return this.watchdogError(kind, limit);
+    };
 
     try {
       const requestHeaders: Record<string, string> = {
@@ -681,6 +913,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       if (apiKey) requestHeaders.authorization = `Bearer ${apiKey}`;
 
       let response: Response;
+      watchdog.armIdle();
       try {
         response = await fetchImpl(url, {
           method: "POST",
@@ -690,6 +923,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         });
       } catch (error) {
         if (request.signal?.aborted) return { text: "", toolCalls: [], finishReason: "aborted" };
+        const watchdogError = watchdogFailure();
+        if (watchdogError) throw watchdogError;
         const raw = error instanceof Error ? error.message : "network error";
         const message = redactKey(raw, apiKey);
         throw new ProviderError(`Provider request failed: ${message}`, {
@@ -718,6 +953,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         );
       }
       if (!response.body) throw new ProviderError("Provider returned an empty stream.");
+      // Restart the idle window once the HTTP response is established.
+      watchdog.armIdle();
 
       const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
       const reader = response.body.getReader();
@@ -755,8 +992,12 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         const finish = typeof first?.finish_reason === "string" ? first.finish_reason : null;
         const toolCalls = finalizeToolCalls(toolAcc);
         if (!outText && toolCalls.length === 0 && finish === "length") {
+          const hasReasoning = outReasoning.trim().length > 0;
           throw new ProviderError(
-            "Model yanıtı düşünme aşamasında token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın.",
+            hasReasoning
+              ? "Model yanıtı düşünme aşamasında token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın."
+              : "Model yanıtı token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın.",
+            hasReasoning ? { code: "reasoning_only" } : {},
           );
         }
         if (outText) request.onTextDelta?.(outText);
@@ -774,9 +1015,12 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
+            watchdog.armIdle();
             raw += decoder.decode(value, { stream: true });
           }
           raw += decoder.decode();
+          const aborted = watchdogFailure();
+          if (aborted) throw aborted;
           return parseJsonResult(raw);
         }
 
@@ -784,6 +1028,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         let rawBody = "";
         let sawDataLine = false;
         let doneSeen = false;
+        let sawOutput = false;
 
         const consumeLine = (rawLine: string): boolean => {
           const line = rawLine.replace(/\r$/, "");
@@ -816,12 +1061,25 @@ export class OpenAICompatibleProvider implements PlannerProvider {
             const chunk = contentText(delta.content ?? first.text);
             if (chunk) {
               text += chunk;
+              sawOutput = true;
+              watchdog.clearReasoning();
               request.onTextDelta?.(chunk);
             }
             const rChunk = contentText(delta.reasoning_content ?? delta.reasoning);
-            if (rChunk) reasoning += rChunk;
-            if (delta.tool_calls) mergeToolCalls(toolAcc, delta.tool_calls);
-            if (delta.function_call) mergeLegacyFunctionCall(toolAcc, delta.function_call);
+            if (rChunk) {
+              reasoning += rChunk;
+              if (!sawOutput) watchdog.armReasoning();
+            }
+            if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+              mergeToolCalls(toolAcc, delta.tool_calls);
+              sawOutput = true;
+              watchdog.clearReasoning();
+            }
+            if (delta.function_call && typeof delta.function_call === "object") {
+              mergeLegacyFunctionCall(toolAcc, delta.function_call);
+              sawOutput = true;
+              watchdog.clearReasoning();
+            }
           }
           return false;
         };
@@ -829,6 +1087,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
+          watchdog.armIdle();
           const decoded = decoder.decode(value, { stream: true });
           rawBody += decoded;
           buffer += decoded;
@@ -836,10 +1095,16 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           while (newline >= 0) {
             const line = buffer.slice(0, newline);
             buffer = buffer.slice(newline + 1);
-            if (consumeLine(line)) return this.finishTurn(text, reasoning, toolAcc, finishReason);
+            if (consumeLine(line)) {
+              const aborted = watchdogFailure();
+              if (aborted) throw aborted;
+              return this.finishTurn(text, reasoning, toolAcc, finishReason);
+            }
             newline = buffer.indexOf("\n");
           }
         }
+        const abortedAfterLoop = watchdogFailure();
+        if (abortedAfterLoop) throw abortedAfterLoop;
         const tail = decoder.decode();
         rawBody += tail;
         buffer += tail;
@@ -851,6 +1116,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         return this.finishTurn(text, reasoning, toolAcc, finishReason);
       } catch (error) {
         if (request.signal?.aborted) return { text, toolCalls: finalizeToolCalls(toolAcc), finishReason: "aborted" };
+        const watchdogError = watchdogFailure();
+        if (watchdogError) throw watchdogError;
         if (error instanceof ProviderError) throw error;
         const raw = error instanceof Error ? error.message : "stream error";
         const message = redactKey(raw, apiKey);
@@ -858,10 +1125,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           ...(message === raw ? { cause: error } : {}),
         });
       } finally {
+        watchdog.dispose();
         reader.releaseLock();
       }
     } finally {
-      if (timeout) clearTimeout(timeout);
+      watchdog.dispose();
       request.signal?.removeEventListener("abort", onAbort);
     }
   }
@@ -877,8 +1145,12 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     const mergedReasoning = [reasoning, split.reasoning].filter(Boolean).join("\n\n");
     const toolCalls = finalizeToolCalls(toolAcc);
     if (!cleanText && toolCalls.length === 0 && finishReason === "length") {
+      const hasReasoning = mergedReasoning.trim().length > 0;
       throw new ProviderError(
-        "Model yanıtı düşünme aşamasında token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın.",
+        hasReasoning
+          ? "Model yanıtı düşünme aşamasında token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın."
+          : "Model yanıtı token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın.",
+        hasReasoning ? { code: "reasoning_only" } : {},
       );
     }
     return {
@@ -891,7 +1163,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
 
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
     let transportRetries = 0;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    let stallRetries = 0;
+    for (let attempt = 0; attempt < 12; attempt++) {
       let yielded = false;
       try {
         for await (const chunk of this.executeStream(prompt)) {
@@ -901,12 +1174,26 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         return;
       } catch (error) {
         if (yielded || prompt.signal?.aborted || !(error instanceof ProviderError)) throw error;
+        if (
+          (error.code === "reasoning_stall" ||
+            error.code === "stall" ||
+            error.code === "reasoning_only") &&
+          this.enableThinkingOffRecovery(this.options.baseUrl)
+        ) {
+          continue;
+        }
+        if ((error.code === "stall" || error.code === "reasoning_stall") && stallRetries < 1) {
+          stallRetries++;
+          await waitForRetry(350, prompt.signal);
+          continue;
+        }
         if (retryableTransportError(error, prompt.signal) && transportRetries < 1) {
           transportRetries++;
           await waitForRetry(350, prompt.signal);
           continue;
         }
         if (error.status === 400 || error.status === 422) {
+          if (this.adaptReasoningParamError(error)) continue;
           if (!this.useMaxCompletionTokens && MAX_TOKENS_PARAM_RE.test(error.message)) {
             this.useMaxCompletionTokens = true;
             continue;
@@ -927,7 +1214,10 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         throw error;
       }
     }
-    yield* this.executeStream(prompt);
+    throw new ProviderError(
+      "Sağlayıcı isteği birden çok uyarlama denemesinden sonra tamamlanamadı.",
+      { code: "stall" },
+    );
   }
 
   private async *executeStream(prompt: ProviderPrompt): AsyncIterable<string> {
@@ -954,31 +1244,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     if (maxTokens !== undefined) {
       body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
     }
-    if (!this.omitReasoning && this.effectiveReasoningEffort !== "auto") {
-      const effort = this.effectiveReasoningEffort;
-      if (isOpenRouterUrl(baseUrl)) {
-        body.reasoning = effort === "off" ? { enabled: false } : { effort };
-      } else if (isNvidiaNimUrl(baseUrl)) {
-        if (effort === "off") {
-          body.chat_template_kwargs = { enable_thinking: false };
-        } else {
-          body.chat_template_kwargs = { enable_thinking: true };
-          if (!this.omitReasoningEffortKeepTemplate) {
-            body.reasoning_effort = effort;
-          }
-        }
-      } else if (isGeminiOpenAIUrl(baseUrl)) {
-        body.reasoning_effort = effort === "off" ? "none" : effort;
-      } else if (effort === "off") {
-        if (this.useTemplateKwargsForOff) {
-          body.chat_template_kwargs = { enable_thinking: false };
-        } else {
-          body.reasoning_effort = "none";
-        }
-      } else {
-        body.reasoning_effort = effort;
-      }
-    }
+    this.applyReasoningParams(body, baseUrl);
 
     const requestController = new AbortController();
     const onAbort = () => requestController.abort(prompt.signal?.reason);
@@ -986,9 +1252,30 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       if (prompt.signal.aborted) requestController.abort(prompt.signal.reason);
       else prompt.signal.addEventListener("abort", onAbort, { once: true });
     }
-    const timeout = timeoutMs
-      ? setTimeout(() => requestController.abort(new Error("Provider timeout")), timeoutMs)
-      : undefined;
+    const limits = resolveWatchdogLimits(
+      timeoutMs,
+      this.options.idleTimeoutMs,
+      this.options.reasoningTimeoutMs,
+    );
+    const reasoningWatch =
+      this.effectiveReasoningEffort === "auto" || this.effectiveReasoningEffort === "off";
+    const watchdog = createWatchdog({
+      controller: requestController,
+      totalMs: limits.totalMs,
+      idleMs: limits.idleMs,
+      reasoningMs: reasoningWatch ? limits.reasoningMs : 0,
+    });
+    const watchdogFailure = (): ProviderError | null => {
+      const kind = watchdog.kind();
+      if (!kind) return null;
+      const limit =
+        kind === "idle"
+          ? limits.idleMs
+          : kind === "reasoning"
+            ? limits.reasoningMs
+            : (limits.totalMs ?? 0);
+      return this.watchdogError(kind, limit);
+    };
 
     try {
       const requestHeaders: Record<string, string> = {
@@ -999,6 +1286,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       if (apiKey) requestHeaders.authorization = `Bearer ${apiKey}`;
 
       let response: Response;
+      watchdog.armIdle();
       try {
         response = await fetchImpl(url, {
           method: "POST",
@@ -1008,6 +1296,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         });
       } catch (error) {
         if (prompt.signal?.aborted) return;
+        const watchdogError = watchdogFailure();
+        if (watchdogError) throw watchdogError;
         const raw = error instanceof Error ? error.message : "network error";
         const message = redactKey(raw, apiKey);
         // Keep the original error as a cause only when it carries no secret.
@@ -1042,6 +1332,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       if (!response.body) {
         throw new ProviderError("Provider returned an empty stream.");
       }
+      watchdog.armIdle();
 
       const parseJsonBody = (raw: string): string => {
         const trimmed = raw.trim();
@@ -1058,12 +1349,34 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           throw new ProviderError(redactKey(`Provider error: ${errorText}`, apiKey));
         }
         const text = extractText(payload);
-        if (!text) throw new ProviderError("Provider returned an empty response.");
+        if (!text) {
+          if (extractReasoningText(payload).trim()) {
+            throw new ProviderError(
+              "Model yalnızca düşünme üretti ve yanıt vermedi; düşünme ayarını Kapat yapın veya farklı bir model seçin.",
+              { code: "reasoning_only" },
+            );
+          }
+          throw new ProviderError("Provider returned an empty response.");
+        }
         return text;
       };
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
+
+      let sawText = false;
+      let sawReasoning = false;
+      let sawOutput = false;
+
+      const finishStreamCheck = (): void => {
+        const watchdogError = watchdogFailure();
+        if (watchdogError) throw watchdogError;
+      };
+      const reasoningOnlyError = (): ProviderError =>
+        new ProviderError(
+          "Model yalnızca düşünme üretti ve yanıt vermedi; düşünme ayarını Kapat yapın veya farklı bir model seçin.",
+          { code: "reasoning_only" },
+        );
 
       try {
         // A provider that ignores `stream: true` answers with a single JSON
@@ -1074,9 +1387,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
+            watchdog.armIdle();
             raw += decoder.decode(value, { stream: true });
           }
           raw += decoder.decode();
+          finishStreamCheck();
           yield parseJsonBody(raw);
           return;
         }
@@ -1086,7 +1401,9 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         let sawDataLine = false;
         let doneSeen = false;
 
-        const parseLine = (rawLine: string): { text?: string; done?: boolean; error?: string } => {
+        const parseLine = (
+          rawLine: string,
+        ): { text?: string; reasoning?: string; done?: boolean; error?: string } => {
           const line = rawLine.replace(/\r$/, "");
           if (!line.startsWith("data:")) return {};
           const data = line.slice(5).trim();
@@ -1096,15 +1413,41 @@ export class OpenAICompatibleProvider implements PlannerProvider {
             const payload: unknown = JSON.parse(data);
             const errorText = extractError(payload);
             if (errorText !== null) return { error: errorText };
-            return { text: extractText(payload) };
+            return { text: extractText(payload), reasoning: extractReasoningText(payload) };
           } catch {
             return {};
           }
         };
 
+        const handleParsed = (parsed: {
+          text?: string;
+          reasoning?: string;
+          done?: boolean;
+          error?: string;
+        }): boolean => {
+          if (parsed.error) {
+            throw new ProviderError(redactKey(`Provider error: ${parsed.error}`, apiKey));
+          }
+          if (parsed.text) {
+            sawText = true;
+            sawOutput = true;
+            watchdog.clearReasoning();
+          }
+          if (parsed.reasoning && !sawOutput) {
+            sawReasoning = true;
+            watchdog.armReasoning();
+          }
+          if (parsed.done) {
+            doneSeen = true;
+            return true;
+          }
+          return false;
+        };
+
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
+          watchdog.armIdle();
           const decoded = decoder.decode(value, { stream: true });
           rawBody += decoded;
           buffer += decoded;
@@ -1114,29 +1457,27 @@ export class OpenAICompatibleProvider implements PlannerProvider {
             buffer = buffer.slice(newline + 1);
             if (line.startsWith("data:")) sawDataLine = true;
             const parsed = parseLine(line);
-            if (parsed.error) {
-              throw new ProviderError(redactKey(`Provider error: ${parsed.error}`, apiKey));
-            }
-            if (parsed.done) {
-              doneSeen = true;
+            const ended = handleParsed(parsed);
+            if (parsed.text) yield parsed.text;
+            if (ended) {
+              finishStreamCheck();
+              if (!sawText && sawReasoning) throw reasoningOnlyError();
               return;
             }
-            if (parsed.text) yield parsed.text;
             newline = buffer.indexOf("\n");
           }
         }
+        finishStreamCheck();
         const tail = decoder.decode();
         rawBody += tail;
         buffer += tail;
         if (buffer.trim()) {
           if (buffer.startsWith("data:")) sawDataLine = true;
           const parsed = parseLine(buffer);
-          if (parsed.error) {
-            throw new ProviderError(redactKey(`Provider error: ${parsed.error}`, apiKey));
-          }
-          if (parsed.done) doneSeen = true;
-          else if (parsed.text) yield parsed.text;
+          handleParsed(parsed);
+          if (parsed.text) yield parsed.text;
         }
+        if (!sawText && sawReasoning) throw reasoningOnlyError();
         if (doneSeen) return;
         if (!sawDataLine) {
           if (rawBody.trim()) {
@@ -1147,6 +1488,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         }
       } catch (error) {
         if (prompt.signal?.aborted) return;
+        const watchdogError = watchdogFailure();
+        if (watchdogError) throw watchdogError;
         if (error instanceof ProviderError) throw error;
         const raw = error instanceof Error ? error.message : "stream error";
         const message = redactKey(raw, apiKey);
@@ -1154,10 +1497,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           ...(message === raw ? { cause: error } : {}),
         });
       } finally {
+        watchdog.dispose();
         reader.releaseLock();
       }
     } finally {
-      if (timeout) clearTimeout(timeout);
+      watchdog.dispose();
       prompt.signal?.removeEventListener("abort", onAbort);
     }
   }

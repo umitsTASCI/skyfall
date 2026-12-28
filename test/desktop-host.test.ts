@@ -1921,6 +1921,11 @@ test("host: voice modes fail closed, provider STT is unavailable and config chan
     host.setVoiceHotkeyStatus(false, "Kısayol kaydedilemedi.");
     assert.equal(host.getState().voice.hotkeyRegistered, false);
     assert.equal(host.getState().voice.hotkeyError, "Kısayol kaydedilemedi.");
+    host.setVoiceMicHotkeyStatus(true);
+    assert.equal(host.getState().voice.micHotkeyRegistered, true);
+    host.setVoiceMicHotkeyStatus(false, "Mikrofon kısayolu kaydedilemedi.");
+    assert.equal(host.getState().voice.micHotkeyRegistered, false);
+    assert.equal(host.getState().voice.micHotkeyError, "Mikrofon kısayolu kaydedilemedi.");
 
     // Local STT works; the transcript reaches run(), which rejects without consent.
     assert.deepEqual(host.startListening("button"), { ok: true });
@@ -2552,6 +2557,88 @@ test("host: live voice drops Whisper noise/hallucination captions instead of run
     await waitFor(() => host.getState().voice.live.phase === "listening");
   } finally {
     host.dispose();
+  }
+});
+
+test("host: global mic toggle starts listening when idle, toggles mute in live and stops one-shot listening", async () => {
+  // Live path: toggle opens a session, then mutes/unmutes without closing it.
+  {
+    const sink = liveEmitSink();
+    const capture = fakeLiveCapture();
+    const whisper = fakeLiveWhisper({ installed: true, texts: [] });
+    const tts = fakeLiveTts({ hold: false });
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: null,
+      emit: sink.emit,
+      providerFactory: scriptedFactory('{"action":"done","message":"Tamam"}\n'),
+      voice: {
+        createTts: () => tts.engine,
+        createCapture: () => capture.controller,
+        createWhisper: (options) => {
+          whisper.attach(options);
+          return whisper.service;
+        },
+      },
+    });
+    try {
+      configureLiveHost(host);
+      assert.deepEqual(host.toggleMicrophone("hotkey"), { ok: true });
+      await waitFor(() => capture.starts.length === 1);
+      host.handleVoiceCaptureEvent({ type: "started" });
+      await waitFor(() => host.getState().voice.live.phase === "listening");
+      assert.deepEqual(host.toggleMicrophone("hotkey"), { ok: true });
+      assert.equal(host.getState().voice.live.active, true);
+      assert.equal(host.getState().voice.live.muted, true);
+      assert.deepEqual(capture.mutes, [true]);
+      assert.deepEqual(host.toggleMicrophone("hotkey"), { ok: true });
+      assert.equal(host.getState().voice.live.muted, false);
+      assert.deepEqual(capture.mutes, [true, false]);
+      host.stopListening();
+      assert.equal(host.getState().voice.live.active, false);
+
+      host.updateConfig({ voice: { liveMode: false, stt: "off" } });
+      const off = host.toggleMicrophone("hotkey");
+      assert.equal(off.ok, false);
+      assert.equal(off.ok === false && off.code, "stt_off");
+    } finally {
+      host.dispose();
+    }
+  }
+
+  // One-shot legacy path: the same shortcut stops an active listen.
+  {
+    let stopCalls = 0;
+    const stt: SttEngine = {
+      backend: "fake-stt",
+      listen: () =>
+        new Promise(() => {
+          // Stays pending until the engine is stopped or disposed.
+        }),
+      async stop() {
+        stopCalls++;
+      },
+      dispose() {
+        // No native resources in the fake.
+      },
+    };
+    const host = new AgentHost({
+      configPath: testConfigPath(),
+      helper: null,
+      emit: () => {},
+      providerFactory: scriptedFactory('{"action":"done","message":"Tamam"}\n'),
+      voice: { createStt: () => stt },
+    });
+    try {
+      host.updateConfig({ voice: { liveMode: false, stt: "local_whisper" } });
+      assert.deepEqual(host.toggleMicrophone("hotkey"), { ok: true });
+      assert.equal(host.getState().voice.listening, true);
+      assert.deepEqual(host.toggleMicrophone("hotkey"), { ok: true });
+      assert.equal(host.getState().voice.listening, false);
+      assert.equal(stopCalls, 1);
+    } finally {
+      host.dispose();
+    }
   }
 });
 

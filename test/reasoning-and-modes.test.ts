@@ -11,7 +11,8 @@ import {
 } from "../src/config/schema.ts";
 import { loadConfig } from "../src/config/store.ts";
 import { AnthropicProvider } from "../src/providers/anthropic.ts";
-import { OpenAICompatibleProvider } from "../src/providers/openai-compatible.ts";
+import { OpenAICompatibleProvider, resolveWatchdogLimits } from "../src/providers/openai-compatible.ts";
+import { ProviderError } from "../src/providers/types.ts";
 import { describeReasoningSupport } from "../src/providers/reasoning.ts";
 import {
   REASONING_EFFORTS as UI_REASONING_EFFORTS,
@@ -31,6 +32,97 @@ function httpError(status: number, message: string): Response {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+function sseData(payload: Record<string, unknown>): string {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+interface ScriptedSseApi {
+  send: (chunk: string, delayMs?: number) => void;
+  tick: (chunk: string, everyMs: number) => void;
+  close: () => void;
+}
+
+// SSE response whose body is tied to the request AbortSignal like a real
+// fetch response, so watchdog aborts reject a pending reader.read().
+function scriptedSse(
+  signal: AbortSignal | null | undefined,
+  script: (api: ScriptedSseApi) => void,
+): Response {
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  const intervals: Array<ReturnType<typeof setInterval>> = [];
+  const cleanup = (): void => {
+    timers.forEach((timer) => clearTimeout(timer));
+    intervals.forEach((interval) => clearInterval(interval));
+    timers.length = 0;
+    intervals.length = 0;
+  };
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder();
+        let closed = false;
+        let abortRef: (() => void) | null = null;
+        const abort = (): void => {
+          cleanup();
+          try {
+            controller.error(new DOMException("Aborted", "AbortError"));
+          } catch {
+            // Stream already closed.
+          }
+        };
+        const send = (chunk: string): void => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(chunk));
+          } catch {
+            closed = true;
+          }
+        };
+        const close = (): void => {
+          if (closed) return;
+          closed = true;
+          cleanup();
+          if (abortRef) signal?.removeEventListener("abort", abortRef);
+          try {
+            controller.close();
+          } catch {
+            // Stream already errored.
+          }
+        };
+        abortRef = abort;
+        if (signal?.aborted) {
+          abort();
+          return;
+        }
+        signal?.addEventListener("abort", abort, { once: true });
+        script({
+          send: (chunk, delayMs = 0) => {
+            if (delayMs > 0) timers.push(setTimeout(() => send(chunk), delayMs));
+            else send(chunk);
+          },
+          tick: (chunk, everyMs) => {
+            intervals.push(setInterval(() => send(chunk), everyMs));
+          },
+          close,
+        });
+      },
+      cancel() {
+        cleanup();
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function jsonReply(content: string, extra: Record<string, unknown> = {}): Response {
+  return new Response(
+    JSON.stringify({
+      choices: [{ message: { content, ...extra }, finish_reason: "stop" }],
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
 }
 
 test("schema & legacy migration support all 7 reasoning effort levels", () => {
@@ -355,4 +447,358 @@ test("AgentHost supports setMode and custom provider reasoningEffort persistence
     await host.dispose();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("resolveWatchdogLimits defaults idle and reasoning deadlines to min(20s, timeoutMs)", () => {
+  assert.deepEqual(resolveWatchdogLimits(undefined, undefined, undefined), {
+    totalMs: undefined,
+    idleMs: 20_000,
+    reasoningMs: 20_000,
+  });
+  assert.deepEqual(resolveWatchdogLimits(90_000, undefined, undefined), {
+    totalMs: 90_000,
+    idleMs: 20_000,
+    reasoningMs: 20_000,
+  });
+  assert.deepEqual(resolveWatchdogLimits(5_000, undefined, undefined), {
+    totalMs: 5_000,
+    idleMs: 5_000,
+    reasoningMs: 5_000,
+  });
+  assert.deepEqual(resolveWatchdogLimits(5_000, 120, 80), {
+    totalMs: 5_000,
+    idleMs: 120,
+    reasoningMs: 80,
+  });
+  assert.deepEqual(resolveWatchdogLimits(0, -5, 0), {
+    totalMs: undefined,
+    idleMs: 0,
+    reasoningMs: 0,
+  });
+});
+
+test("NVIDIA NIM auto defaults thinking off and drops the template kwarg when the server rejects it", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const provider = new OpenAICompatibleProvider({
+    id: "nvidia",
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    reasoningEffort: "auto",
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      bodies.push(body);
+      if (bodies.length === 1) {
+        return httpError(400, "chat_template_kwargs is not supported for this model");
+      }
+      return sseJsonResponse({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+    },
+  });
+  const first = await provider.turn({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(first.text, "ok");
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[0]?.chat_template_kwargs, { enable_thinking: false });
+  assert.equal(bodies[0]?.reasoning_effort, undefined);
+  assert.equal(bodies[1]?.chat_template_kwargs, undefined);
+  assert.equal(bodies[1]?.reasoning_effort, undefined);
+
+  const second = await provider.turn({ messages: [{ role: "user", content: "again" }] });
+  assert.equal(second.text, "ok");
+  assert.equal(bodies.length, 3);
+  assert.equal(bodies[2]?.chat_template_kwargs, undefined);
+  assert.equal(bodies[2]?.reasoning_effort, undefined);
+});
+
+test("turn() retries once with thinking disabled when auto returns only reasoning", { timeout: 5000 }, async () => {
+  // 1. Non-stream JSON hit max_tokens while thinking; the retry disables thinking.
+  const jsonBodies: Array<Record<string, unknown>> = [];
+  const jsonProvider = new OpenAICompatibleProvider({
+    id: "custom-reasoner",
+    baseUrl: "https://example.test/v1",
+    model: "thinker",
+    reasoningEffort: "auto",
+    fetchImpl: async (_input, init) => {
+      jsonBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (jsonBodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              { message: { content: "", reasoning_content: "thinking hard" }, finish_reason: "length" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return jsonReply("done");
+    },
+  });
+  const jsonResult = await jsonProvider.turn({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(jsonResult.text, "done");
+  assert.equal(jsonBodies.length, 2);
+  assert.equal(jsonBodies[0]?.reasoning_effort, undefined);
+  assert.equal(jsonBodies[0]?.chat_template_kwargs, undefined);
+  assert.equal(jsonBodies[1]?.reasoning_effort, "none");
+
+  // 2. SSE stream that only emits reasoning then [DONE] is retried as well.
+  const sseBodies: Array<Record<string, unknown>> = [];
+  const sseProvider = new OpenAICompatibleProvider({
+    id: "custom-reasoner",
+    baseUrl: "https://example.test/v1",
+    model: "thinker",
+    reasoningEffort: "auto",
+    fetchImpl: async (_input, init) => {
+      sseBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (sseBodies.length === 1) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const encoder = new TextEncoder();
+              controller.enqueue(
+                encoder.encode(
+                  sseData({ choices: [{ delta: { reasoning_content: "hmm" } }] }) +
+                    "data: [DONE]\n\n",
+                ),
+              );
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            const encoder = new TextEncoder();
+            controller.enqueue(
+              encoder.encode(sseData({ choices: [{ delta: { content: "sse ok" } }] }) + "data: [DONE]\n\n"),
+            );
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const sseResult = await sseProvider.turn({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(sseResult.text, "sse ok");
+  assert.equal(sseBodies.length, 2);
+  assert.equal(sseBodies[0]?.reasoning_effort, undefined);
+  assert.equal(sseBodies[1]?.reasoning_effort, "none");
+
+  // 3. Two reasoning-only length cutoffs surface a typed reasoning_only error.
+  const stuckBodies: Array<Record<string, unknown>> = [];
+  const stuckProvider = new OpenAICompatibleProvider({
+    id: "custom-reasoner",
+    baseUrl: "https://example.test/v1",
+    model: "thinker",
+    reasoningEffort: "auto",
+    fetchImpl: async (_input, init) => {
+      stuckBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "", reasoning_content: "still thinking" }, finish_reason: "length" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  await assert.rejects(
+    () => stuckProvider.turn({ messages: [{ role: "user", content: "hi" }] }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError);
+      assert.equal(error.code, "reasoning_only");
+      assert.equal(error.transport, false);
+      assert.match(error.message, /düşünme/);
+      return true;
+    },
+  );
+  assert.equal(stuckBodies.length, 2);
+  assert.equal(stuckBodies[1]?.reasoning_effort, "none");
+});
+
+test("reasoning watchdog aborts a continuously-thinking auto stream before idle and recovers", { timeout: 5000 }, async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const provider = new OpenAICompatibleProvider({
+    id: "custom-reasoner",
+    baseUrl: "https://example.test/v1",
+    model: "thinker",
+    reasoningEffort: "auto",
+    idleTimeoutMs: 800,
+    reasoningTimeoutMs: 50,
+    fetchImpl: async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (bodies.length === 1) {
+        return scriptedSse(init?.signal, ({ tick }) => {
+          tick(sseData({ choices: [{ delta: { reasoning_content: "thinking " } }] }), 15);
+        });
+      }
+      return scriptedSse(init?.signal, ({ send, close }) => {
+        send(sseData({ choices: [{ delta: { content: "ok" } }] }) + "data: [DONE]\n\n");
+        close();
+      });
+    },
+  });
+  const startedAt = Date.now();
+  const result = await provider.turn({ messages: [{ role: "user", content: "hi" }] });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(result.text, "ok");
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0]?.reasoning_effort, undefined);
+  assert.equal(bodies[1]?.reasoning_effort, "none");
+  assert.ok(elapsed < 750, `expected reasoning stall before the 800ms idle deadline, took ${elapsed}ms`);
+});
+
+test("idle watchdog turns silent streams into fast non-transport stall errors", { timeout: 8000 }, async () => {
+  // 1. Explicit reasoning effort: no thinking-off recovery, one stall retry, then typed error.
+  const silentBodies: Array<Record<string, unknown>> = [];
+  const silentProvider = new OpenAICompatibleProvider({
+    id: "custom",
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    reasoningEffort: "high",
+    idleTimeoutMs: 40,
+    reasoningTimeoutMs: 40,
+    fetchImpl: async (_input, init) => {
+      silentBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return scriptedSse(init?.signal, () => {
+        // Headers arrive, then the upstream sends nothing.
+      });
+    },
+  });
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => silentProvider.turn({ messages: [{ role: "user", content: "hi" }] }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError);
+      assert.equal(error.code, "stall");
+      assert.equal(error.transport, false);
+      assert.equal(error.status, undefined);
+      return true;
+    },
+  );
+  const elapsed = Date.now() - startedAt;
+  assert.equal(silentBodies.length, 2);
+  assert.equal(silentBodies[0]?.reasoning_effort, "high");
+  assert.equal(silentBodies[1]?.reasoning_effort, "high");
+  assert.ok(elapsed >= 300 && elapsed < 2000, `stall surfaced in ${elapsed}ms`);
+
+  // 2. Auto: recovery switches thinking off, then the stall retry, then a clear error.
+  const autoBodies: Array<Record<string, unknown>> = [];
+  const autoProvider = new OpenAICompatibleProvider({
+    id: "custom",
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    reasoningEffort: "auto",
+    idleTimeoutMs: 40,
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      autoBodies.push(body);
+      // First turn: response headers, no stream body. Second turn: fetch hangs.
+      if (autoBodies.length === 1) return scriptedSse(init?.signal, () => {});
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    },
+  });
+  await assert.rejects(
+    () => autoProvider.turn({ messages: [{ role: "user", content: "hi" }] }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderError);
+      assert.equal(error.code, "stall");
+      assert.equal(error.transport, false);
+      return true;
+    },
+  );
+  assert.equal(autoBodies.length, 3);
+  assert.equal(autoBodies[0]?.reasoning_effort, undefined);
+  assert.equal(autoBodies[1]?.reasoning_effort, "none");
+  assert.equal(autoBodies[2]?.reasoning_effort, "none");
+});
+
+test("stream() recovers from reasoning-only JSON/SSE and reasoning stalls when auto", { timeout: 8000 }, async () => {
+  // 1. SSE reasoning-only end recovers with thinking off.
+  const sseBodies: Array<Record<string, unknown>> = [];
+  const sseProvider = new OpenAICompatibleProvider({
+    id: "custom",
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    reasoningEffort: "auto",
+    fetchImpl: async (_input, init) => {
+      sseBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (sseBodies.length === 1) {
+        return scriptedSse(init?.signal, ({ send, close }) => {
+          send(sseData({ choices: [{ delta: { reasoning_content: "hmm" } }] }) + "data: [DONE]\n\n");
+          close();
+        });
+      }
+      return scriptedSse(init?.signal, ({ send, close }) => {
+        send(sseData({ choices: [{ delta: { content: "ok" } }] }) + "data: [DONE]\n\n");
+        close();
+      });
+    },
+  });
+  let sseText = "";
+  for await (const chunk of sseProvider.stream({ system: "s", user: "u" })) sseText += chunk;
+  assert.equal(sseText, "ok");
+  assert.equal(sseBodies.length, 2);
+  assert.equal(sseBodies[1]?.reasoning_effort, "none");
+
+  // 2. Non-SSE JSON reasoning-only response recovers too.
+  const jsonBodies: Array<Record<string, unknown>> = [];
+  const jsonProvider = new OpenAICompatibleProvider({
+    id: "custom",
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    reasoningEffort: "auto",
+    fetchImpl: async (_input, init) => {
+      jsonBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (jsonBodies.length === 1) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "", reasoning_content: "thinking" } }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return jsonReply("json ok");
+    },
+  });
+  let jsonText = "";
+  for await (const chunk of jsonProvider.stream({ system: "s", user: "u" })) jsonText += chunk;
+  assert.equal(jsonText, "json ok");
+  assert.equal(jsonBodies.length, 2);
+  assert.equal(jsonBodies[1]?.reasoning_effort, "none");
+
+  // 3. A reasoning-only stream that never answers is aborted by the reasoning
+  // watchdog even while bytes keep arriving, then recovered.
+  const stallBodies: Array<Record<string, unknown>> = [];
+  const stallProvider = new OpenAICompatibleProvider({
+    id: "custom",
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    reasoningEffort: "auto",
+    idleTimeoutMs: 800,
+    reasoningTimeoutMs: 50,
+    fetchImpl: async (_input, init) => {
+      stallBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      if (stallBodies.length === 1) {
+        return scriptedSse(init?.signal, ({ tick }) => {
+          tick(sseData({ choices: [{ delta: { reasoning_content: "thinking " } }] }), 15);
+        });
+      }
+      return scriptedSse(init?.signal, ({ send, close }) => {
+        send(sseData({ choices: [{ delta: { content: "recovered" } }] }) + "data: [DONE]\n\n");
+        close();
+      });
+    },
+  });
+  const startedAt = Date.now();
+  let stallText = "";
+  for await (const chunk of stallProvider.stream({ system: "s", user: "u" })) stallText += chunk;
+  const elapsed = Date.now() - startedAt;
+  assert.equal(stallText, "recovered");
+  assert.equal(stallBodies.length, 2);
+  assert.equal(stallBodies[1]?.reasoning_effort, "none");
+  assert.ok(elapsed < 750, `expected reasoning stall before the 800ms idle deadline, took ${elapsed}ms`);
 });

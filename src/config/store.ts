@@ -117,7 +117,7 @@ function normalizeRawConfig(raw: unknown): unknown {
           local: false,
           vision: false,
           consentToSendFrames: false,
-          maxTokens: 1024,
+          maxTokens: 4096,
           temperature: 0.2,
           reasoningEffort: "auto",
         };

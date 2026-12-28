@@ -263,3 +263,33 @@ test("Esc dismiss and Ctrl+Shift+Space summon never trigger microphone listening
   assert.match(panelSrc, /dismissFromScreen/);
   assert.match(rendererSrc, /dismissFromScreen/);
 });
+
+test("global microphone shortcut registers its own callback and stays outside the summon block", () => {
+  const mainSrc = readFileSync(join(ROOT, "src", "desktop", "main.ts"), "utf8");
+  const summonBlock = mainSrc.slice(
+    mainSrc.indexOf("function applyVoiceHotkey("),
+    mainSrc.indexOf("function dismissFromScreen("),
+  );
+  assert.doesNotMatch(summonBlock, /micHotkey|toggleMicrophone/);
+
+  const micBlock = mainSrc.slice(
+    mainSrc.indexOf("function applyMicHotkey("),
+    mainSrc.indexOf("function hideMainWindow("),
+  );
+  assert.match(micBlock, /globalShortcut\.register\(desired, \(\) => \{\s*toggleMicrophoneFromHotkey\(\);/);
+  assert.match(micBlock, /setVoiceMicHotkeyStatus\(registered, finalError\)/);
+  assert.doesNotMatch(micBlock, /summonSkyfallFromHotkey|startListening|stopListening/);
+
+  const toggleBlock = mainSrc.slice(
+    mainSrc.indexOf("function toggleMicrophoneFromHotkey("),
+    mainSrc.indexOf("function applyMicHotkey("),
+  );
+  assert.match(toggleBlock, /host\?\.toggleMicrophone\("hotkey"\)/);
+
+  const emitBlock = mainSrc.slice(
+    mainSrc.indexOf("function emitToRenderer("),
+    mainSrc.indexOf("function openSettingsInMain("),
+  );
+  assert.match(emitBlock, /applyVoiceHotkey\(state\)/);
+  assert.match(emitBlock, /applyMicHotkey\(state\)/);
+});

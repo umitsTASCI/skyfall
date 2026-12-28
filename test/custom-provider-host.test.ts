@@ -211,7 +211,7 @@ test("custom provider: add with base URL + key, probe, and run against a real lo
       local: true,
       vision: true,
       consentToSendFrames: false,
-      maxTokens: 1024,
+      maxTokens: 4096,
       temperature: 0.2,
       reasoningEffort: "auto",
     });
