@@ -578,6 +578,7 @@ export class WhisperServer {
         String(port),
         "-l",
         "auto",
+        "-sns",
         "-t",
         String(threads),
       ],

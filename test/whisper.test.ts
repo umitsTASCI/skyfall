@@ -251,7 +251,9 @@ test("whisper: WhisperService installs from verified archives and starts a loopb
   const dirs = testDir("service-data");
   const progress: WhisperProgressLike[] = [];
   let child: FakeChild | null = null;
-  const spawnImpl: WhisperSpawn = () => {
+  let spawnArgs: string[] = [];
+  const spawnImpl: WhisperSpawn = (_command, args) => {
+    spawnArgs = args;
     child = makeFakeChild();
     queueMicrotask(() => {
       child?.stdout.emit("data", Buffer.from("listening"));
@@ -318,6 +320,9 @@ test("whisper: WhisperService installs from verified archives and starts a loopb
     assert.equal(ready.ready, true);
     assert.equal(ready.phase, "ready");
     assert.equal(child?.kills ?? 0, 0);
+    // Non-speech tokens are suppressed at the decoder level as well.
+    assert.ok(spawnArgs.includes("-sns"));
+    assert.deepEqual(spawnArgs.slice(spawnArgs.indexOf("-l"), spawnArgs.indexOf("-l") + 2), ["-l", "auto"]);
 
     const result = await service.transcribe(Buffer.alloc(64, 1), { language: "tr-TR" });
     assert.equal(result.text, "Merhaba dünya");

@@ -367,7 +367,8 @@ test("capability probe reports network failures and bounded timeouts", async () 
   assert.equal(network.authOk, null);
   assert.equal(network.blocked, false);
   assert.ok(network.errors[0]?.includes("fetch failed"));
-  assert.equal(offline.calls.length, 2);
+  // /models + text probe, plus one transient-transport retry inside the adapter.
+  assert.equal(offline.calls.length, 3);
 
   const hanging = fakeFetch(
     (_url, init) =>

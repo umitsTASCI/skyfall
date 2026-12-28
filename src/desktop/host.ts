@@ -25,7 +25,12 @@ import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { SafetyGate, type SafetyDecision } from "../core/safety.ts";
 import type { ActionKind } from "../protocol/actions.ts";
-import { AgentSession, type ActionRecord, type CaptureFrameRequest } from "../core/session.ts";
+import {
+  AgentSession,
+  type ActionRecord,
+  type CaptureFrameRequest,
+  type SessionStatus,
+} from "../core/session.ts";
 import {
   buildMemoryPromptContext,
   extractPreference,
@@ -97,7 +102,12 @@ import {
 } from "../perception/worker.ts";
 import { createOcrSource } from "../vision/ocr-source.ts";
 import { createOcrEngine, type OcrEngine } from "../vision/ocr.ts";
-import { VoiceError, extractWakeCommand, normalizeSpeechText } from "../voice/common.ts";
+import {
+  VoiceError,
+  cleanTranscriptText,
+  extractWakeCommand,
+  normalizeSpeechText,
+} from "../voice/common.ts";
 import {
   SystemAudioDucker,
   defaultDuckSnapshot,
@@ -382,6 +392,51 @@ function matchingMemoryIndexes(items: readonly string[], needleLower: string): n
     if (value.includes(needleLower) || needleLower.includes(value)) matches.push(index);
   });
   return matches;
+}
+
+// Turns a non-done session outcome into a short, user-facing Turkish message
+// that can be shown and spoken; technical details stay on the finished event.
+function describeRunFailure(
+  status: Exclude<SessionStatus, "done" | "aborted"> | "failed",
+  error?: string,
+  message?: string,
+): string {
+  if (status === "blocked") {
+    return "Eylem güvenlik politikası tarafından engellendi veya onaylanmadı.";
+  }
+  if (status === "max_steps") return "Adım sınırına ulaşıldı; görev tamamlanamadı.";
+  const raw = (error ?? message ?? "").trim();
+  if (status === "incomplete") {
+    if (!raw || /turn limit|step limit|action limit/i.test(raw)) {
+      return "Tur sınırına ulaşıldı; görev tamamlanamadı.";
+    }
+    if (/without done|empty|stream ended/i.test(raw)) {
+      return "Sağlayıcı yanıtı yarıda kaldı; görev tamamlanamadı.";
+    }
+    return raw.length > 220 ? `${raw.slice(0, 217)}…` : raw;
+  }
+  if (!raw) return "Görev başarısız oldu.";
+  const codeMatch = /HTTP\s*(\d{3})/i.exec(raw);
+  const code = codeMatch ? Number(codeMatch[1]) : undefined;
+  if (code === 401 || code === 403) {
+    return `Sağlayıcı API anahtarını reddetti (HTTP ${code}). Ayarlar → Sağlayıcılar'dan anahtarı kontrol edin.`;
+  }
+  if (code === 402) return "Sağlayıcı kredisi yetersiz (HTTP 402). Sağlayıcı hesabınızı kontrol edin.";
+  if (code === 429) return "Sağlayıcı istek sınırına takıldı (HTTP 429). Biraz sonra tekrar deneyin.";
+  if (code === 503) {
+    if (/content safety screening/i.test(raw)) {
+      return "Sağlayıcı ekran görüntüsünü şu anda kabul etmiyor ve görev tamamlanamadı. Görsel bir model seçin veya biraz sonra tekrar deneyin.";
+    }
+    return "Sağlayıcı şu anda yanıt vermiyor (HTTP 503). Biraz sonra tekrar deneyin.";
+  }
+  if (code !== undefined && code >= 500) {
+    return `Sağlayıcı sunucu hatası verdi (HTTP ${code}). Biraz sonra tekrar deneyin.`;
+  }
+  if (code !== undefined) return `Sağlayıcı isteği reddetti (HTTP ${code}).`;
+  if (/fetch failed|network|socket|ECONN|ENOTFOUND|ETIMEDOUT|timeout|zaman aşım/i.test(raw)) {
+    return "Sağlayıcıya ulaşılamadı (ağ hatası). İnternet bağlantınızı kontrol edip tekrar deneyin.";
+  }
+  return raw.length > 220 ? `${raw.slice(0, 217)}…` : raw;
 }
 
 function normalizeProviderId(raw: string): string {
@@ -1364,6 +1419,25 @@ export class AgentHost {
     if (!clean || this.runSaidTexts.has(clean)) return;
     this.runSaidTexts.add(clean);
     this.recordMemory("assistant", clean);
+  }
+
+  // Failed, blocked or incomplete runs used to end silently; surface them in
+  // the live reply rail, speak them when replies are spoken, and keep them in
+  // memory so a follow-up turn knows what happened.
+  private announceRunFailure(text: string): void {
+    if (this.disposed) return;
+    const clean = normalizeSpeechText(text, 400);
+    if (!clean) return;
+    if (!this.runSaidTexts.has(clean)) {
+      this.runSaidTexts.add(clean);
+      this.recordMemory("assistant", clean);
+    }
+    this.emitAgent({
+      type: "voice",
+      event: { kind: "reply", text: clean },
+      at: this.now(),
+    });
+    this.speakAutomatically(clean);
   }
 
   // Gemini Live can use a dedicated voice key from the vault or the Google
@@ -2614,15 +2688,20 @@ export class AgentHost {
           ...(result.error === undefined ? {} : { error: result.error }),
           at,
         });
-        if (result.status === "done" && result.message !== undefined) {
-          this.accountAssistantReply(result.message);
-          this.speakAutomatically(result.message);
+        if (result.status === "done") {
+          if (result.message !== undefined) {
+            this.accountAssistantReply(result.message);
+            this.speakAutomatically(result.message);
+          }
+        } else if (result.status !== "aborted") {
+          this.announceRunFailure(
+            describeRunFailure(result.status, result.error, result.message),
+          );
         }
       })
       .catch((error: unknown) => {
         const at = this.now();
         const message = error instanceof Error ? error.message : "Session failed.";
-        this.recordMemory("assistant", `Hata: ${message}`);
         this.lastFinished = {
           status: "failed",
           executed: 0,
@@ -2638,6 +2717,7 @@ export class AgentHost {
           error: message,
           at,
         });
+        this.announceRunFailure(describeRunFailure("failed", message));
       })
       .finally(() => {
         perception?.stop();
@@ -6141,7 +6221,7 @@ export class AgentHost {
       if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
       if (this.voiceMuted) return;
       if (this.livePhase !== "hearing" && this.livePhase !== "listening") return;
-      const text = normalizeSpeechText(result.text, 400);
+      const text = cleanTranscriptText(result.text, 400);
       if (!text) return;
       this.livePartial = text;
       this.emitAgent({ type: "voice", event: { kind: "partial", text }, at: this.now() });
@@ -6197,7 +6277,7 @@ export class AgentHost {
           language: voice.language,
           signal: abort.signal,
         });
-        text = normalizeSpeechText(result.text, 1000);
+        text = cleanTranscriptText(result.text, 1000);
       } finally {
         clearTimeout(timeout);
         this.liveFinalAborts.delete(abort);
@@ -6309,7 +6389,7 @@ export class AgentHost {
       this.emitState();
       return;
     }
-    const text = normalizeSpeechText(result.text, 1000);
+    const text = cleanTranscriptText(result.text, 1000);
     if (!text) {
       const reason: SttStopReason =
         result.reason === "no_speech" || result.reason === "timeout" || result.reason === "rejected"

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   VoiceError,
+  cleanTranscriptText,
   extractWakeCommand,
   normalizeSpeechText,
 } from "../src/voice/common.ts";
@@ -96,6 +97,31 @@ test("voice: normalizeSpeechText collapses whitespace/control chars and caps len
   assert.equal(normalizeSpeechText("xy".repeat(20), 10), "xyxyxyxyxy");
   assert.equal(normalizeSpeechText(42), "");
   assert.equal(normalizeSpeechText("   \t\n"), "");
+});
+
+test("voice: cleanTranscriptText drops Whisper non-speech annotations and stock hallucinations", () => {
+  assert.equal(cleanTranscriptText("[BLANK_AUDIO]"), "");
+  assert.equal(cleanTranscriptText("[...müzik çalıyor...]"), "");
+  assert.equal(cleanTranscriptText("(music)"), "");
+  assert.equal(cleanTranscriptText("(...müzik çalıyor...)"), "");
+  assert.equal(cleanTranscriptText("[silence] [noise]"), "");
+  assert.equal(cleanTranscriptText("(müzik) merhaba"), "merhaba");
+  assert.equal(cleanTranscriptText("skyfall [music] not defterini aç"), "skyfall not defterini aç");
+  assert.equal(
+    cleanTranscriptText(
+      "Bu dizinin betimlemesi Gökdelen Film tarafından Sesli Betimleme Derneği'ne yaptırılmıştır.",
+    ),
+    "",
+  );
+  assert.equal(cleanTranscriptText("Altyazı M.K."), "");
+  assert.equal(cleanTranscriptText("Thank you for watching."), "");
+  assert.equal(cleanTranscriptText("you you you you"), "");
+  assert.equal(
+    cleanTranscriptText("painti aç tam ekran yap samuray çiz"),
+    "painti aç tam ekran yap samuray çiz",
+  );
+  assert.equal(cleanTranscriptText("Paint'i aç (uygulamayı)"), "Paint'i aç (uygulamayı)");
+  assert.equal(cleanTranscriptText(42), "");
 });
 
 test("voice: extractWakeCommand folds Turkish diacritics and requires a word boundary", () => {

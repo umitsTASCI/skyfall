@@ -395,14 +395,17 @@ function* chunkText(text: string): Iterable<string> {
 }
 
 // Auto transport: tries the provider's direct OpenAI-compatible endpoint with
-// the user's API key first; when that fails before producing any output for a
-// reason other than an auth rejection, the same turn is routed through the
-// OpenCode gateway so every selectable model stays usable. Once output has
-// been emitted a failure is surfaced instead of replaying the turn.
+// the user's API key first; when the request never reaches an HTTP response
+// (DNS, connect, TLS, socket or timeout), the same turn is routed through the
+// OpenCode gateway so keyless/unreachable endpoints stay usable. HTTP errors
+// from the provider (auth, media rejection, rate limit, server error) are
+// surfaced immediately: the gateway reaches the same model, hides the real
+// status and turns a fast failure into a slow, misleading detour. Once output
+// has been emitted a failure is surfaced instead of replaying the turn.
 export function shouldFallbackToGateway(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return false;
   if (error instanceof ProviderError) {
-    return error.status !== 401 && error.status !== 403;
+    return error.transport;
   }
   return true;
 }

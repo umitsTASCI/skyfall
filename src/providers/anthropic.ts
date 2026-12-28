@@ -289,6 +289,7 @@ export class AnthropicProvider implements PlannerProvider {
         const raw = error instanceof Error ? error.message : "network error";
         const message = redactKey(raw, apiKey);
         throw new ProviderError(`Anthropic request failed: ${message}`, {
+          transport: true,
           ...(message === raw ? { cause: error } : {}),
         });
       }

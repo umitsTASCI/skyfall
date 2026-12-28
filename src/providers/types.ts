@@ -60,11 +60,18 @@ export interface PlannerProvider {
 
 export class ProviderError extends Error {
   readonly status?: number;
+  // True when the request never reached an HTTP response (DNS, connect, TLS,
+  // socket or timeout). Distinguishes transport failures from provider replies.
+  readonly transport: boolean;
 
-  constructor(message: string, options: { status?: number; cause?: unknown } = {}) {
+  constructor(
+    message: string,
+    options: { status?: number; cause?: unknown; transport?: boolean } = {},
+  ) {
     super(message);
     this.name = "ProviderError";
     if (options.status !== undefined) this.status = options.status;
     if (options.cause !== undefined) this.cause = options.cause;
+    this.transport = options.transport === true;
   }
 }

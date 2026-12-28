@@ -76,6 +76,50 @@ export function normalizeSpeechText(value: unknown, maxLength = 1000): string {
   return out.trim().slice(0, maxLength);
 }
 
+// Whisper emits non-speech annotations on silence, noise or background audio
+// ("[BLANK_AUDIO]", "[...müzik çalıyor...]", "(music)") and resumes with stock
+// credit lines on silent clips. Strip those so noise never becomes a command.
+const NON_SPEECH_ANNOTATION_RE =
+  /^(?:[\s.…♪♫*\-–—_,;:!?]*|.*(?:blank|silence|noise|music|m[uü]zik|applause|alk[ıi][şs]|laughter|laughing|laughs|inaudible|static|crosstalk|sigh|sighs|cough|coughing|beep|beeping|background|sounds?|speaking|foreign|click|clicking|typing|ringing|♪|♫|музык|тишин|шум|смех).*)$/i;
+const PAREN_ANNOTATION_RE = /\(([^()]{0,120})\)/g;
+const STAR_ANNOTATION_RE = /\*([^*]{1,120})\*/g;
+const STOCK_TRANSCRIPT_RE = new RegExp(
+  "^(?:" +
+    [
+      "bu dizinin betimlemesi\\b.*",
+      "sesli betimleme derne[ğg]i\\b.*",
+      "altyaz[ıi]\\s*[:.]?\\s*m\\.?\\s*k\\.?",
+      "amara\\.org\\b.*",
+      "(?:subtitles?|transcribed|translated)\\s+(?:by|provided by)\\b.*",
+      "(?:thank you|thanks) for watching[.!]?",
+      "(?:please )?subscribe\\b.*",
+      "с[пт]асибо за просмотр[.!]?",
+      "подпишитесь на канал.*",
+      "продолжение следует[.!…]*",
+    ].join("|") +
+    ")$",
+  "i",
+);
+const REPEATED_TOKEN_RE = /^(\p{L}{1,24})(?:[\s,.;:!?]+\1){2,}[.!?…]*$/iu;
+
+export function cleanTranscriptText(value: unknown, maxLength = 1000): string {
+  let text = normalizeSpeechText(value, Math.max(maxLength * 2, 2000));
+  if (!text) return "";
+  // Square brackets are Whisper's standard non-speech marker.
+  text = text.replace(/\[[^\[\]]{0,120}\]/g, " ");
+  text = text.replace(PAREN_ANNOTATION_RE, (whole, inner: string) =>
+    NON_SPEECH_ANNOTATION_RE.test(inner) ? " " : whole,
+  );
+  text = text.replace(STAR_ANNOTATION_RE, (whole, inner: string) =>
+    NON_SPEECH_ANNOTATION_RE.test(inner) ? " " : whole,
+  );
+  text = normalizeSpeechText(text, maxLength);
+  if (!text) return "";
+  if (STOCK_TRANSCRIPT_RE.test(text)) return "";
+  if (REPEATED_TOKEN_RE.test(text)) return "";
+  return text;
+}
+
 // Detects the configured wake word at the start of a local transcript
 // (Turkish diacritics and case folded) and returns the command without it.
 // A word that merely starts with the wake word ("skyfallx") does not match.

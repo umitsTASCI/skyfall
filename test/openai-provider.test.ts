@@ -155,6 +155,48 @@ test("network failures become ProviderError and empty config is rejected", async
   );
 });
 
+test("transient transport failures retry once and succeed", async () => {
+  let turnCalls = 0;
+  const turnFetch = (async () => {
+    turnCalls += 1;
+    if (turnCalls === 1) throw new TypeError("fetch failed");
+    return new Response(
+      JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+  const turnProvider = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    fetchImpl: turnFetch,
+  });
+  const result = await turnProvider.turn({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(turnCalls, 2);
+  assert.equal(result.text, "ok");
+
+  let streamCalls = 0;
+  const streamFetch = (async () => {
+    streamCalls += 1;
+    if (streamCalls === 1) throw new TypeError("fetch failed");
+    return new Response(
+      sseStream([
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  }) as typeof fetch;
+  const streamProvider = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    fetchImpl: streamFetch,
+  });
+  let text = "";
+  for await (const chunk of streamProvider.stream({ system: "s", user: "u" })) text += chunk;
+  assert.equal(streamCalls, 2);
+  assert.equal(text, "ok");
+});
+
 test("buildUserContent attaches allowed JPEG/PNG/WebP images only for vision prompts", () => {
   const jpeg = { mimeType: "image/jpeg", dataBase64: "ZmFrZS1qcGVn" };
   const prompt: ProviderPrompt = { system: "s", user: "u", images: [jpeg] };

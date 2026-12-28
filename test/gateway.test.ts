@@ -7,6 +7,7 @@ import {
   shouldFallbackToGateway,
 } from "../src/providers/gateway.ts";
 import type { OpenCodeHttpRunner, OpenCodeRunner } from "../src/providers/opencode-cli.ts";
+import { DESKTOP_TOOL_SPEC, TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "../src/providers/prompt.ts";
 import {
   ProviderError,
   type PlannerProvider,
@@ -482,16 +483,21 @@ function fakePlanner(
   return control;
 }
 
-test("transport: shouldFallbackToGateway only allows pre-output non-auth failures", () => {
-  assert.equal(shouldFallbackToGateway(new ProviderError("rate limited", { status: 429 })), true);
-  assert.equal(shouldFallbackToGateway(new ProviderError("server", { status: 503 })), true);
-  assert.equal(shouldFallbackToGateway(new ProviderError("network")), true);
+test("transport: shouldFallbackToGateway only allows pre-output transport failures", () => {
+  assert.equal(shouldFallbackToGateway(new ProviderError("rate limited", { status: 429 })), false);
+  assert.equal(shouldFallbackToGateway(new ProviderError("server", { status: 503 })), false);
+  assert.equal(shouldFallbackToGateway(new ProviderError("bad request", { status: 400 })), false);
+  assert.equal(shouldFallbackToGateway(new ProviderError("empty response")), false);
+  assert.equal(shouldFallbackToGateway(new ProviderError("network", { transport: true })), true);
   assert.equal(shouldFallbackToGateway(new Error("boom")), true);
   assert.equal(shouldFallbackToGateway(new ProviderError("bad key", { status: 401 })), false);
   assert.equal(shouldFallbackToGateway(new ProviderError("forbidden", { status: 403 })), false);
   const aborted = new AbortController();
   aborted.abort();
-  assert.equal(shouldFallbackToGateway(new ProviderError("server", { status: 500 }), aborted.signal), false);
+  assert.equal(
+    shouldFallbackToGateway(new ProviderError("network", { transport: true }), aborted.signal),
+    false,
+  );
 });
 
 test("transport: AutoTransportPlannerProvider uses the fallback lazily on eligible failures", async () => {
@@ -511,9 +517,12 @@ test("transport: AutoTransportPlannerProvider uses the fallback lazily on eligib
     assert.equal(created, 0);
     assert.equal(fallback.calls, 0);
   }
-  // Pre-output rate limit: fallback streams the answer and gets the same prompt/signal.
+  // Pre-output transport failure: fallback streams the answer and gets the same prompt/signal.
   {
-    const primary = fakePlanner("primary", new ProviderError("HTTP 429", { status: 429 }));
+    const primary = fakePlanner(
+      "primary",
+      new ProviderError("Provider request failed: fetch failed", { transport: true }),
+    );
     const fallback = fakePlanner("fallback", "text");
     let created = 0;
     const auto = new AutoTransportPlannerProvider(primary.provider, () => {
@@ -528,18 +537,99 @@ test("transport: AutoTransportPlannerProvider uses the fallback lazily on eligib
     assert.equal(fallback.calls, 1);
     assert.equal(fallback.prompts[0], prompt);
   }
-  // Auth rejection: no fallback.
-  {
-    const primary = fakePlanner("primary", new ProviderError("bad key", { status: 401 }));
+  // HTTP error from the provider: surfaced at once, no slow gateway detour.
+  for (const [label, status] of [["auth", 401], ["rate limit", 429], ["media/server", 503]] as const) {
+    const primary = fakePlanner("primary", new ProviderError(`${label} rejected`, { status }));
     const fallback = fakePlanner("fallback", "text");
     let created = 0;
     const auto = new AutoTransportPlannerProvider(primary.provider, () => {
       created += 1;
       return fallback.provider;
     });
-    await assert.rejects(async () => await collect(auto.stream({ ...PROMPT })), /bad key/);
+    await assert.rejects(
+      async () => await collect(auto.stream({ ...PROMPT })),
+      (error: unknown) => {
+        assert.ok(error instanceof ProviderError);
+        assert.equal(error.status, status);
+        assert.match(error.message, new RegExp(label));
+        return true;
+      },
+    );
     assert.equal(created, 0);
     assert.equal(fallback.calls, 0);
+  }
+  // HTTP error through turn(): the provider's own status/body reaches the caller.
+  {
+    let created = 0;
+    const primary = {
+      id: "primary",
+      model: "primary-model",
+      supportsVision: true,
+      async *stream() {},
+      async turn() {
+        throw new ProviderError("Provider returned HTTP 503: content safety screening is temporarily unavailable", {
+          status: 503,
+        });
+      },
+    } satisfies PlannerProvider;
+    const auto = new AutoTransportPlannerProvider(primary, () => {
+      created += 1;
+      return fakePlanner("fallback", "text").provider;
+    });
+    await assert.rejects(
+      async () =>
+        await auto.turn({
+          messages: [
+            { role: "system", content: "base" },
+            { role: "user", content: "go" },
+          ],
+          tools: [DESKTOP_TOOL_SPEC],
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof ProviderError);
+        assert.equal(error.status, 503);
+        assert.match(error.message, /content safety screening/);
+        assert.equal(error.message.includes("doğrudan istek"), false);
+        return true;
+      },
+    );
+    assert.equal(created, 0);
+  }
+  // Pre-output transport failure through turn(): fallback runs with the text fallback hint.
+  {
+    let created = 0;
+    let capturedSystem = "";
+    const primary = {
+      id: "primary",
+      model: "primary-model",
+      supportsVision: true,
+      async *stream() {},
+      async turn() {
+        throw new ProviderError("Provider request failed: fetch failed", { transport: true });
+      },
+    } satisfies PlannerProvider;
+    const auto = new AutoTransportPlannerProvider(primary, () => {
+      created += 1;
+      return {
+        id: "fallback",
+        model: "primary-model",
+        supportsVision: true,
+        async *stream(prompt) {
+          capturedSystem = prompt.system;
+          yield '{"action":"done","message":"gw"}';
+        },
+      };
+    });
+    const res = await auto.turn({
+      messages: [
+        { role: "system", content: "base" },
+        { role: "user", content: "go" },
+      ],
+      tools: [DESKTOP_TOOL_SPEC],
+    });
+    assert.equal(created, 1);
+    assert.equal(res.text, '{"action":"done","message":"gw"}');
+    assert.ok(capturedSystem.includes(TEXT_ACTION_FALLBACK_INSTRUCTIONS));
   }
   // Output already emitted: failure is surfaced without replaying the turn.
   {
@@ -580,7 +670,7 @@ test("transport: AutoTransportPlannerProvider uses the fallback lazily on eligib
 test("transport: AutoTransportPlannerProvider surfaces the direct failure when the gateway also fails", async () => {
   const primary = fakePlanner(
     "primary",
-    new ProviderError("Provider request failed: fetch timed out", { status: 503 }),
+    new ProviderError("Provider request failed: fetch timed out", { transport: true }),
   );
   const fallback = fakePlanner(
     "fallback",
@@ -597,14 +687,14 @@ test("transport: AutoTransportPlannerProvider surfaces the direct failure when t
       );
       assert.equal(error.status, 500);
       assert.ok(error.cause instanceof ProviderError);
-      assert.equal((error.cause as ProviderError).status, 503);
+      assert.equal((error.cause as ProviderError).transport, true);
       return true;
     },
   );
 
   // A non-ProviderError fallback (or a blank message) still keeps the cause visible.
   for (const fallbackError of [new Error("socket hang up"), "boom"]) {
-    const other = fakePlanner("primary", new ProviderError("direct down", { status: 502 }));
+    const other = fakePlanner("primary", new ProviderError("direct down", { transport: true }));
     const autoOther = new AutoTransportPlannerProvider(other.provider, () => ({
       ...fakePlanner("fallback", "text").provider,
       async *stream() {

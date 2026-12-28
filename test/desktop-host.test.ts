@@ -33,7 +33,7 @@ import type {
   HelperPing,
   TargetScanRawTarget,
 } from "../src/native/helper-client.ts";
-import type { PlannerProvider } from "../src/providers/types.ts";
+import { ProviderError, type PlannerProvider } from "../src/providers/types.ts";
 import type { SkyfallConfig } from "../src/config/schema.ts";
 import type { SttEngine } from "../src/voice/stt.ts";
 import type { TtsEngine } from "../src/voice/tts.ts";
@@ -2433,6 +2433,123 @@ test("host: live voice loop transcribes, runs and speaks back to listening", asy
     host.handleVoiceCaptureEvent({ type: "speech_start" });
     assert.equal(sink.levels.length, levelsBefore);
     assert.equal(host.getState().voice.live.phase, "off");
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: live voice failure speaks, shows and returns to listening instead of failing silently", async () => {
+  const sink = liveEmitSink();
+  const capture = fakeLiveCapture();
+  const whisper = fakeLiveWhisper({ installed: true, texts: ["merhaba"] });
+  const tts = fakeLiveTts({ hold: true });
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    emit: sink.emit,
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream() {
+        throw new ProviderError(
+          "Provider returned HTTP 503: content safety screening is temporarily unavailable",
+          { status: 503 },
+        );
+      },
+    }),
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      createWhisper: (options) => {
+        whisper.attach(options);
+        return whisper.service;
+      },
+    },
+  });
+  try {
+    configureLiveHost(host);
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    await waitFor(() => capture.starts.length === 1);
+    host.handleVoiceCaptureEvent({ type: "started" });
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+
+    host.handleVoiceCaptureEvent({ type: "speech_start" });
+    await waitFor(() => host.getState().voice.live.phase === "hearing");
+    host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 1200, reason: "silence" });
+
+    await waitFor(() => sink.events.some((event) => event.type === "finished"));
+    await waitFor(() => tts.spoken.length === 1);
+    const finished = sink.events.find((event) => event.type === "finished");
+    assert.ok(finished && finished.type === "finished");
+    assert.equal(finished.status, "failed");
+    assert.match(finished.error ?? "", /HTTP 503/);
+
+    const reply = sink.events.find((event) => event.type === "voice" && event.event.kind === "reply");
+    assert.ok(reply && reply.type === "voice" && reply.event.kind === "reply");
+    assert.match(reply.event.text, /ekran görüntüsünü şu anda kabul etmiyor/);
+    assert.equal(tts.spoken[0], reply.event.text);
+    await waitFor(() => host.getState().voice.live.phase === "speaking");
+    tts.finishNext();
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+    assert.equal(host.getState().agent.running, false);
+    assert.equal(host.getState().voice.live.active, true);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: live voice drops Whisper noise/hallucination captions instead of running them", async () => {
+  const sink = liveEmitSink();
+  const capture = fakeLiveCapture();
+  const whisper = fakeLiveWhisper({ installed: true, texts: ["[BLANK_AUDIO]"] });
+  const tts = fakeLiveTts({ hold: false });
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    emit: sink.emit,
+    providerFactory: scriptedFactory('{"action":"done","message":"Tamam"}\n'),
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      createWhisper: (options) => {
+        whisper.attach(options);
+        return whisper.service;
+      },
+    },
+  });
+  try {
+    configureLiveHost(host);
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    await waitFor(() => capture.starts.length === 1);
+    host.handleVoiceCaptureEvent({ type: "started" });
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+
+    host.handleVoiceCaptureEvent({ type: "speech_start" });
+    await waitFor(() => host.getState().voice.live.phase === "hearing");
+    host.handleVoiceCaptureEvent({ type: "partial", wavBase64: LIVE_WAV, durationMs: 300 });
+    await waitFor(() => whisper.transcribeCalls.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(host.getState().voice.live.partial, undefined);
+    assert.equal(sink.events.some((event) => event.type === "voice" && event.event.kind === "partial"), false);
+
+    host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 1200, reason: "silence" });
+    await waitFor(() => whisper.transcribeCalls.length === 2);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(sink.events.some((event) => event.type === "run_started"), false);
+    assert.equal(sink.events.some((event) => event.type === "voice" && event.event.kind === "transcript"), false);
+    assert.equal(host.getState().voice.live.phase, "listening");
+
+    whisper.setText("merhaba");
+    host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 1200, reason: "silence" });
+    await waitFor(() => sink.events.some((event) => event.type === "run_started"));
+    const started = sink.events.find((event) => event.type === "run_started");
+    assert.ok(started && started.type === "run_started");
+    assert.equal(started.task, "merhaba");
+    await waitFor(() => sink.events.some((event) => event.type === "finished"));
+    await waitFor(() => tts.spoken.length === 1);
+    tts.finishNext();
+    await waitFor(() => host.getState().voice.live.phase === "listening");
   } finally {
     host.dispose();
   }

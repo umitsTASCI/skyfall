@@ -77,6 +77,34 @@ export function modelsUrl(baseUrl: string): string {
   return `${root}/models`;
 }
 
+// Backoff between transport-level retries; resolves early when the turn aborts.
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function retryableTransportError(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    !signal?.aborted &&
+    error instanceof ProviderError &&
+    error.transport &&
+    !/timeout/i.test(error.message)
+  );
+}
+
 function contentText(value: unknown): string {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) {
@@ -499,12 +527,18 @@ export class OpenAICompatibleProvider implements PlannerProvider {
 
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
     const hadTools = Boolean(request.tools && request.tools.length > 0);
+    let transportRetries = 0;
     for (let attempt = 0; attempt < 8; attempt++) {
       const useTools = !this.toolsUnsupported && hadTools;
       try {
         return await this.executeTurn(request, useTools, hadTools && !useTools);
       } catch (error) {
         if (request.signal?.aborted || !(error instanceof ProviderError)) throw error;
+        if (retryableTransportError(error, request.signal) && transportRetries < 1) {
+          transportRetries++;
+          await waitForRetry(350, request.signal);
+          continue;
+        }
         const status = error.status;
         if (useTools && (status === 400 || status === 404 || status === 422)) {
           if (!this.omitToolChoice && TOOL_CHOICE_UNSUPPORTED_RE.test(error.message)) {
@@ -659,6 +693,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         const raw = error instanceof Error ? error.message : "network error";
         const message = redactKey(raw, apiKey);
         throw new ProviderError(`Provider request failed: ${message}`, {
+          transport: true,
           ...(message === raw ? { cause: error } : {}),
         });
       }
@@ -855,6 +890,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   }
 
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+    let transportRetries = 0;
     for (let attempt = 0; attempt < 4; attempt++) {
       let yielded = false;
       try {
@@ -865,6 +901,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         return;
       } catch (error) {
         if (yielded || prompt.signal?.aborted || !(error instanceof ProviderError)) throw error;
+        if (retryableTransportError(error, prompt.signal) && transportRetries < 1) {
+          transportRetries++;
+          await waitForRetry(350, prompt.signal);
+          continue;
+        }
         if (error.status === 400 || error.status === 422) {
           if (!this.useMaxCompletionTokens && MAX_TOKENS_PARAM_RE.test(error.message)) {
             this.useMaxCompletionTokens = true;
@@ -971,6 +1012,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         const message = redactKey(raw, apiKey);
         // Keep the original error as a cause only when it carries no secret.
         throw new ProviderError(`Provider request failed: ${message}`, {
+          transport: true,
           ...(message === raw ? { cause: error } : {}),
         });
       }
