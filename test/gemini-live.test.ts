@@ -724,6 +724,8 @@ test("gemini prompt: system instruction embeds facts, preferences and recent ses
   assert.match(plain, /Windows computer/);
   assert.doesNotMatch(plain, /Known facts/);
   assert.doesNotMatch(plain, /Recent conversation/);
+  assert.match(plain, /same language as the user's latest request/);
+  assert.doesNotMatch(plain, /Turkish by default/);
 
   const darwin = buildGeminiLiveSystemInstruction({ platform: "darwin" });
   assert.match(darwin, /macOS computer/);

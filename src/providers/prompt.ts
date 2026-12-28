@@ -175,7 +175,7 @@ Visual & Coordinate Precision Rules:
 - For tiny/crowded icons, sliders, or canvas controls, call {"action":"zoom","x":...,"y":...,"w":...,"h":...} alone first to get a crisp ruler-marked native close-up, then click/drag inside it.
 - Adaptive Precision Scrolling: NEVER blindly repeat fixed amount: 3. Gauge how far the content actually needs to move in BOTH vertical and horizontal axes — use unit:"pixels" (25-60 for tiny nudges, 120-250 for small moves, 450-700 for large moves), unit:"lines" (1-2 for slight line shifts), or fractional notches (0.25, 0.5). Always pass at:{x,y} inside the exact scrollable pane/sidebar/table. Stop scrolling when a boundary NOTE indicates no change, or use uia_action "scroll_into_view" for list items.
 - Batch safe independent steps (e.g. click + type clear:true submit:true + wait_for change) to move faster than a human.
-- Keep going until the goal is visibly verified. Finish with {"action":"done","message":"..."} (Turkish by default).
+- Keep going until the goal is visibly verified. Finish with {"action":"done","message":"..."} in the same language as the user's task (match the user's message language; honor any explicit language request).
 - If an action fails or screen didn't change, NEVER blindly repeat — adapt with zoom, ruler coordinates, hotkey, scroll, or URL.
 
 Security Rules:

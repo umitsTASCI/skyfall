@@ -7,7 +7,11 @@ import { AnthropicProvider } from "../src/providers/anthropic.ts";
 import { fetchProviderModels } from "../src/providers/model-fetcher.ts";
 import { OpenAICompatibleProvider } from "../src/providers/openai-compatible.ts";
 import { AutoTransportPlannerProvider } from "../src/providers/gateway.ts";
-import { DESKTOP_TOOL_SPEC, TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "../src/providers/prompt.ts";
+import {
+  DESKTOP_TOOL_SPEC,
+  TEXT_ACTION_FALLBACK_INSTRUCTIONS,
+  TOOL_SYSTEM_PROMPT,
+} from "../src/providers/prompt.ts";
 import type { PlannerProvider, ProviderTurnRequest, ProviderTurnResult } from "../src/providers/types.ts";
 import { OpenAIRealtimeClient, type OpenAIRealtimeSocket } from "../src/voice/openai-realtime.ts";
 
@@ -18,6 +22,12 @@ function sseResponse(events: string[]): Response {
     headers: { "content-type": "text/event-stream" },
   });
 }
+
+test("prompts follow the user's language instead of forcing Turkish replies", () => {
+  assert.doesNotMatch(TOOL_SYSTEM_PROMPT, /Turkish by default/i);
+  assert.match(TOOL_SYSTEM_PROMPT, /same language as the user's task/i);
+  assert.doesNotMatch(TEXT_ACTION_FALLBACK_INSTRUCTIONS, /Turkish by default/i);
+});
 
 test("OpenAICompatibleProvider.turn streams tool_calls deltas", async () => {
   const fetchImpl: typeof fetch = async () =>
