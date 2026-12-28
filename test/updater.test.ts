@@ -507,6 +507,11 @@ test("updater: bridge, preload, main and renderer wire the confirmed GitHub upda
   assert.match(main, /downloadUpdate\(manifest/);
   assert.match(main, /buildUpdateApplyScript\(\{/);
   assert.match(main, /needsElevationForUpdate\(layout\.installDir\)/);
+  // The apply/uninstall scripts must be launched via Start-Process; Node's
+  // detached spawn exits without running a hidden PowerShell -File child.
+  assert.match(main, /Start-Process -FilePath 'powershell\.exe'\$\{verb\} -WindowStyle Hidden/);
+  assert.doesNotMatch(main, /\{ detached: true, stdio: "ignore", windowsHide: true \}/);
+  assert.doesNotMatch(main, /import \{[^}]*\bspawn\b[^}]*\} from "node:child_process"/);
   assert.match(main, /readUpdateResultMarker\(updateResultPath\(tmpdir\(\)\)\)/);
   assert.match(main, /phase: "disabled"/);
   assert.match(main, /if \(SMOKE\) \{[\s\S]{0,220}phase: "disabled"/);

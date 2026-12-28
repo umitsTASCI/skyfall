@@ -18,7 +18,7 @@
   type IpcMainInvokeEvent,
   type WebContents,
 } from "electron";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { setDefaultResultOrder } from "node:dns";
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
@@ -2002,29 +2002,29 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
     }
 
     try {
-      if (needsElevationForUninstall(targets)) {
-        const quoted = scriptPath.replace(/'/g, "''");
-        const trigger = `Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','${quoted}')`;
-        const res = spawnSync(
-          "powershell.exe",
-          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", trigger],
-          { windowsHide: true, timeout: 60000 },
-        );
-        if (res.status !== 0) {
-          try {
-            unlinkSync(scriptPath);
-          } catch {
-            // Best effort cleanup.
-          }
-          return { ok: false, code: "uac_cancelled", message: t(lang, "uninstall.uac_cancelled") };
+      // Same independent-launch rule as the updater: Node's detached spawn
+      // does not reliably start a hidden PowerShell `-File` script on Windows,
+      // while Start-Process survives Skyfall exiting right after this returns.
+      const elevated = needsElevationForUninstall(targets);
+      const quoted = scriptPath.replace(/'/g, "''");
+      const verb = elevated ? " -Verb RunAs" : "";
+      const trigger = `Start-Process -FilePath 'powershell.exe'${verb} -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','${quoted}')`;
+      const res = spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", trigger],
+        { windowsHide: true, timeout: 60000 },
+      );
+      if (res.error || res.status !== 0) {
+        try {
+          unlinkSync(scriptPath);
+        } catch {
+          // Best effort cleanup.
         }
-      } else {
-        const child = spawn(
-          "powershell.exe",
-          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
-          { detached: true, stdio: "ignore", windowsHide: true },
-        );
-        child.unref();
+        return {
+          ok: false,
+          code: elevated ? "uac_cancelled" : "uninstall.failed",
+          message: t(lang, elevated ? "uninstall.uac_cancelled" : "uninstall.failed"),
+        };
       }
     } catch {
       try {
@@ -3197,39 +3197,32 @@ async function installUpdateInternal(confirmed: boolean): Promise<UpdateActionRe
           // A stale marker is harmless; the script overwrites it after applying.
         }
       }
-      if (needsElevationForUpdate(layout.installDir)) {
-        const quoted = scriptPath.replace(/'/g, "''");
-        const trigger = `Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','${quoted}')`;
-        const res = spawnSync(
-          "powershell.exe",
-          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", trigger],
-          { windowsHide: true, timeout: 60000 },
-        );
-        if (res.status !== 0) {
-          try {
-            unlinkSync(scriptPath);
-          } catch {
-            // Best effort cleanup.
-          }
-          setUpdateState({
-            phase: "ready",
-            errorCode: "uac_cancelled",
-            errorMessage: "Administrator approval (UAC) was cancelled.",
-          });
-          return {
-            ok: false,
-            code: "uac_cancelled",
-            message: "Administrator approval (UAC) was cancelled.",
-            state: updateState,
-          };
+      // Launch through PowerShell's Start-Process instead of Node's detached
+      // spawn: on Windows a detached PowerShell child ignores `-File` and
+      // exits immediately, while a non-detached child dies when Electron
+      // exits. Start-Process creates a fully independent process that
+      // survives the handoff and works for both elevated and regular runs.
+      const elevated = needsElevationForUpdate(layout.installDir);
+      const quoted = scriptPath.replace(/'/g, "''");
+      const verb = elevated ? " -Verb RunAs" : "";
+      const trigger = `Start-Process -FilePath 'powershell.exe'${verb} -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','${quoted}')`;
+      const res = spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", trigger],
+        { windowsHide: true, timeout: 60000 },
+      );
+      if (res.error || res.status !== 0) {
+        try {
+          unlinkSync(scriptPath);
+        } catch {
+          // Best effort cleanup.
         }
-      } else {
-        const child = spawn(
-          "powershell.exe",
-          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
-          { detached: true, stdio: "ignore", windowsHide: true },
-        );
-        child.unref();
+        const code = elevated ? "uac_cancelled" : "apply_failed";
+        const message = elevated
+          ? "Administrator approval (UAC) was cancelled."
+          : "Could not start the update installer.";
+        setUpdateState({ phase: "ready", errorCode: code, errorMessage: message });
+        return { ok: false, code, message, state: updateState };
       }
     } catch (error) {
       try {
