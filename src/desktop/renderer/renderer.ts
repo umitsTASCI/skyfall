@@ -17,7 +17,10 @@ import {
   LANGUAGE_NAMES,
   SUPPORTED_LANGUAGES,
   applyDomTranslations,
+  lx,
+  lxT,
   normalizeLanguage,
+  setCurrentLanguage,
   t,
   trPhrase,
   type AppLanguage,
@@ -28,6 +31,13 @@ import {
   isReasoningEffort,
   type ReasoningEffort,
 } from "./reasoning-ui.ts";
+import {
+  THEME_GALLERY,
+  applyThemeToDocument,
+  customThemeSwatches,
+  type CustomThemeLike,
+  type ThemeGalleryEntry,
+} from "./theme.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -345,6 +355,31 @@ function activeLang(): AppLanguage {
   return normalizeLanguage(state?.config.general.language);
 }
 
+function uiLocale(lang: AppLanguage): string {
+  switch (lang) {
+    case "tr":
+      return "tr-TR";
+    case "de":
+      return "de-DE";
+    case "es":
+      return "es-ES";
+    case "fr":
+      return "fr-FR";
+    case "ru":
+      return "ru-RU";
+    default:
+      return "en-US";
+  }
+}
+
+function modeLabel(mode: AgentMode): string {
+  return lx(MODE_INFO[mode].label);
+}
+
+function modeDescription(mode: AgentMode): string {
+  return t(activeLang(), `mode.${mode}.desc`);
+}
+
 const ONBOARDING_STEPS = [
   {
     title: "Skyfall'a hoş geldiniz",
@@ -371,7 +406,7 @@ const ONBOARDING_STEPS = [
 /* ---------- Small view helpers ---------- */
 
 function timeLabel(ts: number): string {
-  return new Date(ts).toLocaleTimeString("tr-TR", { hour12: false });
+  return new Date(ts).toLocaleTimeString(uiLocale(activeLang()), { hour12: false });
 }
 
 function truncate(text: string, max: number): string {
@@ -410,9 +445,9 @@ function statRow(items: [string, string][]): HTMLDivElement {
 function blockedReasonLabel(reason: string): string {
   switch (reason) {
     case "safety_denied":
-      return "güvenlik politikası";
+      return lx("güvenlik politikası");
     case "approval_declined":
-      return "onay verilmedi";
+      return lx("onay verilmedi");
     default:
       return reason;
   }
@@ -423,13 +458,13 @@ function statusLabel(status: string): string {
     case "done":
       return "TAMAMLANDI";
     case "blocked":
-      return "ENGELLENDİ";
+      return lx("ENGELLENDİ");
     case "failed":
       return "HATA";
     case "incomplete":
-      return "EKSİK";
+      return lx("EKSİK");
     case "max_steps":
-      return "ADIM LİMİTİ";
+      return lx("ADIM LİMİTİ");
     case "aborted":
       return "DURDURULDU";
     default:
@@ -461,7 +496,7 @@ function clearActivity(): void {
 /* ---------- Persistent session, memory and details ---------- */
 
 function sessionTimeLabel(ts: number): string {
-  return new Date(ts).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit", hour12: false });
+  return new Date(ts).toLocaleTimeString(uiLocale(activeLang()), { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 function renderSession(): void {
@@ -471,20 +506,20 @@ function renderSession(): void {
   const entries = session.entries;
   const totalMemory = mem.facts.length + mem.preferences.length;
   const metaParts: string[] = [];
-  if (!mem.enabled) metaParts.push("hafıza kapalı");
+  if (!mem.enabled) metaParts.push(lx("hafıza kapalı"));
   else {
-    metaParts.push(mem.persistent ? "kalıcı yerel hafıza" : "oturum belleği");
-    if (totalMemory > 0) metaParts.push(`${totalMemory} öğretilen`);
-    if (mem.error) metaParts.push("hafıza hatası");
+    metaParts.push(mem.persistent ? lx("kalıcı yerel hafıza") : lx("oturum belleği"));
+    if (totalMemory > 0) metaParts.push(lxT("{{0}} öğretilen", [totalMemory]));
+    if (mem.error) metaParts.push(lx("hafıza hatası"));
   }
-  if (entries.length > 0) metaParts.push(`${entries.length} mesaj`);
+  if (entries.length > 0) metaParts.push(lxT("{{0}} mesaj", [entries.length]));
   const meta = metaParts.join(" · ");
   if (sessionMeta.textContent !== meta) sessionMeta.textContent = meta;
   sessionEmpty.hidden = entries.length > 0;
   newSessionButton.disabled = !mem.enabled || memoryBusy;
   const newSessionTitle = !mem.enabled
-    ? "Hafıza kapalı (Ayarlar → Ajan Davranışı)"
-    : "Yeni oturum başlat; önceki sohbet bağlamdan çıkar";
+    ? lx("Hafıza kapalı (Ayarlar → Ajan Davranışı)")
+    : lx("Yeni oturum başlat; önceki sohbet bağlamdan çıkar");
   if (newSessionButton.title !== newSessionTitle) newSessionButton.title = newSessionTitle;
 
   const signature = `${mem.enabled ? "1" : "0"}|${session.id}|${entries
@@ -497,7 +532,7 @@ function renderSession(): void {
     const item = h("article", `session-entry session-entry-${entry.role}`);
     const head = h("div", "session-entry-meta");
     head.append(
-      h("span", "session-entry-role", entry.role === "user" ? "Siz" : "Skyfall"),
+      h("span", "session-entry-role", (entry.role === "user" ? lx("Siz") : lx("Skyfall"))),
       h("span", "session-entry-time", sessionTimeLabel(entry.at)),
     );
     item.append(head, h("div", "session-entry-text", entry.text));
@@ -509,27 +544,27 @@ function renderSession(): void {
 function memorySuccessText(op: string): string {
   switch (op) {
     case "add_fact":
-      return "Bilgi hafızaya eklendi.";
+      return lx("Bilgi hafızaya eklendi.");
     case "replace_fact":
-      return "Bilgi güncellendi.";
+      return lx("Bilgi güncellendi.");
     case "remove_fact":
-      return "Bilgi hafızadan silindi.";
+      return lx("Bilgi hafızadan silindi.");
     case "clear_facts":
-      return "Bilgiler temizlendi.";
+      return lx("Bilgiler temizlendi.");
     case "add_preference":
-      return "Tercih kaydedildi.";
+      return lx("Tercih kaydedildi.");
     case "replace_preference":
-      return "Tercih güncellendi.";
+      return lx("Tercih güncellendi.");
     case "remove_preference":
-      return "Tercih silindi.";
+      return lx("Tercih silindi.");
     case "clear_preferences":
-      return "Tercihler temizlendi.";
+      return lx("Tercihler temizlendi.");
     case "new_session":
-      return "Yeni oturum başladı.";
+      return lx("Yeni oturum başladı.");
     case "clear_all":
-      return "Hafıza tamamen temizlendi.";
+      return lx("Hafıza tamamen temizlendi.");
     default:
-      return "Hafıza güncellendi.";
+      return lx("Hafıza güncellendi.");
   }
 }
 
@@ -549,19 +584,19 @@ async function runMemoryAction(action: Record<string, unknown>): Promise<boolean
   try {
     const result = await skyfall.updateMemory(action);
     if (!result.ok) {
-      memoryNotice = { text: result.errors[0] ?? "Hafıza işlemi başarısız.", tone: "error" };
+      memoryNotice = { text: (result.errors[0] ?? lx("Hafıza işlemi başarısız.")), tone: "error" };
       return false;
     }
     memoryEditing = null;
     applyState(result.state);
     memoryNotice = { text: memorySuccessText(op), tone: "ok" };
     if (op === "new_session") {
-      appendActivity("info", "Yeni oturum başlatıldı.", "Önceki sohbet bağlamdan çıkarıldı.");
+      appendActivity("info", lx("Yeni oturum başlatıldı."), lx("Önceki sohbet bağlamdan çıkarıldı."));
     }
     return true;
   } catch (error) {
     memoryNotice = {
-      text: error instanceof Error ? error.message : "Hafıza işlemi başarısız.",
+      text: (error instanceof Error ? error.message : lx("Hafıza işlemi başarısız.")),
       tone: "error",
     };
     return false;
@@ -579,7 +614,7 @@ function renderMemoryStrip(force = false): void {
   memoryButton.classList.toggle("is-open", memoryStripOpen);
   const mem = state.memory;
   const total = mem.facts.length + mem.preferences.length;
-  const label = total > 0 ? `Hafıza · ${total}` : "Hafıza";
+  const label = total > 0 ? lxT("Hafıza · {{0}}", [total]) : lx("Hafıza");
   if (memoryButton.textContent !== label) memoryButton.textContent = label;
   if (!memoryStripOpen) return;
   if (!force && memoryStripEditing()) return;
@@ -587,21 +622,17 @@ function renderMemoryStrip(force = false): void {
   memoryStrip.replaceChildren();
   const head = h("div", "memory-head");
   head.append(
-    h("span", "memory-title", "Yerel hafıza"),
+    h("span", "memory-title", lx("Yerel hafıza")),
     h(
       "span",
       "memory-sub",
-      mem.enabled
-        ? mem.persistent
-          ? "şifreli · bu bilgisayarda"
-          : "oturum belleği"
-        : "kapalı",
+      (mem.enabled ? (mem.persistent ? lx("şifreli · bu bilgisayarda") : lx("oturum belleği")) : lx("kapalı")),
     ),
   );
   memoryStrip.append(head);
   if (!mem.enabled) {
     memoryStrip.append(
-      h("p", "memory-note memory-note-warn", "Hafıza kapalı. Açmak için Ayarlar → Ajan Davranışı → Hafıza."),
+      h("p", "memory-note memory-note-warn", lx("Hafıza kapalı. Açmak için Ayarlar → Ajan Davranışı → Hafıza.")),
     );
   }
   if (mem.error) memoryStrip.append(h("p", "memory-note memory-note-error", mem.error));
@@ -639,17 +670,17 @@ function renderMemoryStrip(force = false): void {
         input.maxLength = maxLength;
         input.spellcheck = false;
         input.disabled = memoryBusy;
-        input.setAttribute("aria-label", `${title} kaydını düzenle`);
-        const save = h("button", "btn btn-sm btn-primary", "Kaydet");
+        input.setAttribute("aria-label", lxT("{{0}} kaydını düzenle", [title]));
+        const save = h("button", "btn btn-sm btn-primary", lx("Kaydet"));
         save.type = "button";
         save.disabled = memoryBusy;
-        const cancel = h("button", "text-btn", "Vazgeç");
+        const cancel = h("button", "text-btn", lx("Vazgeç"));
         cancel.type = "button";
         cancel.disabled = memoryBusy;
         const commit = (): void => {
           const next = input.value.trim();
           if (!next) {
-            memoryNotice = { text: "Kaydedilecek metin boş.", tone: "error" };
+            memoryNotice = { text: lx("Kaydedilecek metin boş."), tone: "error" };
             renderMemoryStrip(true);
             return;
           }
@@ -678,9 +709,9 @@ function renderMemoryStrip(force = false): void {
         row.append(input, save, cancel);
       } else {
         row.append(h("span", "memory-text", text));
-        const edit = h("button", "memory-action", "Düzenle");
+        const edit = h("button", "memory-action", lx("Düzenle"));
         edit.type = "button";
-        edit.title = "Bu kaydı güncelle";
+        edit.title = lx("Bu kaydı güncelle");
         edit.disabled = memoryBusy || !mem.enabled;
         edit.addEventListener("click", () => {
           memoryEditing = { kind, index };
@@ -690,9 +721,9 @@ function renderMemoryStrip(force = false): void {
           field?.focus();
           field?.select();
         });
-        const remove = h("button", "memory-action memory-action-danger", "Sil");
+        const remove = h("button", "memory-action memory-action-danger", lx("Sil"));
         remove.type = "button";
-        remove.title = "Bu kaydı hafızadan sil";
+        remove.title = lx("Bu kaydı hafızadan sil");
         remove.disabled = memoryBusy || !mem.enabled;
         remove.addEventListener("click", () => {
           void runMemoryAction({
@@ -714,14 +745,14 @@ function renderMemoryStrip(force = false): void {
     addInput.spellcheck = false;
     addInput.disabled = !mem.enabled || memoryBusy;
     addInput.setAttribute("aria-label", placeholder);
-    const addButton = h("button", "btn btn-sm", "Ekle");
+    const addButton = h("button", "btn btn-sm", lx("Ekle"));
     addButton.type = "button";
     addButton.disabled = !mem.enabled || memoryBusy;
     const add = (): void => {
       if (memoryBusy) return;
       const value = addInput.value.trim();
       if (!value) {
-        memoryNotice = { text: "Kaydedilecek metin boş.", tone: "error" };
+        memoryNotice = { text: lx("Kaydedilecek metin boş."), tone: "error" };
         renderMemoryStrip(true);
         return;
       }
@@ -740,27 +771,27 @@ function renderMemoryStrip(force = false): void {
     memoryStrip.append(section);
   };
 
-  buildSection("fact", "Bilgiler", "Henüz öğretilmiş bilgi yok.", "Yeni bilgi ekle…", mem.facts, 400);
+  buildSection("fact", lx("Bilgiler"), lx("Henüz öğretilmiş bilgi yok."), lx("Yeni bilgi ekle…"), mem.facts, 400);
   buildSection(
     "preference",
-    "Tercihler",
-    "Henüz tercih yok.",
-    "Yeni tercih ekle… (örn. Kısa yanıt ver)",
+    lx("Tercihler"),
+    lx("Henüz tercih yok."),
+    lx("Yeni tercih ekle… (örn. Kısa yanıt ver)"),
     mem.preferences,
     200,
   );
 
   const foot = h("div", "memory-foot");
-  const hint = h("span", "memory-foot-hint", "Komutla: “hatırla: …” · “unut: …” · “güncelle: eski => yeni”");
-  const clear = h("button", "text-btn memory-clear", "Tümünü temizle");
+  const hint = h("span", "memory-foot-hint", lx("Komutla: “hatırla: …” · “unut: …” · “güncelle: eski => yeni”"));
+  const clear = h("button", "text-btn memory-clear", lx("Tümünü temizle"));
   clear.type = "button";
   clear.disabled = memoryBusy || !mem.enabled;
   clear.addEventListener("click", () => {
     if (!state) return;
     openConfirm(
-      "Hafıza tamamen temizlensin mi?",
-      "Tüm bilgiler, tercihler ve oturum geçmişi bu bilgisayardaki şifreli hafızadan silinir. Bu işlem geri alınamaz.",
-      "Temizle",
+      lx("Hafıza tamamen temizlensin mi?"),
+      lx("Tüm bilgiler, tercihler ve oturum geçmişi bu bilgisayardaki şifreli hafızadan silinir. Bu işlem geri alınamaz."),
+      lx("Temizle"),
       () => {
         void runMemoryAction({ op: "clear_all" });
       },
@@ -777,18 +808,14 @@ function renderVoiceReplyToggle(): void {
   voiceReplyToggle.setAttribute("aria-pressed", String(on));
   voiceReplyToggle.classList.toggle("is-on", on);
   voiceReplyToggle.disabled = ttsOff;
-  voiceReplyToggle.title = ttsOff
-    ? "Seslendirme kapalı (Ayarlar → Ses)"
-    : on
-      ? "Otomatik sesli yanıtlar açık; kapatmak için tıklayın"
-      : "Otomatik sesli yanıtlar kapalı; açmak için tıklayın";
+  voiceReplyToggle.title = (ttsOff ? lx("Seslendirme kapalı (Ayarlar → Ses)") : (on ? lx("Otomatik sesli yanıtlar açık; kapatmak için tıklayın") : lx("Otomatik sesli yanıtlar kapalı; açmak için tıklayın")));
 }
 
 function syncDetailsToggle(): void {
   const open = !activityPanel.hidden;
   detailsToggle.setAttribute("aria-expanded", String(open));
   detailsToggle.classList.toggle("is-open", open);
-  const label = open ? "Ayrıntıları gizle" : "Ayrıntılar";
+  const label = open ? lx("Ayrıntıları gizle") : lx("Ayrıntılar");
   if (detailsToggle.textContent !== label) detailsToggle.textContent = label;
 }
 
@@ -803,7 +830,7 @@ function toggleDetails(): void {
 function renderTitlebar(): void {
   if (!state) return;
   const mode = state.config.agent.mode;
-  modePill.textContent = MODE_INFO[mode].label.toUpperCase();
+  modePill.textContent = modeLabel(mode).toLocaleUpperCase(uiLocale(activeLang()));
   modePill.className = `pill ${
     mode === "dry_run"
       ? "pill-mint"
@@ -819,7 +846,7 @@ function renderTitlebar(): void {
   if (helper.running) {
     helperPill.textContent = t(lang, helper.dryRun ? "helper.dry" : "helper.active");
     helperPill.className = `pill ${helper.dryRun ? "pill-amber" : "pill-mint"}`;
-    helperPill.title = `PID ${helper.pid ?? "?"} · hook ${helper.hookActive ? "on" : "off"} · v${helper.version ?? "?"}`;
+    helperPill.title = lxT("PID {{0}} · hook {{1}} · v{{2}}", [(helper.pid ?? "?"), (helper.hookActive ? lx("on") : lx("off")), (helper.version ?? "?")]);
   } else {
     helperPill.textContent = t(lang, "helper.off");
     helperPill.className = "pill pill-danger";
@@ -883,10 +910,10 @@ async function saveReasoningEffort(providerId: string, effort: ReasoningEffort):
       providers: { profiles: { [providerId]: { reasoningEffort: effort } } },
     });
     if (!result.ok) {
-      const msg = result.errors[0] ?? "Could not update thinking level.";
+      const msg = result.errors[0] ?? lx("Could not update thinking level.");
       setSaveStatus(msg, "error");
       showComposerError(msg);
-      appendActivity("danger", "Thinking level failed", msg);
+      appendActivity("danger", lx("Thinking level failed"), msg);
       return;
     }
     applyState(result.state);
@@ -896,31 +923,31 @@ async function saveReasoningEffort(providerId: string, effort: ReasoningEffort):
     const msg = error instanceof Error ? error.message : String(error);
     setSaveStatus(msg, "error");
     showComposerError(msg);
-    appendActivity("danger", "Thinking level failed", msg);
+    appendActivity("danger", lx("Thinking level failed"), msg);
   }
 }
 
 async function commitModeSwitch(mode: AgentMode): Promise<void> {
   if (!state) return;
-  setSaveStatus("Switching mode…", null);
+  setSaveStatus(lx("Switching mode…"), null);
   try {
     const result = await skyfall.setMode(mode);
     if (!result.ok) {
-      const msg = result.errors[0] ?? "Could not switch mode.";
+      const msg = result.errors[0] ?? lx("Could not switch mode.");
       setSaveStatus(msg, "error");
       showComposerError(msg);
-      appendActivity("danger", "Mode switch failed", msg);
+      appendActivity("danger", lx("Mode switch failed"), msg);
       renderModes();
       return;
     }
     applyState(result.state);
     showComposerError(null);
-    setSaveStatus(`${MODE_INFO[mode].label} active.`, "ok");
+    setSaveStatus(lxT("{{0}} active.", [modeLabel(mode)]), "ok");
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     setSaveStatus(msg, "error");
     showComposerError(msg);
-    appendActivity("danger", "Mode switch failed", msg);
+    appendActivity("danger", lx("Mode switch failed"), msg);
     renderModes();
   }
 }
@@ -935,7 +962,7 @@ function renderModes(): void {
       const btn = h("button", "mode-btn");
       btn.type = "button";
       btn.dataset.mode = mode;
-      const name = h("span", "mode-name", info.label);
+      const name = h("span", "mode-name", modeLabel(mode));
       const desc = h("span", "mode-desc", "");
       btn.append(name, desc);
       btn.addEventListener("click", () => requestMode(mode));
@@ -951,11 +978,12 @@ function renderModes(): void {
     entry.btn.classList.toggle("active", active);
     entry.btn.setAttribute("aria-pressed", String(active));
     entry.btn.title = desc;
+    if (entry.name.textContent !== modeLabel(mode)) entry.name.textContent = modeLabel(mode);
     if (entry.desc.textContent !== desc) entry.desc.textContent = desc;
   }
-  const modeInfo = MODE_INFO[state.config.agent.mode];
-  modeDesc.textContent = `${modeInfo.label} · ${t(lang, `mode.${state.config.agent.mode}.desc`)}`;
-  composerModeNote.textContent = `${modeInfo.label.toUpperCase()} · ${
+  const currentMode = state.config.agent.mode;
+  modeDesc.textContent = `${modeLabel(currentMode)} · ${modeDescription(currentMode)}`;
+  composerModeNote.textContent = `${modeLabel(currentMode).toLocaleUpperCase(uiLocale(lang))} · ${
     currentRunDry || state.config.agent.mode === "dry_run" || state.config.agent.mode === "guide"
       ? t(lang, "mode.input_disabled")
       : t(lang, "mode.input_enabled")
@@ -987,7 +1015,7 @@ function requestMode(mode: AgentMode): void {
   const lang = activeLang();
   if (info.confirm) {
     openConfirm(
-      t(lang, "mode.confirm_title", { mode: info.label }),
+      t(lang, "mode.confirm_title", { mode: modeLabel(mode) }),
       t(lang, `mode.${mode}.confirm`),
       t(lang, "mode.enable"),
       () => {
@@ -1075,15 +1103,15 @@ function computeBlockers(): { code: string; message: string }[] {
   const active = state.providers.find((provider) => provider.active);
   const list = active
     ? [...active.blockers]
-    : [{ code: "provider_missing", message: "Etkin sağlayıcı profili bulunamadı." }];
+    : [{ code: "provider_missing", message: lx("Etkin sağlayıcı profili bulunamadı.") }];
   const mode = state.config.agent.mode;
   if (mode === "background" || mode === "drive" || mode === "live") {
     if (!state.helper.running) {
-      list.push({ code: "helper_unavailable", message: "Yardımcı çalışmıyor; girdi modları kullanılamaz." });
+      list.push({ code: "helper_unavailable", message: lx("Yardımcı çalışmıyor; girdi modları kullanılamaz.") });
     } else if (!state.killSwitch.armed) {
       list.push({
         code: "helper_disarmed",
-        message: "Acil durdurma tetiklendi; yardımcıyı yeniden kurmadan girdi modları kullanılamaz.",
+        message: lx("Acil durdurma tetiklendi; yardımcıyı yeniden kurmadan girdi modları kullanılamaz."),
       });
     }
   }
@@ -1103,19 +1131,19 @@ function showComposerError(message: string | null): void {
 function livePhaseLabel(phase: VoicePhase): string {
   switch (phase) {
     case "starting":
-      return "Hazırlanıyor…";
+      return lx("Hazırlanıyor…");
     case "listening":
-      return "Dinliyor — konuşabilirsiniz";
+      return lx("Dinliyor — konuşabilirsiniz");
     case "hearing":
-      return "Sizi duyuyorum…";
+      return lx("Sizi duyuyorum…");
     case "thinking":
-      return "Düşünüyor…";
+      return lx("Düşünüyor…");
     case "speaking":
-      return "Yanıtlıyor…";
+      return lx("Yanıtlıyor…");
     case "error":
-      return "Ses hatası";
+      return lx("Ses hatası");
     default:
-      return "Canlı ses kapalı";
+      return lx("Canlı ses kapalı");
   }
 }
 
@@ -1125,32 +1153,32 @@ function livePhaseShort(phase: VoicePhase): string {
       return "HAZIRLANIYOR";
     case "listening":
     case "hearing":
-      return "DİNLİYOR";
+      return lx("DİNLİYOR");
     case "thinking":
-      return "DÜŞÜNÜYOR";
+      return lx("DÜŞÜNÜYOR");
     case "speaking":
-      return "KONUŞUYOR";
+      return lx("KONUŞUYOR");
     default:
       return "HAZIR";
   }
 }
 
 function whisperSetupText(whisper: HostState["voice"]["whisper"]): { text: string; active: boolean } {
-  const step = whisper.step === "engine" ? "motor" : whisper.step === "model" ? "model" : "hazırlık";
+  const step = whisper.step === "engine" ? lx("motor") : whisper.step === "model" ? lx("model") : lx("hazırlık");
   switch (whisper.phase) {
     case "downloading":
       return {
-        text: `Yerel Whisper indiriliyor · ${step} · %${Math.round(whisper.percent)}`,
+        text: lxT("Yerel Whisper indiriliyor · {{0}} · %{{1}}", [step, Math.round(whisper.percent)]),
         active: true,
       };
     case "verifying":
-      return { text: "Yerel Whisper doğrulanıyor (SHA-256)…", active: true };
+      return { text: lx("Yerel Whisper doğrulanıyor (SHA-256)…"), active: true };
     case "extracting":
-      return { text: "Yerel Whisper açılıyor…", active: true };
+      return { text: lx("Yerel Whisper açılıyor…"), active: true };
     case "starting":
-      return { text: "Yerel Whisper başlatılıyor…", active: true };
+      return { text: lx("Yerel Whisper başlatılıyor…"), active: true };
     case "error":
-      return { text: `Whisper hazır değil: ${whisper.error ?? "bilinmeyen hata"}`, active: false };
+      return { text: lxT("Whisper hazır değil: {{0}}", [(whisper.error ?? lx("bilinmeyen hata"))]), active: false };
     default:
       return { text: "", active: false };
   }
@@ -1165,7 +1193,7 @@ function renderComposer(): void {
     runBlockers.append(h("div", "blocker", blocker.message));
   }
   runButton.disabled = busy || blockers.length > 0;
-  runButton.textContent = busy ? "Durdur" : "Çalıştır";
+  runButton.textContent = (busy ? lx("Durdur") : lx("Çalıştır"));
   runButton.className = busy ? "btn btn-danger" : "btn btn-primary";
 
   const activeProv = state.providers.find((provider) => provider.active);
@@ -1197,7 +1225,7 @@ function renderComposer(): void {
       : "btn btn-ghost btn-listening"
     : "btn btn-ghost";
   micButton.setAttribute("aria-pressed", String(micMuted ? false : voice.listening));
-  let micLabel = "Sesli komut";
+  let micLabel = lx("Sesli komut");
   if (voice.listening) {
     if (live.active) {
       if (live.muted) {
@@ -1205,44 +1233,32 @@ function renderComposer(): void {
       } else {
         switch (live.phase) {
           case "starting":
-            micLabel = "Hazırlanıyor…";
+            micLabel = lx("Hazırlanıyor…");
             break;
           case "thinking":
-            micLabel = "Düşünüyor…";
+            micLabel = lx("Düşünüyor…");
             break;
           case "speaking":
-            micLabel = "Konuşuyor…";
+            micLabel = lx("Konuşuyor…");
             break;
           default:
-            micLabel = "Dinliyorum…";
+            micLabel = lx("Dinliyorum…");
         }
       }
     } else {
-      micLabel = "Dinliyorum…";
+      micLabel = lx("Dinliyorum…");
     }
   }
   micButton.textContent = micLabel;
-  micButton.title = !voice.enabled
-    ? "Sesli komut kapalı (Ayarlar → Ses)"
-    : voice.stt.mode === "off"
-      ? "Konuşma tanıma kapalı (Ayarlar → Ses)"
-      : voice.stt.mode === "provider"
-        ? "Sağlayıcı konuşma tanıma bağlı değil; yerel Whisper'ı seçin"
-        : voice.listening
-          ? live.active
-            ? live.muted
-              ? "Mikrofonu aç"
-              : "Mikrofonu kapat (sessiz)"
-            : "Dinlemeyi durdur"
-          : "Sesli komut başlat";
+  micButton.title = (!voice.enabled ? lx("Sesli komut kapalı (Ayarlar → Ses)") : (voice.stt.mode === "off" ? lx("Konuşma tanıma kapalı (Ayarlar → Ses)") : (voice.stt.mode === "provider" ? lx("Sağlayıcı konuşma tanıma bağlı değil; yerel Whisper'ı seçin") : (voice.listening ? (live.active ? (live.muted ? lx("Mikrofonu aç") : lx("Mikrofonu kapat (sessiz)")) : lx("Dinlemeyi durdur")) : lx("Sesli komut başlat")))));
 
   // Live voice bar: phase, waveform (level driven from host IPC), partial
   // caption and local Whisper setup progress.
   voiceLive.hidden = !live.active;
   voiceStopButton.disabled = !live.active;
   if (live.active) {
-    voicePhase.textContent = live.muted ? "Sessiz" : livePhaseLabel(live.phase);
-    voiceModeTag.textContent = live.muted ? "SESSİZ" : "CANLI";
+    voicePhase.textContent = (live.muted ? lx("Sessiz") : livePhaseLabel(live.phase));
+    voiceModeTag.textContent = (live.muted ? lx("SESSİZ") : lx("CANLI"));
     const caption = live.muted
       ? ""
       : liveCaption.trim() || (live.phase === "speaking" || live.phase === "thinking" ? liveReply.trim() : "");
@@ -1258,15 +1274,7 @@ function renderComposer(): void {
   }
 
   taskInput.disabled = busy;
-  sessionStatus.textContent = busy
-    ? "ÇALIŞIYOR"
-    : live.active
-      ? live.muted
-        ? "SESSİZ"
-        : livePhaseShort(live.phase)
-      : voice.listening
-        ? "DİNLİYOR"
-        : "HAZIR";
+  sessionStatus.textContent = (busy ? lx("ÇALIŞIYOR") : (live.active ? (live.muted ? lx("SESSİZ") : livePhaseShort(live.phase)) : (voice.listening ? lx("DİNLİYOR") : lx("HAZIR"))));
 }
 
 function applyVoiceLevel(level: { rms: number; peak: number; speaking: boolean }): void {
@@ -1357,7 +1365,7 @@ function handleVoiceCaptureCommand(command: VoiceCaptureCommand): void {
               : "mic_failed";
           // A superseded start (stopped or restarted mid-open) is not an error.
           if (code === "mic_stopped") return;
-          const message = error instanceof Error ? error.message : "Mikrofon açılamadı.";
+          const message = error instanceof Error ? error.message : lx("Mikrofon açılamadı.");
           skyfall.sendVoiceCaptureEvent({ type: "error", code, message });
         },
       );
@@ -1388,7 +1396,7 @@ async function runTask(): Promise<void> {
   }
   const task = taskInput.value.trim();
   if (!task) {
-    showComposerError("Önce bir görev yazın.");
+    showComposerError(lx("Önce bir görev yazın."));
     taskInput.focus();
     return;
   }
@@ -1402,7 +1410,7 @@ async function runTask(): Promise<void> {
     renderPaletteIfVisible();
   } else {
     showComposerError(result.message);
-    appendActivity("warn", "Çalıştırma başlatılamadı.", `${result.code}: ${result.message}`);
+    appendActivity("warn", lx("Çalıştırma başlatılamadı."), `${result.code}: ${result.message}`);
   }
 }
 
@@ -1418,7 +1426,7 @@ function updateApprovalCountdown(): void {
   if (!pendingApproval) return;
   const remaining = Math.max(0, Math.ceil((pendingApproval.expiresAt - Date.now()) / 1000));
   approvalCountdown.textContent =
-    remaining > 0 ? `${remaining} sn içinde yanıtlayın` : "süre doldu";
+    (remaining > 0 ? lxT("{{0}} sn içinde yanıtlayın", [remaining]) : lx("süre doldu"));
 }
 
 /* ---------- Status rail ---------- */
@@ -1430,26 +1438,22 @@ function renderRail(): void {
 
   railProviderBadge.replaceChildren(
     active
-      ? badge(active.local ? "YEREL" : "BULUT", active.local ? "mint" : "amber")
-      : badge("YOK", "danger"),
+      ? badge((active.local ? lx("YEREL") : lx("BULUT")), active.local ? "mint" : "amber")
+      : badge(lx("YOK"), "danger"),
   );
   railProvider.replaceChildren();
   if (!active) {
-    railProvider.append(h("div", "rail-main", "Sağlayıcı profili bulunamadı."));
+    railProvider.append(h("div", "rail-main", lx("Sağlayıcı profili bulunamadı.")));
   } else {
     railProvider.append(
       h("div", "rail-main", `${active.id} · ${active.model}`),
       h("div", "rail-sub mono", active.baseUrl),
-      kv("İzin", active.consentRequired ? (active.consentGiven ? "verildi" : "gerekli") : "yerel (gerekmez)"),
+      kv(lx("İzin"), (active.consentRequired ? ((active.consentGiven ? lx("verildi") : lx("gerekli"))) : lx("yerel (gerekmez)"))),
       kv(
-        "API anahtarı",
-        active.apiKeyConfigured
-          ? state.vault.persistent
-            ? "şifreli kasada"
-            : "oturumda"
-          : "tanımsız",
+        lx("API anahtarı"),
+        (active.apiKeyConfigured ? (state.vault.persistent ? lx("şifreli kasada") : lx("oturumda")) : lx("tanımsız")),
       ),
-      kv("Kare paylaşımı", active.framesAllowed ? "izinli" : "kapalı"),
+      kv(lx("Kare paylaşımı"), (active.framesAllowed ? lx("izinli") : lx("kapalı"))),
     );
     if (active.blockers.length > 0) {
       const list = h("ul", "blocker-list");
@@ -1462,22 +1466,22 @@ function renderRail(): void {
   const consentCount = consentValues.filter(Boolean).length;
   railPrivacy.replaceChildren(
     statRow([
-      ["0", "Telemetri"],
-      ["RAM", "Kareler"],
-      [cfg.privacy.shareFramesWithCloud ? "AÇIK" : "KAPALI", "Bulut kare"],
+      ["0", lx("Telemetri")],
+      [lx("RAM"), lx("Kareler")],
+      [(cfg.privacy.shareFramesWithCloud ? lx("AÇIK") : lx("KAPALI")), lx("Bulut kare")],
     ]),
-    kv("Yazılan metin", cfg.privacy.storeTypedText ? "depolanır" : "maskeli"),
-    kv("Ekran görüntüsü", cfg.privacy.storeScreenshots ? "kaydedilir" : "RAM'de"),
-    kv("Bulut ses", cfg.privacy.shareAudioWithCloud ? "açık" : "kapalı"),
-    kv("Yerel mod", cfg.privacy.localOnly ? "açık · yalnız loopback" : "kapalı"),
-    kv("Sağlayıcı izni", `${consentCount}/${consentValues.length} açık`),
+    kv(lx("Yazılan metin"), (cfg.privacy.storeTypedText ? lx("depolanır") : lx("maskeli"))),
+    kv(lx("Ekran görüntüsü"), (cfg.privacy.storeScreenshots ? lx("kaydedilir") : lx("RAM'de"))),
+    kv(lx("Bulut ses"), (cfg.privacy.shareAudioWithCloud ? lx("açık") : lx("kapalı"))),
+    kv(lx("Yerel mod"), (cfg.privacy.localOnly ? lx("açık · yalnız loopback") : lx("kapalı"))),
+    kv(lx("Sağlayıcı izni"), lxT("{{0}}/{{1}} açık", [consentCount, consentValues.length])),
   );
 
   const perception = state.perception;
   const live = perception.active;
   railCaptureBadge.replaceChildren(
     badge(
-      live ? "CANLI" : cfg.capture.backend.toUpperCase(),
+      (live ? lx("CANLI") : cfg.capture.backend.toUpperCase()),
       live
         ? "mint"
         : cfg.capture.backend === "auto" || cfg.capture.backend === "dxgi"
@@ -1487,71 +1491,55 @@ function renderRail(): void {
   );
   const captureRows: HTMLDivElement[] = [
     statRow([
-      [live ? perception.achievedFps.toFixed(0) : String(cfg.capture.targetFps), "FPS"],
+      [live ? perception.achievedFps.toFixed(0) : String(cfg.capture.targetFps), lx("FPS")],
       [
-        live ? `${perception.avgFrameMs.toFixed(1)}ms` : `${cfg.capture.frameBudgetMs}ms`,
-        live ? "Ort. kare" : "Bütçe",
+        (live ? lxT("{{0}}ms", [perception.avgFrameMs.toFixed(1)]) : lxT("{{0}}ms", [cfg.capture.frameBudgetMs])),
+        (live ? lx("Ort. kare") : lx("Bütçe")),
       ],
       [
         live
           ? `${perception.ringSize}/${perception.ringCapacity}`
           : String(cfg.capture.ringBufferFrames),
-        "Ring",
+        lx("Ring"),
       ],
     ]),
-    kv("Çözünürlük sınırı", `${cfg.capture.maxWidth}×${cfg.capture.maxHeight}`),
+    kv(lx("Çözünürlük sınırı"), `${cfg.capture.maxWidth}×${cfg.capture.maxHeight}`),
     kv(
-      "Hedefler",
-      perception.frames > 0
-        ? `${perception.targets} hedef · ${perception.scans} tarama${
-            perception.lastScanMs !== undefined ? ` · ${perception.lastScanMs}ms` : ""
-          }`
-        : cfg.vision.somEnabled
-          ? `SoM · ${cfg.vision.somMaxTargets}`
-          : "kapalı",
+      lx("Hedefler"),
+      (perception.frames > 0 ? lxT("{{0}} hedef · {{1}} tarama{{2}}", [perception.targets, perception.scans, (perception.lastScanMs !== undefined ? lxT(" · {{0}}ms", [perception.lastScanMs]) : "")]) : (cfg.vision.somEnabled ? lxT("SoM · {{0}}", [cfg.vision.somMaxTargets]) : lx("kapalı"))),
     ),
     kv(
-      "OCR",
-      !cfg.vision.ocrEnabled || cfg.vision.ocrBackend === "off"
-        ? "kapalı"
-        : perception.ocrRuns > 0
-          ? `${perception.ocrBackend ?? cfg.vision.ocrBackend} · ${perception.ocrRuns} tur · ${perception.ocrLines} satır${
-              perception.ocrMs !== undefined ? ` · ${perception.ocrMs}ms` : ""
-            }`
-          : live && perception.active
-            ? `${cfg.vision.ocrBackend} · ilk tur bekleniyor`
-            : `${cfg.vision.ocrBackend} · hazır`,
+      lx("OCR"),
+      (!cfg.vision.ocrEnabled || cfg.vision.ocrBackend === "off" ? lx("kapalı") : (perception.ocrRuns > 0 ? lxT("{{0}} · {{1}} tur · {{2}} satır{{3}}", [(perception.ocrBackend ?? cfg.vision.ocrBackend), perception.ocrRuns, perception.ocrLines, (perception.ocrMs !== undefined ? lxT(" · {{0}}ms", [perception.ocrMs]) : "")]) : (live && perception.active ? lxT("{{0}} · ilk tur bekleniyor", [cfg.vision.ocrBackend]) : lxT("{{0}} · hazır", [cfg.vision.ocrBackend])))),
     ),
   ];
-  if (perception.captureError) captureRows.push(kv("Yakalama hatası", perception.captureError));
-  else if (live) captureRows.push(kv("Kare bütçesi", `${perception.overBudgetFrames} aşım`));
-  if (perception.scanError) captureRows.push(kv("Tarama hatası", perception.scanError));
-  if (perception.ocrError) captureRows.push(kv("OCR hatası", perception.ocrError));
+  if (perception.captureError) captureRows.push(kv(lx("Yakalama hatası"), perception.captureError));
+  else if (live) captureRows.push(kv(lx("Kare bütçesi"), lxT("{{0}} aşım", [perception.overBudgetFrames])));
+  if (perception.scanError) captureRows.push(kv(lx("Tarama hatası"), perception.scanError));
+  if (perception.ocrError) captureRows.push(kv(lx("OCR hatası"), perception.ocrError));
   railCapture.replaceChildren(...captureRows);
 
   const ks = cfg.safety.killSwitch;
   railSafety.replaceChildren(
-    h("div", "rail-main", `Esc ×${ks.presses} · ${ks.windowMs} ms`),
+    h("div", "rail-main", lxT("Esc ×{{0}} · {{1}} ms", [ks.presses, ks.windowMs])),
     h(
       "div",
       "rail-sub",
-      state.killSwitch.armed
-        ? "Hazır: iki Esc basışı tüm eylemleri keser."
-        : "Devre dışı: yardımcı kapalı ya da acil durdurma tetiklendi.",
+      (state.killSwitch.armed ? lx("Hazır: iki Esc basışı tüm eylemleri keser.") : lx("Devre dışı: yardımcı kapalı ya da acil durdurma tetiklendi.")),
     ),
-    kv("Onay zaman aşımı", `${Math.round(cfg.safety.approvalTimeoutMs / 1000)} sn`),
-    kv("Güvenli alanlar", "kilitli · asla yazılmaz"),
+    kv(lx("Onay zaman aşımı"), lxT("{{0}} sn", [Math.round(cfg.safety.approvalTimeoutMs / 1000)])),
+    kv(lx("Güvenli alanlar"), lx("kilitli · asla yazılmaz")),
   );
 
   const summary = [
-    active ? `${active.id} · ${active.model}` : "sağlayıcı yok",
+    active ? `${active.id} · ${active.model}` : lx("sağlayıcı yok"),
     cfg.privacy.localOnly
-      ? "yalnızca yerel"
+      ? lx("yalnızca yerel")
       : cfg.privacy.shareFramesWithCloud
-        ? "bulut kare paylaşımı açık"
-        : "kareler RAM'de",
-    live ? `${perception.achievedFps.toFixed(0)} FPS canlı` : `${cfg.capture.targetFps} FPS hedef`,
-    state.killSwitch.armed ? `Esc ×${ks.presses} hazır` : "acil durdurma devrede",
+        ? lx("bulut kare paylaşımı açık")
+        : lx("kareler RAM'de"),
+    live ? lxT("{{0}} FPS canlı", [perception.achievedFps.toFixed(0)]) : lxT("{{0}} FPS hedef", [cfg.capture.targetFps]),
+    state.killSwitch.armed ? lxT("Esc ×{{0}} hazır", [ks.presses]) : lx("acil durdurma devrede"),
   ].join(" · ");
   statusSummary.textContent = summary;
   statusSummary.title = summary;
@@ -1585,29 +1573,28 @@ function showKillBanner(ts: number): void {
   lastKillTs = ts;
   killBanner.hidden = false;
   const presses = state?.config.safety.killSwitch.presses ?? 2;
-  killBannerDetail.textContent = `Esc ×${presses} algılandı (${timeLabel(ts)}); tüm eylemler durduruldu ve yardımcı devre dışı bırakıldı.`;
-  appendActivity("danger", "Acil durdurma tetiklendi — tüm eylemler kesildi.", `Esc ×${presses} · ${timeLabel(ts)}`, ts);
+  killBannerDetail.textContent = lxT("Esc ×{{0}} algılandı ({{1}}); tüm eylemler durduruldu ve yardımcı devre dışı bırakıldı.", [presses, timeLabel(ts)]);
+  appendActivity("danger", lx("Acil durdurma tetiklendi — tüm eylemler kesildi."), lxT("Esc ×{{0}} · {{1}}", [presses, timeLabel(ts)]), ts);
 }
 
 /* ---------- State application ---------- */
 
-function resolveTheme(theme: "dark" | "light" | "system"): "dark" | "light" {
-  if (theme === "light") return "light";
-  if (theme === "dark") return "dark";
-  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+function prefersLightScheme(): boolean {
+  return window.matchMedia("(prefers-color-scheme: light)").matches;
+}
+
+function applyThemeCandidate(theme: string, custom: CustomThemeLike): void {
+  applyThemeToDocument(document.documentElement, theme, custom, prefersLightScheme());
 }
 
 function applyTheme(): void {
   if (!state) return;
-  const theme = resolveTheme(state.config.general.theme);
-  if (document.documentElement.dataset.theme !== theme) {
-    document.documentElement.dataset.theme = theme;
-  }
+  applyThemeCandidate(state.config.general.theme, state.config.general.customTheme);
 }
 
 function applyState(next: HostState): void {
   state = next;
-  const lang = activeLang();
+  const lang = setCurrentLanguage(activeLang());
   const langChanged = appliedLang !== lang;
   if (langChanged) {
     appliedLang = lang;
@@ -1624,12 +1611,10 @@ function applyState(next: HostState): void {
   }
   if (next.configLoadError && !configWarningShown) {
     configWarningShown = true;
-    appendActivity("warn", "Ayar dosyası okunamadı; varsayılanlar kullanılıyor.", next.configLoadError);
+    appendActivity("warn", lx("Ayar dosyası okunamadı; varsayılanlar kullanılıyor."), next.configLoadError);
   }
   configPath.textContent = next.configPath;
-  keyStorageNote.textContent = next.vault.persistent
-    ? t(lang, "settings.vault_note")
-    : "Kasa kullanılamıyor: API anahtarları yalnızca oturum belleğinde tutulur.";
+  keyStorageNote.textContent = (next.vault.persistent ? t(lang, "settings.vault_note") : lx("Kasa kullanılamıyor: API anahtarları yalnızca oturum belleğinde tutulur."));
   keyStorageNote.title = next.vault.error ?? "";
   renderAll(langChanged);
   if (
@@ -1663,19 +1648,19 @@ function renderAll(forceLang = false): void {
 function voiceStopReasonLabel(reason: Extract<VoiceEvent, { kind: "stopped" }>["reason"]): string {
   switch (reason) {
     case "no_speech":
-      return "Konuşma algılanmadı.";
+      return lx("Konuşma algılanmadı.");
     case "timeout":
-      return "Zaman aşımı.";
+      return lx("Zaman aşımı.");
     case "rejected":
-      return "Konuşma anlaşılamadı.";
+      return lx("Konuşma anlaşılamadı.");
     case "wake_word":
-      return "Uyandırma kelimesi duyulmadı; komut yok sayıldı.";
+      return lx("Uyandırma kelimesi duyulmadı; komut yok sayıldı.");
     case "empty":
-      return "Komut boş.";
+      return lx("Komut boş.");
     case "disabled":
-      return "Ses kapalı.";
+      return lx("Ses kapalı.");
     default:
-      return "Dinleme durduruldu.";
+      return lx("Dinleme durduruldu.");
   }
 }
 
@@ -1686,16 +1671,8 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
       liveReply = "";
       appendActivity(
         "info",
-        event.source === "hotkey"
-          ? "Dinleniyor…"
-          : state?.voice.live.available
-            ? "Canlı ses başlatıldı."
-            : "Dinleniyor…",
-        event.source === "hotkey"
-          ? `Kısayol: ${state?.config.voice.hotkey ?? ""}`
-          : state?.voice.live.available
-            ? "Mikrofon açık; konuşmaya hazır."
-            : "Mikrofon düğmesi",
+        (event.source === "hotkey" ? lx("Dinleniyor…") : (state?.voice.live.available ? lx("Canlı ses başlatıldı.") : lx("Dinleniyor…"))),
+        (event.source === "hotkey" ? lxT("Kısayol: {{0}}", [(state?.config.voice.hotkey ?? "")]) : (state?.voice.live.available ? lx("Mikrofon açık; konuşmaya hazır.") : lx("Mikrofon düğmesi"))),
         at,
       );
       renderComposer();
@@ -1703,7 +1680,7 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
     case "stopped":
       liveCaption = "";
       liveReply = "";
-      appendActivity("info", "Dinleme bitti.", voiceStopReasonLabel(event.reason), at);
+      appendActivity("info", lx("Dinleme bitti."), voiceStopReasonLabel(event.reason), at);
       renderComposer();
       return;
     case "transcript":
@@ -1711,8 +1688,8 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
       liveReply = "";
       appendActivity(
         "info",
-        "Sesli komut",
-        `${event.wake ? "uyandırma kelimesiyle · " : ""}${truncate(event.text, 160)}`,
+        lx("Sesli komut"),
+        `${event.wake ? lx("uyandırma kelimesiyle · ") : ""}${truncate(event.text, 160)}`,
         at,
       );
       renderComposer();
@@ -1727,7 +1704,7 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
       return;
     case "reply":
       liveReply = "";
-      appendActivity("say", `Skyfall: ${truncate(event.text, 200)}`, undefined, at);
+      appendActivity("say", lxT("Skyfall: {{0}}", [truncate(event.text, 200)]), undefined, at);
       renderComposer();
       return;
     case "phase":
@@ -1740,7 +1717,7 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
     case "barge_in":
       liveCaption = "";
       liveReply = "";
-      appendActivity("info", "Söz kesildi.", "Skyfall sustu; yeni komut dinleniyor.", at);
+      appendActivity("info", lx("Söz kesildi."), lx("Skyfall sustu; yeni komut dinleniyor."), at);
       renderComposer();
       return;
     case "speech":
@@ -1748,7 +1725,7 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
     case "error":
       appendActivity(
         "warn",
-        event.scope === "stt" ? "Ses tanıma hatası" : "Seslendirme hatası",
+        (event.scope === "stt" ? lx("Ses tanıma hatası") : lx("Seslendirme hatası")),
         `${event.code}: ${event.message}`,
         at,
       );
@@ -1766,7 +1743,7 @@ function handleAgentEvent(event: AgentEventView): void {
       showComposerError(null);
       appendActivity(
         "info",
-        `Görev başlatıldı · ${MODE_INFO[event.mode].label}`,
+        lxT("Görev başlatıldı · {{0}}", [modeLabel(event.mode)]),
         `${event.providerId} / ${event.model} — ${truncate(event.task, 160)}`,
         event.at,
       );
@@ -1777,7 +1754,7 @@ function handleAgentEvent(event: AgentEventView): void {
     case "provider_fallback":
       appendActivity(
         "warn",
-        `Sağlayıcı yedeğe geçti · ${event.from} → ${event.to}`,
+        lxT("Sağlayıcı yedeğe geçti · {{0}} → {{1}}", [event.from, event.to]),
         `${event.model ? `${event.model} · ` : ""}${event.reason}`,
         event.at,
       );
@@ -1789,7 +1766,7 @@ function handleAgentEvent(event: AgentEventView): void {
       denyButton.disabled = false;
       approvalPanel.hidden = false;
       updateApprovalCountdown();
-      appendActivity("approval", "Onay bekleniyor.", formatAction(event.action), event.at);
+      appendActivity("approval", lx("Onay bekleniyor."), formatAction(event.action), event.at);
       return;
     case "approval_resolved": {
       if (pendingApproval?.requestId === event.requestId) {
@@ -1797,12 +1774,12 @@ function handleAgentEvent(event: AgentEventView): void {
         approvalPanel.hidden = true;
       }
       const label = event.approved
-        ? "Onay verildi."
+        ? lx("Onay verildi.")
         : event.reason === "timeout"
-          ? "Onay zaman aşımına uğradı; eylem reddedildi."
+          ? lx("Onay zaman aşımına uğradı; eylem reddedildi.")
           : event.reason === "cancelled"
-            ? "Onay iptal edildi."
-            : "Onay reddedildi.";
+            ? lx("Onay iptal edildi.")
+            : lx("Onay reddedildi.");
       appendActivity(event.approved ? "success" : "warn", label, undefined, event.at);
       return;
     }
@@ -1810,12 +1787,12 @@ function handleAgentEvent(event: AgentEventView): void {
       busy = false;
       pendingApproval = null;
       approvalPanel.hidden = true;
-      const parts = [`${event.executed} adım`, `${event.turns} tur`];
+      const parts = [lxT("{{0}} adım", [event.executed]), lxT("{{0}} tur", [event.turns])];
       if (event.message) parts.push(event.message);
       if (event.error) parts.push(event.error);
       appendActivity(
         event.status === "done" ? "success" : event.status === "aborted" || event.status === "blocked" ? "warn" : "danger",
-        `Oturum bitti · ${statusLabel(event.status)}`,
+        lxT("Oturum bitti · {{0}}", [statusLabel(event.status)]),
         parts.join(" · "),
         event.at,
       );
@@ -1828,14 +1805,14 @@ function handleAgentEvent(event: AgentEventView): void {
       const inner = event.event;
       switch (inner.type) {
         case "turn_started":
-          appendActivity("info", `Tur ${inner.turn} başladı.`, undefined, event.at);
+          appendActivity("info", lxT("Tur {{0}} başladı.", [inner.turn]), undefined, event.at);
           return;
         case "thought":
-          appendActivity("info", `Düşünüyor · tur ${inner.turn}`, undefined, event.at);
+          appendActivity("info", lxT("Düşünüyor · tur {{0}}", [inner.turn]), undefined, event.at);
           return;
         case "action": {
           const record = inner.record;
-          const prefix = currentRunDry ? "Planlandı (girdi yok)" : "Uygulandı";
+          const prefix = currentRunDry ? lx("Planlandı (girdi yok)") : lx("Uygulandı");
           const target = record.target
             ? ` → (${Math.round(record.target.x)}, ${Math.round(record.target.y)})`
             : "";
@@ -1853,26 +1830,26 @@ function handleAgentEvent(event: AgentEventView): void {
           return;
         }
         case "say":
-          appendActivity("say", `Skyfall: ${inner.text}`, undefined, event.at);
-          pushPaletteAction("say", "Skyfall konuşur", truncate(inner.text, 180));
+          appendActivity("say", lxT("Skyfall: {{0}}", [inner.text]), undefined, event.at);
+          pushPaletteAction("say", lx("Skyfall konuşur"), truncate(inner.text, 180));
           return;
         case "blocked":
           appendActivity(
             "danger",
-            `Engellendi · ${blockedReasonLabel(inner.reason)}`,
+            lxT("Engellendi · {{0}}", [blockedReasonLabel(inner.reason)]),
             formatAction(inner.action),
             event.at,
           );
           return;
         case "done":
-          appendActivity("success", "Tamamlandı.", inner.message, event.at);
-          pushPaletteAction("done", "Görev tamamlandı", inner.message ?? "Tamamlandı");
+          appendActivity("success", lx("Tamamlandı."), inner.message, event.at);
+          pushPaletteAction("done", lx("Görev tamamlandı"), (inner.message ?? lx("Tamamlandı")));
           return;
         case "notice":
-          appendActivity("info", "Bilgi", inner.message, event.at);
+          appendActivity("info", lx("Bilgi"), inner.message, event.at);
           return;
         case "error":
-          appendActivity("danger", "Hata", inner.message, event.at);
+          appendActivity("danger", lx("Hata"), inner.message, event.at);
           return;
         case "approval_required":
           return;
@@ -2140,7 +2117,7 @@ function renderFieldDef(def: FieldDef): HTMLElement {
       const raw = input.value.trim();
       const parsed = Number(raw);
       if (!raw || !Number.isFinite(parsed)) {
-        setSaveStatus("Geçerli bir sayı girin.", "error");
+        setSaveStatus(lx("Geçerli bir sayı girin."), "error");
         renderSettingsTab(true);
         return;
       }
@@ -2201,27 +2178,27 @@ function setSaveStatus(text: string, tone: "ok" | "error" | null): void {
 
 async function savePatch(patch: unknown): Promise<void> {
   if (!state) return;
-  setSaveStatus("Kaydediliyor…", null);
+  setSaveStatus(lx("Kaydediliyor…"), null);
   try {
     const result = await skyfall.updateConfig(patch);
     if (!result.ok) {
-      const msg = result.errors[0] ?? "Kayıt başarısız.";
+      const msg = result.errors[0] ?? lx("Kayıt başarısız.");
       setSaveStatus(msg, "error");
       if (settingsDrawer.hidden) {
         showComposerError(msg);
-        appendActivity("danger", "Ayar kaydedilemedi", msg);
+        appendActivity("danger", lx("Ayar kaydedilemedi"), msg);
       }
       renderSettingsTab(true);
       return;
     }
     applyState(result.state);
-    setSaveStatus("Kaydedildi.", "ok");
+    setSaveStatus(lx("Kaydedildi."), "ok");
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     setSaveStatus(msg, "error");
     if (settingsDrawer.hidden) {
       showComposerError(msg);
-      appendActivity("danger", "Ayar kaydedilemedi", msg);
+      appendActivity("danger", lx("Ayar kaydedilemedi"), msg);
     }
   }
 }
@@ -2290,23 +2267,23 @@ function calibrationSummaryLabel(): string {
 
 function appendCalibrationControls(panel: HTMLElement): void {
   const group = h("section", "settings-group");
-  group.dataset.groupTitle = "TAM KALİBRASYON";
-  group.append(h("div", "settings-group-title", "TAM KALİBRASYON"));
+  group.dataset.groupTitle = lx("TAM KALİBRASYON");
+  group.append(h("div", "settings-group-title", lx("TAM KALİBRASYON")));
   const row = h("div", "field");
   const info = h("div", "field-info");
   info.append(
-    h("span", "field-label", "14 Alanlı rastgele doğrulama ve koordinat düzeltmesi"),
+    h("span", "field-label", lx("14 Alanlı rastgele doğrulama ve koordinat düzeltmesi")),
     h(
       "span",
       "field-help",
-      `${calibrationSummaryLabel()} Eski kalibrasyonu temizler, rastgele tohumla yeni koordinat düzeltmesi çıkarır ve fare, sürükleme, klavye, pencere, dosya, UIA, görsel/OCR, ses ve güvenlik dahil 80+ testi canlı çalıştırır.`,
+      lxT("{{0}} Eski kalibrasyonu temizler, rastgele tohumla yeni koordinat düzeltmesi çıkarır ve fare, sürükleme, klavye, pencere, dosya, UIA, görsel/OCR, ses ve güvenlik dahil 80+ testi canlı çalıştırır.", [calibrationSummaryLabel()]),
     ),
   );
   const control = h("div", "field-control calibration-settings-actions");
-  const open = h("button", "btn btn-sm", "Tam kalibrasyonu aç");
+  const open = h("button", "btn btn-sm", lx("Tam kalibrasyonu aç"));
   open.type = "button";
   open.addEventListener("click", () => calibration.open());
-  const reset = h("button", "btn btn-ghost btn-sm", "Sıfırla");
+  const reset = h("button", "btn btn-ghost btn-sm", lx("Sıfırla"));
   reset.type = "button";
   reset.disabled = !calibration.hasSavedCorrection();
   reset.addEventListener("click", () => {
@@ -2414,12 +2391,9 @@ function authorityEffectiveRule(kind: ActionKind): AuthorityDecision {
 }
 
 function authorityRuleHelp(kind: ActionKind): string {
-  const lang = activeLang();
-  const base = `${t(lang, `authority.decision.${DEFAULT_RULES[kind]}`)}`;
-  if (lang !== "tr") return base;
-  const trBase = `Varsayılan: ${AUTHORITY_DECISION_LABELS[DEFAULT_RULES[kind]]}`;
-  if (kind === "hotkey") return `${trBase} · Yıkıcı kısayollar her zaman onay ister; şifre alanında her zaman engellenir.`;
-  if (kind === "window") return `${trBase} · Pencere kapatma her zaman onay ister.`;
+  const trBase = lxT("Varsayılan: {{0}}", [lx(AUTHORITY_DECISION_LABELS[DEFAULT_RULES[kind]])]);
+  if (kind === "hotkey") return lxT("{{0}} · Yıkıcı kısayollar her zaman onay ister; şifre alanında her zaman engellenir.", [trBase]);
+  if (kind === "window") return lxT("{{0}} · Pencere kapatma her zaman onay ister.", [trBase]);
   if (
     kind === "type" ||
     kind === "press" ||
@@ -2427,7 +2401,7 @@ function authorityRuleHelp(kind: ActionKind): string {
     kind === "clipboard_read" ||
     kind === "clipboard_write"
   ) {
-    return `${trBase} · Şifre alanı odaktayken her zaman engellenir.`;
+    return lxT("{{0}} · Şifre alanı odaktayken her zaman engellenir.", [trBase]);
   }
   return trBase;
 }
@@ -2504,10 +2478,10 @@ function authorityToggleRow(
   const control = h("div", "authority-row-control authority-switches");
   control.append(
     authoritySwitchButton(
-      checked ? "Açık" : "Kapalı",
+      (checked ? lx("Açık") : lx("Kapalı")),
       checked,
       label,
-      `${label}: ${checked ? "açık" : "kapalı"}`,
+      `${label}: ${checked ? lx("açık") : lx("kapalı")}`,
       onToggle,
       false,
       key,
@@ -2555,50 +2529,48 @@ function authorityProviderRow(s: HostState, provider: HostState["providers"][num
     h(
       "span",
       "authority-row-label",
-      `${provider.name} (${provider.id})${provider.active ? " · etkin" : ""}`,
+      `${provider.name} (${provider.id})${provider.active ? lx(" · etkin") : ""}`,
     ),
   );
   const frameConsent = s.config.providers.profiles[provider.id]?.consentToSendFrames === true;
   const blocker = provider.blockers[0]?.message;
   const helpText = provider.local
-    ? "Yerel uç nokta; bulut izni gerekmez."
+    ? lx("Yerel uç nokta; bulut izni gerekmez.")
     : blocker
       ? blocker
       : provider.framesAllowed
-        ? "Metin isteği ve ekran kareleri bu sağlayıcıya gönderilebilir."
-        : "Metin izni açık; ekran kareleri için kare izni ve bulut paylaşımı da gerekir.";
+        ? lx("Metin isteği ve ekran kareleri bu sağlayıcıya gönderilebilir.")
+        : lx("Metin izni açık; ekran kareleri için kare izni ve bulut paylaşımı da gerekir.");
   info.append(h("span", "authority-row-help", helpText));
   const control = h("div", "authority-row-control authority-switches");
   if (provider.local) {
-    control.append(badge("YEREL", "mint"));
+    control.append(badge(lx("YEREL"), "mint"));
   } else {
     const textConsent = s.config.privacy.providerConsent[provider.id] === true;
     control.append(
       authoritySwitchButton(
-        "Metin",
+        lx("Metin"),
         textConsent,
-        `${provider.name} metin izni`,
-        `${provider.name} metin izni: ${textConsent ? "açık" : "kapalı"}`,
+        lxT("{{0}} metin izni", [provider.name]),
+        lxT("{{0}} metin izni: {{1}}", [provider.name, (textConsent ? lx("açık") : lx("kapalı"))]),
         (next) => {
           void applyAuthorityPatch(
             { privacy: { providerConsent: { [provider.id]: next } } },
-            `${provider.name}: metin izni ${next ? "açıldı" : "kapatıldı"}.`,
+            lxT("{{0}}: metin izni {{1}}.", [provider.name, (next ? lx("açıldı") : lx("kapatıldı"))]),
           );
         },
         false,
         `provider:${provider.id}:text`,
       ),
       authoritySwitchButton(
-        "Kare",
+        lx("Kare"),
         frameConsent,
-        `${provider.name} kare izni`,
-        provider.vision
-          ? `${provider.name} ekran karesi izni: ${frameConsent ? "açık" : "kapalı"}`
-          : `${provider.name} görüntü kabul etmiyor`,
+        lxT("{{0}} kare izni", [provider.name]),
+        (provider.vision ? lxT("{{0}} ekran karesi izni: {{1}}", [provider.name, (frameConsent ? lx("açık") : lx("kapalı"))]) : lxT("{{0}} görüntü kabul etmiyor", [provider.name])),
         (next) => {
           void applyAuthorityPatch(
             { providers: { profiles: { [provider.id]: { consentToSendFrames: next } } } },
-            `${provider.name}: ekran karesi izni ${next ? "açıldı" : "kapatıldı"}.`,
+            lxT("{{0}}: ekran karesi izni {{1}}.", [provider.name, (next ? lx("açıldı") : lx("kapatıldı"))]),
           );
         },
         !provider.vision,
@@ -2613,110 +2585,110 @@ function authorityProviderRow(s: HostState, provider: HostState["providers"][num
 function authorityHelperStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
   if (!s.helper.running) {
     return {
-      text: "KAPALI",
+      text: lx("KAPALI"),
       tone: "danger",
-      detail: s.helper.lastError ?? "Yerel yardımcı çalışmıyor; gerçek tıklama ve tuş girdisi yok.",
+      detail: (s.helper.lastError ?? lx("Yerel yardımcı çalışmıyor; gerçek tıklama ve tuş girdisi yok.")),
     };
   }
   if (s.helper.dryRun === true) {
     return {
-      text: "DRY-RUN",
+      text: lx("DRY-RUN"),
       tone: "amber",
-      detail: "Yardımcı gerçek girdi uygulamıyor; yalnızca plan ve yerel algı çalışır.",
+      detail: lx("Yardımcı gerçek girdi uygulamıyor; yalnızca plan ve yerel algı çalışır."),
     };
   }
   if (s.helper.armed === false) {
     return {
-      text: "DEVRE DIŞI",
+      text: lx("DEVRE DIŞI"),
       tone: "amber",
-      detail: "Acil durdurma sonrası yardımcı yeniden etkinleştirilmedi; girdi uygulanmaz.",
+      detail: lx("Acil durdurma sonrası yardımcı yeniden etkinleştirilmedi; girdi uygulanmaz."),
     };
   }
   return {
-    text: "ETKİN",
+    text: lx("ETKİN"),
     tone: "mint",
-    detail: `Yerel yardımcı çalışıyor${s.helper.version ? ` · sürüm ${s.helper.version}` : ""}.`,
+    detail: lxT("Yerel yardımcı çalışıyor{{0}}.", [(s.helper.version ? lxT(" · sürüm {{0}}", [s.helper.version]) : "")]),
   };
 }
 
 function authorityPerceptionStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
   const p = s.perception;
-  if (p.captureError) return { text: "HATA", tone: "danger", detail: p.captureError };
+  if (p.captureError) return { text: lx("HATA"), tone: "danger", detail: p.captureError };
   if (p.active) {
     return {
-      text: "AKTİF",
+      text: lx("AKTİF"),
       tone: "mint",
-      detail: `${Math.round(p.achievedFps)}/${Math.round(p.targetFps)} FPS · ${p.frames} kare · ${p.targets} hedef · yerel, buluta gönderilmez`,
+      detail: lxT("{{0}}/{{1}} FPS · {{2}} kare · {{3}} hedef · yerel, buluta gönderilmez", [Math.round(p.achievedFps), Math.round(p.targetFps), p.frames, p.targets]),
     };
   }
-  return { text: "PASİF", tone: "muted", detail: "Ekran algısı etkin değil." };
+  return { text: lx("PASİF"), tone: "muted", detail: lx("Ekran algısı etkin değil.") };
 }
 
 function authorityDuckStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
   const d = s.voice.duck;
   const percent = Math.round(d.volume * 100);
-  const reason = AUTHORITY_DUCK_REASONS[d.reason] ?? d.reason;
+  const reason = lx(AUTHORITY_DUCK_REASONS[d.reason] ?? d.reason);
   if (!d.available) {
     return {
-      text: "KULLANILAMIYOR",
+      text: lx("KULLANILAMIYOR"),
       tone: "muted",
-      detail: d.error ?? "Yerel yardımcı sistem sesi denetimini sunmuyor.",
+      detail: (d.error ?? lx("Yerel yardımcı sistem sesi denetimini sunmuyor.")),
     };
   }
   if (!d.enabled) {
-    return { text: "KAPALI", tone: "muted", detail: "Kısma kapalı; PC sesi izlenmiyor." };
+    return { text: lx("KAPALI"), tone: "muted", detail: lx("Kısma kapalı; PC sesi izlenmiyor.") };
   }
   if (d.ducked) {
     return {
-      text: "KISILDI",
+      text: lx("KISILDI"),
       tone: "info",
-      detail: `PC sesi %${percent}${d.muted ? " (sistem sessiz)" : ""} · neden: ${reason}. Skyfall sesi asla açmaz; elle değiştirirseniz ona uyar.`,
+      detail: lxT("PC sesi %{{0}}{{1}} · neden: {{2}}. Skyfall sesi asla açmaz; elle değiştirirseniz ona uyar.", [percent, (d.muted ? lx(" (sistem sessiz)") : ""), reason]),
     };
   }
   if (d.active) {
-    return { text: "İZLENİYOR", tone: "mint", detail: `PC sesi %${percent} · neden: ${reason}.` };
+    return { text: lx("İZLENİYOR"), tone: "mint", detail: lxT("PC sesi %{{0}} · neden: {{1}}.", [percent, reason]) };
   }
-  return { text: "BEKLEMEDE", tone: "muted", detail: `PC sesi %${percent} · neden: ${reason}.` };
+  return { text: lx("BEKLEMEDE"), tone: "muted", detail: lxT("PC sesi %{{0}} · neden: {{1}}.", [percent, reason]) };
 }
 
 function authorityMicStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
   const v = s.voice;
-  const hotkey = `${v.hotkey} · ${v.hotkeyRegistered ? "kısayol kayıtlı" : `kısayol kayıtlı değil${v.hotkeyError ? ` (${v.hotkeyError})` : ""}`}`;
+  const hotkey = `${v.hotkey} · ${v.hotkeyRegistered ? lx("kısayol kayıtlı") : lxT("kısayol kayıtlı değil{{0}}", [(v.hotkeyError ? ` (${v.hotkeyError})` : "")])}`;
   if (!v.enabled) {
-    return { text: "KAPALI", tone: "muted", detail: `Ses özelliği kapalı · ${hotkey}` };
+    return { text: lx("KAPALI"), tone: "muted", detail: lxT("Ses özelliği kapalı · {{0}}", [hotkey]) };
   }
   if (v.live.active) {
     return {
-      text: "CANLI",
+      text: lx("CANLI"),
       tone: v.live.muted ? "amber" : "mint",
-      detail: `Canlı oturum${v.live.muted ? " · mikrofon sessize alındı" : ""} · ${hotkey}`,
+      detail: lxT("Canlı oturum{{0}} · {{1}}", [(v.live.muted ? lx(" · mikrofon sessize alındı") : ""), hotkey]),
     };
   }
-  if (v.listening) return { text: "DİNLİYOR", tone: "info", detail: `Mikrofon açık · ${hotkey}` };
-  if (v.speaking) return { text: "KONUŞUYOR", tone: "info", detail: `Yanıt seslendiriliyor · ${hotkey}` };
-  return { text: "HAZIR", tone: "muted", detail: `Mikrofon kapalı; kısayol veya düğmeyle açılır · ${hotkey}` };
+  if (v.listening) return { text: lx("DİNLİYOR"), tone: "info", detail: lxT("Mikrofon açık · {{0}}", [hotkey]) };
+  if (v.speaking) return { text: lx("KONUŞUYOR"), tone: "info", detail: lxT("Yanıt seslendiriliyor · {{0}}", [hotkey]) };
+  return { text: lx("HAZIR"), tone: "muted", detail: lxT("Mikrofon kapalı; kısayol veya düğmeyle açılır · {{0}}", [hotkey]) };
 }
 
 function authorityGeminiStatus(s: HostState): { text: string; tone: AuthorityTone; detail: string } {
   const g = s.voice.gemini;
   const permitted = g.permitted;
-  const key = g.keyConfigured ? "anahtar hazır" : "anahtar yok";
+  const key = g.keyConfigured ? lx("anahtar hazır") : lx("anahtar yok");
   if (!permitted) {
     return {
-      text: "İZİNSİZ",
+      text: lx("İZİNSİZ"),
       tone: "muted",
-      detail: `${g.model} · ${key} · bulut ses paylaşımı veya Google/Gemini ses izni kapalı.`,
+      detail: lxT("{{0}} · {{1}} · bulut ses paylaşımı veya Google/Gemini ses izni kapalı.", [g.model, key]),
     };
   }
   if (!g.keyConfigured) {
     return {
-      text: "İZİNLİ",
+      text: lx("İZİNLİ"),
       tone: "amber",
-      detail: `${g.model} · izin açık ama ${key}; Ayarlar → Ses bölümünden ekleyin.`,
+      detail: lxT("{{0}} · izin açık ama {{1}}; Ayarlar → Ses bölümünden ekleyin.", [g.model, key]),
     };
   }
   return {
-    text: g.active ? "ETKİN" : "HAZIR",
+    text: (g.active ? lx("ETKİN") : lx("HAZIR")),
     tone: "mint",
     detail: `${g.model} · ${key}${g.error ? ` · ${g.error}` : ""}`,
   };
@@ -2726,20 +2698,20 @@ function authorityIntegrationStatus(s: HostState): { text: string; tone: Authori
   const info = s.integrations;
   const where = `${info.host}:${info.port}`;
   const parts = [
-    `MCP ${info.mcpEnabled ? "açık" : "kapalı"}`,
-    `CLI ${info.cliEnabled ? "açık" : "kapalı"}`,
-    `token ${info.tokenAvailable ? "hazır" : "yok"}`,
+    lxT("MCP {{0}}", [(info.mcpEnabled ? lx("açık") : lx("kapalı"))]),
+    lxT("CLI {{0}}", [(info.cliEnabled ? lx("açık") : lx("kapalı"))]),
+    lxT("token {{0}}", [(info.tokenAvailable ? lx("hazır") : lx("yok"))]),
   ];
   if (info.error) {
-    return { text: "HATA", tone: "danger", detail: `${info.error} · ${where} · ${parts.join(" · ")}` };
+    return { text: lx("HATA"), tone: "danger", detail: `${info.error} · ${where} · ${parts.join(" · ")}` };
   }
   if (info.running) {
-    return { text: "ÇALIŞIYOR", tone: "mint", detail: `${where} · ${parts.join(" · ")}` };
+    return { text: lx("ÇALIŞIYOR"), tone: "mint", detail: `${where} · ${parts.join(" · ")}` };
   }
   if (info.mcpEnabled || info.cliEnabled) {
-    return { text: "BAŞLATILIYOR", tone: "amber", detail: `${where} · ${parts.join(" · ")}` };
+    return { text: lx("BAŞLATILIYOR"), tone: "amber", detail: `${where} · ${parts.join(" · ")}` };
   }
-  return { text: "KAPALI", tone: "muted", detail: "Yerel köprü kapalı; dış erişim yok." };
+  return { text: lx("KAPALI"), tone: "muted", detail: lx("Yerel köprü kapalı; dış erişim yok.") };
 }
 
 function authoritySummaryBadges(s: HostState): HTMLSpanElement[] {
@@ -2755,28 +2727,28 @@ function authoritySummaryBadges(s: HostState): HTMLSpanElement[] {
         ? "amber"
         : "mint";
   const helperLabel = !s.helper.running
-    ? "Yardımcı: kapalı"
+    ? lx("Yardımcı: kapalı")
     : s.helper.dryRun === true
-      ? "Yardımcı: dry-run"
+      ? lx("Yardımcı: dry-run")
       : s.helper.armed === false
-        ? "Yardımcı: devre dışı"
-        : "Yardımcı: etkin";
+        ? lx("Yardımcı: devre dışı")
+        : lx("Yardımcı: etkin");
   const badges: HTMLSpanElement[] = [
-    badge(`Mod: ${MODE_INFO[mode].label}`, modeTone),
+    badge(lxT("Mod: {{0}}", [modeLabel(mode)]), modeTone),
     badge(helperLabel, helperTone),
     badge(
-      s.killSwitch.armed ? "Acil durdurma: etkin" : "Acil durdurma: devrede",
+      (s.killSwitch.armed ? lx("Acil durdurma: etkin") : lx("Acil durdurma: devrede")),
       s.killSwitch.armed ? "mint" : "danger",
     ),
   ];
-  if (s.agent.running) badges.push(badge("Görev sürüyor", "info"));
+  if (s.agent.running) badges.push(badge(lx("Görev sürüyor"), "info"));
   const anyFrames = s.providers.some((provider) => provider.framesAllowed);
   if (s.config.privacy.localOnly) {
-    badges.push(badge("Yalnızca yerel mod", "mint"));
+    badges.push(badge(lx("Yalnızca yerel mod"), "mint"));
   } else if (anyFrames || s.voice.gemini.permitted) {
-    badges.push(badge("Bulut paylaşımı açık", "amber"));
+    badges.push(badge(lx("Bulut paylaşımı açık"), "amber"));
   } else {
-    badges.push(badge("Bulut paylaşımı kapalı", "muted"));
+    badges.push(badge(lx("Bulut paylaşımı kapalı"), "muted"));
   }
   return badges;
 }
@@ -2876,7 +2848,7 @@ async function applyAuthorityPatch(patch: unknown, okText: string): Promise<void
   authorityNotice = null;
   const result = await skyfall.updateConfig(patch);
   if (!result.ok) {
-    authorityNotice = { text: result.errors[0] ?? "Yetki güncellenemedi.", tone: "error" };
+    authorityNotice = { text: (result.errors[0] ?? lx("Yetki güncellenemedi.")), tone: "error" };
     renderAuthority(true);
     return;
   }
@@ -2894,7 +2866,7 @@ function renderAuthority(force = false): void {
   if (!s) {
     authoritySummary.replaceChildren();
     authorityNoticeBox.hidden = true;
-    authorityBody.replaceChildren(h("p", "authority-group-note", "Durum yükleniyor…"));
+    authorityBody.replaceChildren(h("p", "authority-group-note", lx("Durum yükleniyor…")));
     authoritySignatureCache = "";
     return;
   }
@@ -2932,35 +2904,33 @@ function renderAuthority(force = false): void {
   // 1. Mouse and pointer
   const mouseRows: HTMLElement[] = [
     authorityToggleRow(
-      "Fare denetimi",
-      "Kapatılırsa işaretçi hareketi, tıklama, sürükleme ve kaydırma yapılamaz.",
+      lx("Fare denetimi"),
+      lx("Kapatılırsa işaretçi hareketi, tıklama, sürükleme ve kaydırma yapılamaz."),
       s.config.mouse.enabled,
       "toggle:mouse.enabled",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("mouse.enabled", next),
-          `Fare denetimi ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Fare denetimi {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     ...AUTHORITY_RULE_GROUPS[0]!.kinds.map((kind) => authorityRuleRow(kind)),
     authorityInfoRow(
-      "Kalibrasyon",
-      "14 alanlı rastgele doğrulama eski kalibrasyonu temizler, yeni koordinat düzeltmesini kaydeder ve 80+ yeteneği canlı test eder.",
+      lx("Kalibrasyon"),
+      lx("14 alanlı rastgele doğrulama eski kalibrasyonu temizler, yeni koordinat düzeltmesini kaydeder ve 80+ yeteneği canlı test eder."),
       calibrationSummaryLabel(),
     ),
     authorityInfoRow(
-      "Yavaş fare",
-      "Açıkken işaretçi hareketi ve tıklama öncesi oturma süresi yavaşlatılır; tıklama doğruluğu değişmez.",
-      s.config.mouse.slowMode
-        ? `Açık · ×${s.config.mouse.slowFactor} yavaş hareket`
-        : "Kapalı · normal hız",
+      lx("Yavaş fare"),
+      lx("Açıkken işaretçi hareketi ve tıklama öncesi oturma süresi yavaşlatılır; tıklama doğruluğu değişmez."),
+      (s.config.mouse.slowMode ? lxT("Açık · ×{{0}} yavaş hareket", [s.config.mouse.slowFactor]) : lx("Kapalı · normal hız")),
     ),
   ];
   groups.push(
     authorityGroup(
       trPhrase(activeLang(), "FARE VE İŞARETÇİ"),
-      "Her eylem türü için yerel kural geçerlidir. 'Engelle' seçilen eylem model ne isterse istesin çalışmaz.",
+      lx("Her eylem türü için yerel kural geçerlidir. 'Engelle' seçilen eylem model ne isterse istesin çalışmaz."),
       mouseRows,
     ),
   );
@@ -2969,18 +2939,18 @@ function renderAuthority(force = false): void {
   const keyboardRows: HTMLElement[] = [
     ...AUTHORITY_RULE_GROUPS[1]!.kinds.map((kind) => authorityRuleRow(kind)),
     authorityInfoRow(
-      "Şifre alanı kilidi",
-      "Şifre alanı odaktayken yazma, tuş, kısayol, pano ve değer atama her zaman engellenir; bu kilit config'ten kapatılamaz.",
-      authorityStatusBadge("KİLİTLİ", "mint", "blockSecureFields = true"),
+      lx("Şifre alanı kilidi"),
+      lx("Şifre alanı odaktayken yazma, tuş, kısayol, pano ve değer atama her zaman engellenir; bu kilit config'ten kapatılamaz."),
+      authorityStatusBadge(lx("KİLİTLİ"), "mint", "blockSecureFields = true"),
     ),
     authorityInfoRow(
-      "Yıkıcı kısayollar",
-      "Kural 'İzin ver' olsa bile her zaman onay istenir.",
+      lx("Yıkıcı kısayollar"),
+      lx("Kural 'İzin ver' olsa bile her zaman onay istenir."),
       "Alt+F4 · Ctrl+Alt+Del · Ctrl+Shift+Esc · Win+L",
     ),
   ];
   groups.push(
-    authorityGroup(trPhrase(activeLang(), "KLAVYE"), "Klavye girdisi gerçek yardımcı üzerinden gönderilir; dry-run modunda uygulanmaz.", keyboardRows),
+    authorityGroup(trPhrase(activeLang(), "KLAVYE"), lx("Klavye girdisi gerçek yardımcı üzerinden gönderilir; dry-run modunda uygulanmaz."), keyboardRows),
   );
 
   // 3. Apps, windows, clipboard, UIA
@@ -2988,7 +2958,7 @@ function renderAuthority(force = false): void {
   groups.push(
     authorityGroup(
       trPhrase(activeLang(), "UYGULAMALAR, PENCERELER, PANO VE ARAYÜZ"),
-      "Pencere kapatma her zaman onay ister. UIA invoke/set_value erişilebilirlik ağacı üzerinden tıklama ve değer yazma yetkisidir; şifre alanlarında engellenir.",
+      lx("Pencere kapatma her zaman onay ister. UIA invoke/set_value erişilebilirlik ağacı üzerinden tıklama ve değer yazma yetkisidir; şifre alanlarında engellenir."),
       appRows,
     ),
   );
@@ -3000,80 +2970,76 @@ function renderAuthority(force = false): void {
     (() => {
       const status = authorityPerceptionStatus(s);
       return authorityInfoRow(
-        "Yerel ekran algısı",
-        "Ekran kareleri ve arayüz öğeleri bu bilgisayarda işlenir. Kareler buluta ancak aşağıdaki izinlerle gider.",
+        lx("Yerel ekran algısı"),
+        lx("Ekran kareleri ve arayüz öğeleri bu bilgisayarda işlenir. Kareler buluta ancak aşağıdaki izinlerle gider."),
         authorityStatusBadge(status.text, status.tone, status.detail),
       );
     })(),
     authorityToggleRow(
-      "Yalnızca yerel mod",
-      "Açıkken hiçbir bulut sağlayıcıya istek, ekran karesi veya mikrofon sesi gönderilmez; yalnızca 127.0.0.1 / localhost profilleri çalışır.",
+      lx("Yalnızca yerel mod"),
+      lx("Açıkken hiçbir bulut sağlayıcıya istek, ekran karesi veya mikrofon sesi gönderilmez; yalnızca 127.0.0.1 / localhost profilleri çalışır."),
       s.config.privacy.localOnly,
       "toggle:privacy.localOnly",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("privacy.localOnly", next),
-          `Yalnızca yerel mod ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Yalnızca yerel mod {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     authorityToggleRow(
-      "Bulutla ekran karesi paylaş",
-      "Küresel anahtar. Kare gönderimi için ayrıca sağlayıcının metin izni, kare izni ve yerel modun kapalı olması gerekir.",
+      lx("Bulutla ekran karesi paylaş"),
+      lx("Küresel anahtar. Kare gönderimi için ayrıca sağlayıcının metin izni, kare izni ve yerel modun kapalı olması gerekir."),
       s.config.privacy.shareFramesWithCloud,
       "toggle:privacy.shareFramesWithCloud",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("privacy.shareFramesWithCloud", next),
-          `Bulutla ekran karesi paylaşımı ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Bulutla ekran karesi paylaşımı {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     authorityToggleRow(
-      "Bulutla mikrofon sesi paylaş",
-      "Gemini Live bulut sesi için ortak anahtar. Ayrıca Google/Gemini ses izni ve Gemini API anahtarı gerekir; varsayılan kapalıdır.",
+      lx("Bulutla mikrofon sesi paylaş"),
+      lx("Gemini Live bulut sesi için ortak anahtar. Ayrıca Google/Gemini ses izni ve Gemini API anahtarı gerekir; varsayılan kapalıdır."),
       s.config.privacy.shareAudioWithCloud,
       "toggle:privacy.shareAudioWithCloud",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("privacy.shareAudioWithCloud", next),
-          `Bulutla mikrofon sesi paylaşımı ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Bulutla mikrofon sesi paylaşımı {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     (() => {
       const status = authorityGeminiStatus(s);
       return authorityInfoRow(
-        "Gemini Live sesi",
-        "Bulut sesi yalnızca yerel mod kapalıyken, bulut ses paylaşımı ve Google/Gemini ses izni açıkken ve anahtar varken kullanılabilir.",
+        lx("Gemini Live sesi"),
+        lx("Bulut sesi yalnızca yerel mod kapalıyken, bulut ses paylaşımı ve Google/Gemini ses izni açıkken ve anahtar varken kullanılabilir."),
         authorityStatusBadge(status.text, status.tone, status.detail),
       );
     })(),
     (() => {
       if (!activeProvider) {
         return authorityInfoRow(
-          "Etkin sağlayıcı",
-          "Sağlayıcı seçilmedi.",
-          authorityStatusBadge("YOK", "muted", "Ayarlar → Sağlayıcı & Model bölümünden seçin."),
+          lx("Etkin sağlayıcı"),
+          lx("Sağlayıcı seçilmedi."),
+          authorityStatusBadge(lx("YOK"), "muted", lx("Ayarlar → Sağlayıcı & Model bölümünden seçin.")),
         );
       }
-      const frameDetail = activeProvider.framesAllowed ? "kareler izinli" : "kareler engelli";
+      const frameDetail = activeProvider.framesAllowed ? lx("kareler izinli") : lx("kareler engelli");
       const blocker = activeProvider.blockers[0]?.message;
       return authorityInfoRow(
-        "Etkin sağlayıcı",
-        blocker ?? "Kare izni; sağlayıcı izni, küresel kare anahtarı ve yerel modun kapalı olmasıyla birlikte değerlendirilir.",
-        authorityStatusBadge(
-          activeProvider.framesAllowed ? "İZİNLİ" : "ENGELLİ",
-          activeProvider.framesAllowed ? "mint" : activeProvider.local ? "muted" : "amber",
-          `${activeProvider.name} — ${activeProvider.model} · ${frameDetail}`,
-        ),
+        lx("Etkin sağlayıcı"),
+        (blocker ?? lx("Kare izni; sağlayıcı izni, küresel kare anahtarı ve yerel modun kapalı olmasıyla birlikte değerlendirilir.")),
+        authorityStatusBadge((activeProvider.framesAllowed ? lx("İZİNLİ") : lx("ENGELLİ")), activeProvider.framesAllowed ? "mint" : activeProvider.local ? "muted" : "amber", `${activeProvider.name} — ${activeProvider.model} · ${frameDetail}`),
       );
     })(),
   ];
   groups.push(
     authorityGroup(
       trPhrase(activeLang(), "EKRAN, ALGI VE BULUT PAYLAŞIMI"),
-      "Yerel algı 45–60 FPS hedefiyle bu bilgisayarda çalışır. Bulut paylaşımı varsayılan kapalıdır ve her sağlayıcı için ayrı izin ister.",
+      lx("Yerel algı 45–60 FPS hedefiyle bu bilgisayarda çalışır. Bulut paylaşımı varsayılan kapalıdır ve her sağlayıcı için ayrı izin ister."),
       shareRows,
     ),
   );
@@ -3081,12 +3047,12 @@ function renderAuthority(force = false): void {
   // 5. Provider permissions
   const providerRows: HTMLElement[] = s.providers.map((provider) => authorityProviderRow(s, provider));
   if (providerRows.length === 0) {
-    providerRows.push(h("p", "authority-group-note", "Tanımlı sağlayıcı yok."));
+    providerRows.push(h("p", "authority-group-note", lx("Tanımlı sağlayıcı yok.")));
   }
   groups.push(
     authorityGroup(
-      "SAĞLAYICI İZİNLERİ",
-      "Bulut sağlayıcıları için metin izni ve ekran karesi izni ayrı ayrı verilir. Yerel sağlayıcılar bulut izni gerektirmez.",
+      lx("SAĞLAYICI İZİNLERİ"),
+      lx("Bulut sağlayıcıları için metin izni ve ekran karesi izni ayrı ayrı verilir. Yerel sağlayıcılar bulut izni gerektirmez."),
       providerRows,
     ),
   );
@@ -3097,119 +3063,113 @@ function renderAuthority(force = false): void {
   const duck = s.config.voice.duck;
   const voiceRows: HTMLElement[] = [
     authorityToggleRow(
-      "Mikrofon ve sesli komutlar",
-      "Kapatılırsa Skyfall mikrofonu açmaz; sesli komut, dikte ve canlı ses oturumu çalışmaz.",
+      lx("Mikrofon ve sesli komutlar"),
+      lx("Kapatılırsa Skyfall mikrofonu açmaz; sesli komut, dikte ve canlı ses oturumu çalışmaz."),
       s.config.voice.enabled,
       "toggle:voice.enabled",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("voice.enabled", next),
-          `Mikrofon ve sesli komutlar ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Mikrofon ve sesli komutlar {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     authorityInfoRow(
-      "Mikrofon durumu",
-      "Mikrofon yalnızca siz kısayolu veya düğmeyi kullandığınızda açılır; kayıt diske yazılmaz.",
+      lx("Mikrofon durumu"),
+      lx("Mikrofon yalnızca siz kısayolu veya düğmeyi kullandığınızda açılır; kayıt diske yazılmaz."),
       authorityStatusBadge(micStatus.text, micStatus.tone, micStatus.detail),
     ),
     authorityToggleRow(
-      "Akıllı PC sesi kısma",
-      "Skyfall konuşurken veya mikrofonla dinlerken PC çıkış sesi kısılır; asla sesi açmaz, elle değiştirirseniz ona uyar ve durunca önceki ses düzeyini aynen geri yükler.",
+      lx("Akıllı PC sesi kısma"),
+      lx("Skyfall konuşurken veya mikrofonla dinlerken PC çıkış sesi kısılır; asla sesi açmaz, elle değiştirirseniz ona uyar ve durunca önceki ses düzeyini aynen geri yükler."),
       duck.enabled,
       "toggle:voice.duck.enabled",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("voice.duck.enabled", next),
-          `Akıllı PC sesi kısma ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Akıllı PC sesi kısma {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     authorityInfoRow(
-      "PC sesi (canlı)",
-      "Kısma yalnızca gerçekten çalan ses varken devreye girer; sistem sessizken veya ses kısıkken dokunmaz.",
+      lx("PC sesi (canlı)"),
+      lx("Kısma yalnızca gerçekten çalan ses varken devreye girer; sistem sessizken veya ses kısıkken dokunmaz."),
       authorityStatusBadge(duckStatus.text, duckStatus.tone, duckStatus.detail),
     ),
     authorityInfoRow(
-      "Kısma ayarı",
-      "Ayrıntılı kısma düzeyi, eşik ve süreler Ayarlar → Ses bölümünden değiştirilir.",
-      `Hedef: %${duck.level} kısma · eşik: %${duck.threshold} · geri yükleme: ${duck.restoreDelayMs} ms · bekleme: ${duck.cooldownMs} ms${duck.enabled ? "" : " · şu an kapalı"}`,
+      lx("Kısma ayarı"),
+      lx("Ayrıntılı kısma düzeyi, eşik ve süreler Ayarlar → Ses bölümünden değiştirilir."),
+      lxT("Hedef: %{{0}} kısma · eşik: %{{1}} · geri yükleme: {{2}} ms · bekleme: {{3}} ms{{4}}", [duck.level, duck.threshold, duck.restoreDelayMs, duck.cooldownMs, (duck.enabled ? "" : lx(" · şu an kapalı"))]),
     ),
   ];
   groups.push(
     authorityGroup(
-      "MİKROFON, SES VE AKILLI PC SESİ KISMA",
-      "Ses işleme yerel önceliklidir; bulut sesi yalnızca yukarıdaki izinler açıkken kullanılır.",
+      lx("MİKROFON, SES VE AKILLI PC SESİ KISMA"),
+      lx("Ses işleme yerel önceliklidir; bulut sesi yalnızca yukarıdaki izinler açıkken kullanılır."),
       voiceRows,
     ),
   );
 
   // 7. Memory and local data
   const memoryBadge = s.memory.error
-    ? authorityStatusBadge("HATA", "danger", s.memory.error)
+    ? authorityStatusBadge(lx("HATA"), "danger", s.memory.error)
     : authorityStatusBadge(
-        s.memory.enabled ? "AÇIK" : "KAPALI",
+        (s.memory.enabled ? lx("AÇIK") : lx("KAPALI")),
         s.memory.enabled ? "mint" : "muted",
-        `${s.memory.facts.length} bilgi · ${s.memory.preferences.length} tercih · ${s.memory.persistent ? "şifreli dosyada" : "yalnız oturum belleğinde"}`,
+        lxT("{{0}} bilgi · {{1}} tercih · {{2}}", [s.memory.facts.length, s.memory.preferences.length, (s.memory.persistent ? lx("şifreli dosyada") : lx("yalnız oturum belleğinde"))]),
       );
   const memoryRows: HTMLElement[] = [
     authorityToggleRow(
-      "Sürekli hafıza",
-      "Öğretilen bilgiler ve tercihler bu bilgisayarda şifreli yerel hafızada saklanır; sağlayıcılara yalnızca göreve ilgili bağlam eklenir.",
+      lx("Sürekli hafıza"),
+      lx("Öğretilen bilgiler ve tercihler bu bilgisayarda şifreli yerel hafızada saklanır; sağlayıcılara yalnızca göreve ilgili bağlam eklenir."),
       s.config.memory.enabled,
       "toggle:memory.enabled",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("memory.enabled", next),
-          `Sürekli hafıza ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Sürekli hafıza {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     authorityInfoRow(
-      "Hafıza içeriği",
-      "Hafızayı düzenlemek, silmek veya sıfırlamak için kenar çubuğundaki Hafıza düğmesini kullanın.",
+      lx("Hafıza içeriği"),
+      lx("Hafızayı düzenlemek, silmek veya sıfırlamak için kenar çubuğundaki Hafıza düğmesini kullanın."),
       memoryBadge,
     ),
     authorityInfoRow(
-      "Yerel kasa",
-      "API anahtarları Windows DPAPI ile şifrelenmiş yerel kasada tutulur; düz metin yedek yoktur.",
-      s.vault.persistent
-        ? authorityStatusBadge("ETKİN", "mint", "DPAPI kasası bu oturumda kullanılabilir.")
-        : authorityStatusBadge(
-            "KULLANILAMIYOR",
-            "danger",
-            s.vault.error ?? "Kasa yok; API anahtarları yalnızca oturum belleğinde tutulur.",
-          ),
+      lx("Yerel kasa"),
+      lx("API anahtarları Windows DPAPI ile şifrelenmiş yerel kasada tutulur; düz metin yedek yoktur."),
+      (s.vault.persistent ? authorityStatusBadge(lx("ETKİN"), "mint", lx("DPAPI kasası bu oturumda kullanılabilir.")) : authorityStatusBadge(lx("KULLANILAMIYOR"), "danger", (s.vault.error ?? lx("Kasa yok; API anahtarları yalnızca oturum belleğinde tutulur.")))),
     ),
     authorityToggleRow(
-      "Yazılan metni sakla",
-      "Kapalıyken görev kaydında yazılan metin yalnızca karakter sayısıyla görünür.",
+      lx("Yazılan metni sakla"),
+      lx("Kapalıyken görev kaydında yazılan metin yalnızca karakter sayısıyla görünür."),
       s.config.privacy.storeTypedText,
       "toggle:privacy.storeTypedText",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("privacy.storeTypedText", next),
-          `Yazılan metni saklama ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Yazılan metni saklama {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     authorityToggleRow(
-      "Ekran görüntülerini sakla",
-      "Kapalıyken kareler yalnızca RAM'deki halka tamponda tutulur, diske yazılmaz.",
+      lx("Ekran görüntülerini sakla"),
+      lx("Kapalıyken kareler yalnızca RAM'deki halka tamponda tutulur, diske yazılmaz."),
       s.config.privacy.storeScreenshots,
       "toggle:privacy.storeScreenshots",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("privacy.storeScreenshots", next),
-          `Ekran görüntülerini saklama ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Ekran görüntülerini saklama {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
   ];
   groups.push(
     authorityGroup(
-      "HAFIZA VE YEREL VERİ",
-      "Telemetri ve çökme raporları kilitli olarak kapalıdır; hiçbir kullanım verisi gönderilmez.",
+      lx("HAFIZA VE YEREL VERİ"),
+      lx("Telemetri ve çökme raporları kilitli olarak kapalıdır; hiçbir kullanım verisi gönderilmez."),
       memoryRows,
     ),
   );
@@ -3219,77 +3179,73 @@ function renderAuthority(force = false): void {
   const webhooks = s.config.integrations.webhooks;
   const integrationRows: HTMLElement[] = [
     authorityToggleRow(
-      "Yerel MCP köprüsü",
-      "Yalnızca 127.0.0.1 üzerinde dinler. Her istek bearer token ister; onay istemleri bu uçtan yanıtlanamaz.",
+      lx("Yerel MCP köprüsü"),
+      lx("Yalnızca 127.0.0.1 üzerinde dinler. Her istek bearer token ister; onay istemleri bu uçtan yanıtlanamaz."),
       s.config.integrations.mcp.enabled,
       "toggle:integrations.mcp.enabled",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("integrations.mcp.enabled", next),
-          `Yerel MCP köprüsü ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Yerel MCP köprüsü {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     authorityToggleRow(
-      "Yerel CLI köprüsü",
-      "Yerel komut satırı köprüsü (/v1/status, /v1/run, /v1/cancel); yalnızca 127.0.0.1 ve bearer token ile çalışır.",
+      lx("Yerel CLI köprüsü"),
+      lx("Yerel komut satırı köprüsü (/v1/status, /v1/run, /v1/cancel); yalnızca 127.0.0.1 ve bearer token ile çalışır."),
       s.config.integrations.cli.enabled,
       "toggle:integrations.cli.enabled",
       (next) => {
         void applyAuthorityPatch(
           buildPatch("integrations.cli.enabled", next),
-          `Yerel CLI köprüsü ${next ? "açıldı" : "kapatıldı"}.`,
+          lxT("Yerel CLI köprüsü {{0}}.", [(next ? lx("açıldı") : lx("kapatıldı"))]),
         );
       },
     ),
     authorityInfoRow(
-      "Yerel köprü durumu",
-      "Köprü kapalıyken dışarıdan Skyfall'a istek gönderilemez.",
+      lx("Yerel köprü durumu"),
+      lx("Köprü kapalıyken dışarıdan Skyfall'a istek gönderilemez."),
       authorityStatusBadge(integrationStatus.text, integrationStatus.tone, integrationStatus.detail),
     ),
     authorityInfoRow(
-      "Giden webhook adresleri",
-      "Webhook yapılandırması Ayarlar → Entegrasyonlar bölümünde yönetilir; adresler ağ izin listesine tabidir.",
-      `${webhooks.enabled ? "Açık" : "Kapalı"} · ${webhooks.endpoints.length} adres`,
+      lx("Giden webhook adresleri"),
+      lx("Webhook yapılandırması Ayarlar → Entegrasyonlar bölümünde yönetilir; adresler ağ izin listesine tabidir."),
+      lxT("{{0}} · {{1}} adres", [(webhooks.enabled ? lx("Açık") : lx("Kapalı")), webhooks.endpoints.length]),
     ),
   ];
   groups.push(
     authorityGroup(
-      "YEREL ENTEGRASYONLAR (MCP / CLI)",
-      "Yerel köprü kapalı gelir; açıldığında yalnızca loopback arayüzünde dinler ve bearer token doğrular.",
+      lx("YEREL ENTEGRASYONLAR (MCP / CLI)"),
+      lx("Yerel köprü kapalı gelir; açıldığında yalnızca loopback arayüzünde dinler ve bearer token doğrular."),
       integrationRows,
     ),
   );
 
   // 9. System / file tools + remaining control actions
-  groups.push(ruleGroup("SİSTEM VE DOSYA", AUTHORITY_RULE_GROUPS[5]!.kinds));
-  groups.push(ruleGroup("DİĞER EYLEMLER", AUTHORITY_RULE_GROUPS[4]!.kinds));
+  groups.push(ruleGroup(lx("SİSTEM VE DOSYA"), AUTHORITY_RULE_GROUPS[5]!.kinds));
+  groups.push(ruleGroup(lx("DİĞER EYLEMLER"), AUTHORITY_RULE_GROUPS[4]!.kinds));
 
   // 10. Kill switch and helper
   const helperStatus = authorityHelperStatus(s);
   const killDetail = s.killSwitch.armed
-    ? `Esc ×${s.config.safety.killSwitch.presses} · ${s.config.safety.killSwitch.windowMs} ms içinde · her uygulamada çalışır.`
-    : `Son tetiklenme: ${s.killSwitch.lastTriggeredAt !== undefined ? timeLabel(s.killSwitch.lastTriggeredAt) : "bilinmiyor"} · girdi kesildi; yardımcı yeniden etkinleştirilene kadar tıklama/yazma yok.`;
+    ? lxT("Esc ×{{0}} · {{1}} ms içinde · her uygulamada çalışır.", [s.config.safety.killSwitch.presses, s.config.safety.killSwitch.windowMs])
+    : lxT("Son tetiklenme: {{0}} · girdi kesildi; yardımcı yeniden etkinleştirilene kadar tıklama/yazma yok.", [(s.killSwitch.lastTriggeredAt !== undefined ? timeLabel(s.killSwitch.lastTriggeredAt) : lx("bilinmiyor"))]);
   const safetyRows: HTMLElement[] = [
     authorityInfoRow(
-      "Acil durdurma",
-      "İki kez Esc tüm eylemleri keser, basılı tuşları bırakır ve yardımcıyı devre dışı bırakır. Sonrasında kalibrasyon dahil gerçek girdi için yardımcı yeniden etkinleştirilmelidir.",
-      authorityStatusBadge(
-        s.killSwitch.armed ? "ETKİN" : "DEVREDE",
-        s.killSwitch.armed ? "mint" : "danger",
-        killDetail,
-      ),
+      lx("Acil durdurma"),
+      lx("İki kez Esc tüm eylemleri keser, basılı tuşları bırakır ve yardımcıyı devre dışı bırakır. Sonrasında kalibrasyon dahil gerçek girdi için yardımcı yeniden etkinleştirilmelidir."),
+      authorityStatusBadge((s.killSwitch.armed ? lx("ETKİN") : lx("DEVREDE")), s.killSwitch.armed ? "mint" : "danger", killDetail),
     ),
     authorityInfoRow(
-      "Yerel yardımcı",
-      "Gerçek tıklama, klavye, pencere ve ses denetimi bu yardımcı üzerinden yapılır; dry-run modunda girdi uygulamaz.",
+      lx("Yerel yardımcı"),
+      lx("Gerçek tıklama, klavye, pencere ve ses denetimi bu yardımcı üzerinden yapılır; dry-run modunda girdi uygulamaz."),
       authorityStatusBadge(helperStatus.text, helperStatus.tone, helperStatus.detail),
     ),
   ];
   groups.push(
     authorityGroup(
-      "ACİL DURDURMA VE YARDIMCI",
-      "Güvenlik katmanı model çıktısından önce çalışır; model kuralları değiştiremez.",
+      lx("ACİL DURDURMA VE YARDIMCI"),
+      lx("Güvenlik katmanı model çıktısından önce çalışır; model kuralları değiştiremez."),
       safetyRows,
     ),
   );
@@ -3623,10 +3579,425 @@ function buildSettingsTab(
   }
 }
 
+type CustomThemeConfig = SkyfallConfig["general"]["customTheme"];
+
+const CUSTOM_THEME_RESET: CustomThemeConfig = {
+  name: "My Theme",
+  base: "dark",
+  accent: "#6ea8ff",
+  background: "#0e1420",
+  backgroundAccent: "#3a2a6b",
+  gradientStrength: 70,
+  pattern: "aurora",
+  patternOpacity: 26,
+  backgroundImage: "",
+  backgroundFit: "cover",
+  backgroundBlur: 0,
+  backgroundDim: 42,
+  surfaceOpacity: 82,
+  radius: 14,
+  font: "system",
+  glow: 45,
+  shadow: 55,
+};
+
+function themeBaseLabel(entry: ThemeGalleryEntry): string {
+  if (entry.id === "system") return lx("Otomatik");
+  if (entry.id === "custom") {
+    return state?.config.general.customTheme.base === "light" ? lx("Açık taban") : lx("Koyu taban");
+  }
+  return entry.base === "light" ? lx("Açık") : lx("Koyu");
+}
+
+function previewCustomTheme(patch: Partial<CustomThemeConfig>): void {
+  if (!state) return;
+  applyThemeCandidate("custom", { ...state.config.general.customTheme, ...patch });
+}
+
+function commitCustomTheme(patch: Partial<CustomThemeConfig>): void {
+  void savePatch({ general: { theme: "custom", customTheme: patch } });
+}
+
+function appendCustomThemeEditor(container: HTMLElement): void {
+  if (!state) return;
+  const custom = state.config.general.customTheme;
+  const editor = h("div", "theme-editor");
+
+  const head = h("div", "theme-editor-head");
+  head.append(h("div", "theme-editor-title", lx("Özel tema tasarımı")));
+  const headActions = h("div", "theme-editor-actions");
+  const resetButton = h("button", "btn btn-ghost btn-sm", lx("Varsayılana sıfırla"));
+  resetButton.type = "button";
+  resetButton.addEventListener("click", () => {
+    commitCustomTheme({ ...CUSTOM_THEME_RESET });
+  });
+  headActions.append(resetButton);
+  head.append(headActions);
+  editor.append(head);
+  editor.append(
+    h(
+      "p",
+      "field-help",
+      lx("Değişiklikler anında iki pencerede de canlı önizlenir ve kaydedilir. Arka plan görseli yalnızca bu bilgisayardaki ayar dosyasına base64 olarak eklenir; hiçbir yere yüklenmez."),
+    ),
+  );
+
+  editor.append(h("div", "theme-editor-section", lx("KİMLİK")));
+  const nameRow = h("div", "field");
+  const nameInfo = h("div", "field-info");
+  nameInfo.append(
+    h("span", "field-label", lx("Tema adı")),
+    h("span", "field-help", lx("Galeride görünen ad (en fazla 60 karakter).")),
+  );
+  const nameControl = h("div", "field-control");
+  const nameInput = h("input", "inp inp-text");
+  nameInput.type = "text";
+  nameInput.maxLength = 60;
+  nameInput.value = custom.name;
+  nameInput.autocomplete = "off";
+  nameInput.spellcheck = false;
+  nameInput.addEventListener("change", () => {
+    const value = nameInput.value.trim();
+    if (!value) {
+      setSaveStatus(lx("Tema adı boş olamaz."), "error");
+      nameInput.value = custom.name;
+      return;
+    }
+    commitCustomTheme({ name: value.slice(0, 60) });
+  });
+  nameControl.append(nameInput);
+  nameRow.append(nameInfo, nameControl);
+  editor.append(nameRow);
+
+  const baseRow = h("div", "field");
+  const baseInfo = h("div", "field-info");
+  baseInfo.append(
+    h("span", "field-label", lx("Taban ton")),
+    h("span", "field-help", lx("Metin, çerçeve ve gölgelerin açık mı koyu mu hesaplanacağını belirler.")),
+  );
+  const baseControl = h("div", "field-control");
+  const baseSelect = h("select", "inp inp-select");
+  for (const [value, label] of [
+    ["dark", lx("Koyu taban")],
+    ["light", lx("Açık taban")],
+  ] as const) {
+    const opt = h("option", "", label);
+    opt.value = value;
+    baseSelect.append(opt);
+  }
+  baseSelect.value = custom.base;
+  baseSelect.addEventListener("change", () => {
+    const value = baseSelect.value === "light" ? "light" : "dark";
+    previewCustomTheme({ base: value });
+    commitCustomTheme({ base: value });
+  });
+  baseControl.append(baseSelect);
+  baseRow.append(baseInfo, baseControl);
+  editor.append(baseRow);
+
+  editor.append(h("div", "theme-editor-section", lx("RENKLER")));
+  const colorRow = h("div", "field field-wide");
+  const colorInfo = h("div", "field-info");
+  colorInfo.append(
+    h("span", "field-label", lx("Palet")),
+    h("span", "field-help", lx("Vurgu rengi butonları ve odak halkasını, arka plan ana zemini, ikincil ton ise degrade ve desen ışığını belirler.")),
+  );
+  const colorGrid = h("div", "theme-color-grid");
+  const colorFields: { key: "accent" | "background" | "backgroundAccent"; label: string }[] = [
+    { key: "accent", label: lx("Vurgu rengi") },
+    { key: "background", label: lx("Arka plan rengi") },
+    { key: "backgroundAccent", label: lx("İkincil ton") },
+  ];
+  for (const field of colorFields) {
+    const label = h("label", "theme-color-field");
+    const input = h("input", "theme-color-input");
+    input.type = "color";
+    input.value = custom[field.key];
+    const hex = h("span", "theme-color-value", custom[field.key].toUpperCase());
+    input.addEventListener("input", () => {
+      hex.textContent = input.value.toUpperCase();
+      previewCustomTheme({ [field.key]: input.value } as Partial<CustomThemeConfig>);
+    });
+    input.addEventListener("change", () => {
+      commitCustomTheme({ [field.key]: input.value } as Partial<CustomThemeConfig>);
+    });
+    label.append(input, h("span", "theme-color-label", field.label), hex);
+    colorGrid.append(label);
+  }
+  colorRow.append(colorInfo, colorGrid);
+  editor.append(colorRow);
+
+  editor.append(h("div", "theme-editor-section", lx("ARKA PLAN")));
+  const imageRow = h("div", "field field-wide");
+  const imageInfo = h("div", "field-info");
+  imageInfo.append(
+    h("span", "field-label", lx("Arka plan görseli")),
+    h("span", "field-help", lx("PNG, JPEG, WebP veya GIF; en fazla 1.8 MB. Görsel yalnızca yerel ayar dosyasında saklanır.")),
+  );
+  const imageControls = h("div", "theme-image-row");
+  const fileLabel = h("label", "btn btn-ghost btn-sm", lx("Görsel seç"));
+  const fileInput = h("input", "theme-image-input");
+  fileInput.type = "file";
+  fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+  fileInput.id = "theme-image-file";
+  fileLabel.htmlFor = "theme-image-file";
+  const removeImage = h("button", "btn btn-ghost btn-sm", lx("Görseli kaldır"));
+  removeImage.type = "button";
+  removeImage.disabled = custom.backgroundImage.length === 0;
+  removeImage.addEventListener("click", () => {
+    commitCustomTheme({ backgroundImage: "" });
+  });
+  imageControls.append(fileLabel, fileInput);
+  if (custom.backgroundImage.length > 0) {
+    const thumb = h("img", "theme-image-preview");
+    thumb.alt = lx("Arka plan görseli önizlemesi");
+    thumb.src = custom.backgroundImage;
+    imageControls.append(thumb);
+  }
+  imageControls.append(removeImage);
+  imageRow.append(imageInfo, imageControls);
+  editor.append(imageRow);
+
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    const allowedTypes = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+    if (!allowedTypes.has(file.type)) {
+      setSaveStatus(lx("Desteklenmeyen görsel türü. PNG, JPEG, WebP veya GIF seçin."), "error");
+      fileInput.value = "";
+      return;
+    }
+    if (file.size > 1_800_000) {
+      setSaveStatus(lx("Görsel çok büyük (en fazla 1.8 MB)."), "error");
+      fileInput.value = "";
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      if (!/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/.test(result) || result.length > 2_500_000) {
+        setSaveStatus(lx("Görsel okunamadı."), "error");
+        fileInput.value = "";
+        return;
+      }
+      previewCustomTheme({ backgroundImage: result });
+      commitCustomTheme({ backgroundImage: result });
+      fileInput.value = "";
+    };
+    reader.onerror = () => {
+      setSaveStatus(lx("Görsel okunamadı."), "error");
+      fileInput.value = "";
+    };
+    reader.readAsDataURL(file);
+  });
+
+  const fitRow = h("div", "field");
+  const fitInfo = h("div", "field-info");
+  fitInfo.append(
+    h("span", "field-label", lx("Görsel yerleşimi")),
+    h("span", "field-help", lx("Kapla tüm alanı doldurur, sığdır tamamını gösterir, döşe ise desen gibi tekrarlar.")),
+  );
+  const fitControl = h("div", "field-control");
+  const fitSelect = h("select", "inp inp-select");
+  for (const [value, label] of [
+    ["cover", lx("Kapla")],
+    ["contain", lx("Sığdır")],
+    ["tile", lx("Döşe (tekrar)")],
+  ] as const) {
+    const opt = h("option", "", label);
+    opt.value = value;
+    fitSelect.append(opt);
+  }
+  fitSelect.value = custom.backgroundFit;
+  fitSelect.addEventListener("change", () => {
+    const value = fitSelect.value === "contain" ? "contain" : fitSelect.value === "tile" ? "tile" : "cover";
+    previewCustomTheme({ backgroundFit: value });
+    commitCustomTheme({ backgroundFit: value });
+  });
+  fitControl.append(fitSelect);
+  fitRow.append(fitInfo, fitControl);
+  editor.append(fitRow);
+
+  const patternRow = h("div", "field");
+  const patternInfo = h("div", "field-info");
+  patternInfo.append(
+    h("span", "field-label", lx("Arka plan deseni")),
+    h("span", "field-help", lx("Arka planın üzerine ince bir doku katmanı ekler.")),
+  );
+  const patternControl = h("div", "field-control");
+  const patternSelect = h("select", "inp inp-select");
+  for (const [value, label] of [
+    ["none", lx("Desen yok")],
+    ["grid", lx("Izgara")],
+    ["dots", lx("Noktalar")],
+    ["noise", lx("Gren")],
+    ["waves", lx("Dalgalar")],
+    ["scanlines", lx("Tarama çizgileri")],
+    ["aurora", lx("Kutup ışığı")],
+  ] as const) {
+    const opt = h("option", "", label);
+    opt.value = value;
+    patternSelect.append(opt);
+  }
+  patternSelect.value = custom.pattern;
+  patternSelect.addEventListener("change", () => {
+    const value = patternSelect.value;
+    const pattern = ["none", "grid", "dots", "noise", "waves", "scanlines", "aurora"].includes(value)
+      ? (value as CustomThemeConfig["pattern"])
+      : "none";
+    previewCustomTheme({ pattern });
+    commitCustomTheme({ pattern });
+  });
+  patternControl.append(patternSelect);
+  patternRow.append(patternInfo, patternControl);
+  editor.append(patternRow);
+
+  editor.append(h("div", "theme-editor-section", lx("YÜZEY, TİPOGRAFİ VE DERİNLİK")));
+  const fontRow = h("div", "field");
+  const fontInfo = h("div", "field-info");
+  fontInfo.append(
+    h("span", "field-label", lx("Yazı tipi")),
+    h("span", "field-help", lx("Başlıklar, gövde metni ve monospace alanlar bu aileye göre yeniden kurulur.")),
+  );
+  const fontControl = h("div", "field-control");
+  const fontSelect = h("select", "inp inp-select");
+  for (const [value, label] of [
+    ["system", lx("Sistem (Segoe UI)")],
+    ["rounded", lx("Yuvarlak")],
+    ["serif", lx("Serif (kitap)")],
+    ["mono", lx("Monospace (terminal)")],
+    ["condensed", lx("Dar (Bahnschrift)")],
+  ] as const) {
+    const opt = h("option", "", label);
+    opt.value = value;
+    fontSelect.append(opt);
+  }
+  fontSelect.value = custom.font;
+  fontSelect.addEventListener("change", () => {
+    const value = fontSelect.value;
+    const font = ["system", "rounded", "serif", "mono", "condensed"].includes(value)
+      ? (value as CustomThemeConfig["font"])
+      : "system";
+    previewCustomTheme({ font });
+    commitCustomTheme({ font });
+  });
+  fontControl.append(fontSelect);
+  fontRow.append(fontInfo, fontControl);
+  editor.append(fontRow);
+
+  const sliders: {
+    key: "gradientStrength" | "patternOpacity" | "backgroundBlur" | "backgroundDim" | "surfaceOpacity" | "radius" | "glow" | "shadow";
+    label: string;
+    help: string;
+    min: number;
+    max: number;
+  }[] = [
+    { key: "gradientStrength", label: lx("Renk geçişi gücü"), help: lx("Vurgu ve ikincil tonun arka planda ne kadar parlayacağı."), min: 0, max: 100 },
+    { key: "patternOpacity", label: lx("Desen yoğunluğu"), help: lx("Seçilen doku deseninin görünürlüğü."), min: 0, max: 60 },
+    { key: "backgroundBlur", label: lx("Arka plan bulanıklığı"), help: lx("Arka plan görselini yumuşatır (piksel)."), min: 0, max: 24 },
+    { key: "backgroundDim", label: lx("Arka plan karartması"), help: lx("Görselin üzerine taban renginden ne kadar perde ineceği."), min: 0, max: 90 },
+    { key: "surfaceOpacity", label: lx("Yüzey opaklığı"), help: lx("Kenar çubuğu ve panellerin arka planı ne kadar örteceği."), min: 40, max: 100 },
+    { key: "radius", label: lx("Köşe yuvarlaklığı"), help: lx("Buton, kart ve panellerin köşe yarıçapı (piksel)."), min: 0, max: 28 },
+    { key: "glow", label: lx("Parıltı yoğunluğu"), help: lx("Vurgu renginden yayılan ışıma şiddeti."), min: 0, max: 100 },
+    { key: "shadow", label: lx("Gölge derinliği"), help: lx("Kart, çekmece ve panellerin gölge ağırlığı."), min: 0, max: 100 },
+  ];
+  for (const slider of sliders) {
+    const row = h("div", "field");
+    const info = h("div", "field-info");
+    info.append(
+      h("span", "field-label", slider.label),
+      h("span", "field-help", slider.help),
+    );
+    const control = h("div", "field-control theme-range-control");
+    const range = h("input", "theme-range-input");
+    range.type = "range";
+    range.min = String(slider.min);
+    range.max = String(slider.max);
+    range.step = "1";
+    range.value = String(custom[slider.key]);
+    range.setAttribute("aria-label", slider.label);
+    const valueLabel = h("span", "theme-range-value", String(custom[slider.key]));
+    range.addEventListener("input", () => {
+      const value = Number(range.value);
+      valueLabel.textContent = String(value);
+      previewCustomTheme({ [slider.key]: value } as Partial<CustomThemeConfig>);
+    });
+    range.addEventListener("change", () => {
+      const value = Number(range.value);
+      valueLabel.textContent = String(value);
+      commitCustomTheme({ [slider.key]: value } as Partial<CustomThemeConfig>);
+    });
+    control.append(range, valueLabel);
+    row.append(info, control);
+    editor.append(row);
+  }
+
+  container.append(editor);
+}
+
+function appendThemeGallery(panel: HTMLElement): void {
+  if (!state) return;
+  const group = h("section", "settings-group theme-group");
+  const title = lx("TEMA GALERİSİ");
+  group.dataset.groupTitle = title;
+  group.append(h("div", "settings-group-title", title));
+  group.append(
+    h(
+      "p",
+      "field-help theme-group-help",
+      lx("Her tema yalnızca renkleri değil; yazı tiplerini, köşe şekillerini, gölgeleri, arka plan dokusunu ve hareketi de değiştirir. Karta tıklayınca anında uygulanır."),
+    ),
+  );
+  const grid = h("div", "theme-grid");
+  const currentTheme = state.config.general.theme;
+  const custom = state.config.general.customTheme;
+  for (const entry of THEME_GALLERY) {
+    const selected = currentTheme === entry.id;
+    const card = h("button", "theme-card");
+    card.type = "button";
+    card.dataset.themeId = entry.id;
+    card.setAttribute("aria-pressed", String(selected));
+    card.classList.toggle("is-selected", selected);
+    const swatches = entry.id === "custom" ? customThemeSwatches(custom) : entry.swatches;
+    card.style.setProperty("--sw-bg", swatches.bg);
+    card.style.setProperty("--sw-surface", swatches.surface);
+    card.style.setProperty("--sw-accent", swatches.accent);
+    card.style.setProperty("--sw-accent2", swatches.accent2);
+    card.style.setProperty("--sw-text", swatches.text);
+
+    const preview = h("span", "theme-preview");
+    preview.append(h("span", "theme-preview-side"));
+    const previewMain = h("span", "theme-preview-main");
+    const row1 = h("span", "theme-preview-row");
+    row1.append(h("span", "theme-preview-line"), h("span", "theme-preview-line theme-preview-line-short"));
+    const row2 = h("span", "theme-preview-row");
+    row2.append(h("span", "theme-preview-pill"), h("span", "theme-preview-dot"));
+    previewMain.append(row1, row2);
+    preview.append(previewMain);
+
+    const meta = h("span", "theme-card-meta");
+    const head = h("span", "theme-card-head");
+    head.append(
+      h("span", "theme-card-name", entry.localizeName ? lx(entry.name) : entry.name),
+      h("span", "theme-card-base", themeBaseLabel(entry)),
+    );
+    meta.append(head, h("span", "theme-card-desc", lx(entry.description)));
+    card.append(preview, meta);
+    card.addEventListener("click", () => {
+      if (!state || state.config.general.theme === entry.id) return;
+      void savePatch({ general: { theme: entry.id } });
+    });
+    grid.append(card);
+  }
+  group.append(grid);
+  if (currentTheme === "custom") appendCustomThemeEditor(group);
+  panel.append(group);
+}
+
 function buildGeneralTab(panel: HTMLElement): void {
   if (!state) return;
-  addIntro(panel, "Uygulama dili, görünüm ve başlangıç davranışı.");
-  addGroup(panel, "ARAYÜZ", [
+  addIntro(panel, lx("Uygulama dili, görünüm ve başlangıç davranışı."));
+  addGroup(panel, lx("ARAYÜZ"), [
     fSelect(
       "Dil",
       "general.language",
@@ -3634,43 +4005,34 @@ function buildGeneralTab(panel: HTMLElement): void {
       { help: t(activeLang(), "general.lang.help") },
     ),
     fSelect(
-      "Tema",
-      "general.theme",
-      [
-        { value: "dark", label: "Koyu" },
-        { value: "light", label: "Açık" },
-        { value: "system", label: "Sistem" },
-      ],
-      { help: "Koyu, açık ya da işletim sistemi görünümünü izler." },
-    ),
-    fSelect(
-      "Ayar düzeyi",
+      lx("Ayar düzeyi"),
       "general.configLevel",
       CONFIG_LEVEL_ORDER.map((level) => ({
         value: level,
         label: t(activeLang(), `level.${level}`),
       })),
       {
-        help: "Temel günlük ayarları, Gelişmiş yakalama/görü/ağ/seçenekleri, Uzman tanılama ve eylem kurallarını gösterir. Arama her düzeyde çalışır.",
+        help: lx("Temel günlük ayarları, Gelişmiş yakalama/görü/ağ/seçenekleri, Uzman tanılama ve eylem kurallarını gösterir. Arama her düzeyde çalışır."),
       },
     ),
-    fToggle("Sistem tepsisi simgesi", "general.showTray", {
-      help: "Açıkken pencereyi kapatmak Skyfall'u sistem tepsisine gizler; tepsi simgesine tıklayarak geri açabilirsiniz.",
+    fToggle(lx("Sistem tepsisi simgesi"), "general.showTray", {
+      help: lx("Açıkken pencereyi kapatmak Skyfall'u sistem tepsisine gizler; tepsi simgesine tıklayarak geri açabilirsiniz."),
     }),
-    fToggle("Yüzen panel (her zaman üstte)", "general.floatingPanel", {
-      help: "Kurulum tamamlandıktan sonra ekranın sağ üstünde kalan, diğer uygulamaların üzerinde duran kompakt paneli gösterir. Başlık çubuğundaki panel düğmesi ve tepsi menüsü aynı ayarı değiştirir.",
+    fToggle(lx("Yüzen panel (her zaman üstte)"), "general.floatingPanel", {
+      help: lx("Kurulum tamamlandıktan sonra ekranın sağ üstünde kalan, diğer uygulamaların üzerinde duran kompakt paneli gösterir. Başlık çubuğundaki panel düğmesi ve tepsi menüsü aynı ayarı değiştirir."),
     }),
   ]);
-  addGroup(panel, "BAŞLANGIÇ", [
-    fToggle("Windows açılışında başlat", "general.startOnLogin", {
-      help: "Windows oturum açıldığında Skyfall otomatik olarak başlar.",
+  appendThemeGallery(panel);
+  addGroup(panel, lx("BAŞLANGIÇ"), [
+    fToggle(lx("Windows açılışında başlat"), "general.startOnLogin", {
+      help: lx("Windows oturum açıldığında Skyfall otomatik olarak başlar."),
     }),
-    fToggle("Küçültülmüş başlat", "general.startMinimized", {
-      help: "Tepsi simgesi açıksa pencere tepside bekler; kapalıysa görev çubuğuna küçültülür.",
+    fToggle(lx("Küçültülmüş başlat"), "general.startMinimized", {
+      help: lx("Tepsi simgesi açıksa pencere tepside bekler; kapalıysa görev çubuğuna küçültülür."),
     }),
-    fToggle("İlk kurulum tamamlandı", "general.onboardingComplete", {
+    fToggle(lx("İlk kurulum tamamlandı"), "general.onboardingComplete", {
       level: "advanced",
-      help: "Kapalıyken kurulum sihirbazı açılır; kapatmak için sihirbazı tamamlayın veya atlayın.",
+      help: lx("Kapalıyken kurulum sihirbazı açılır; kapatmak için sihirbazı tamamlayın veya atlayın."),
     }),
   ]);
   const generalLang = activeLang();
@@ -3706,10 +4068,10 @@ function buildGeneralTab(panel: HTMLElement): void {
   wizardRow.append(wizardInfo, wizardButton);
   wizardGroup.append(wizardRow);
   if (canShowLevel("advanced")) panel.append(wizardGroup);
-  addGroup(panel, "UYGULAMA BİLGİSİ", [
-    fInfo("Sürüm", state.appVersion),
-    fInfo("Ayar dosyası", state.configPath),
-    fInfo("Veri akışı", "Yerel · telemetri yok"),
+  addGroup(panel, lx("UYGULAMA BİLGİSİ"), [
+    fInfo(lx("Sürüm"), state.appVersion),
+    fInfo(lx("Ayar dosyası"), state.configPath),
+    fInfo(lx("Veri akışı"), lx("Yerel · telemetri yok")),
   ]);
 
   // Backup and migration is always visible; the exported JSON never contains
@@ -3780,24 +4142,24 @@ function buildGeneralTab(panel: HTMLElement): void {
 }
 
 async function exportConfigThroughDialog(): Promise<void> {
-  setSaveStatus("Dışa aktarma penceresi açılıyor…", null);
+  setSaveStatus(lx("Dışa aktarma penceresi açılıyor…"), null);
   try {
     const result = await skyfall.exportConfigFile();
     if (result.ok) {
       configTransferNotice = {
-        text: `${result.fileName} kaydedildi. API anahtarları ve kimlik bilgileri dışa aktarılmadı.`,
+        text: lxT("{{0}} kaydedildi. API anahtarları ve kimlik bilgileri dışa aktarılmadı.", [result.fileName]),
         tone: "ok",
       };
-      setSaveStatus("Yapılandırma dışa aktarıldı.", "ok");
+      setSaveStatus(lx("Yapılandırma dışa aktarıldı."), "ok");
     } else if (result.canceled) {
-      setSaveStatus("Dışa aktarma iptal edildi.", null);
+      setSaveStatus(lx("Dışa aktarma iptal edildi."), null);
     } else {
-      const message = result.errors?.[0] ?? "Yapılandırma dışa aktarılamadı.";
+      const message = result.errors?.[0] ?? lx("Yapılandırma dışa aktarılamadı.");
       configTransferNotice = { text: message, tone: "error" };
       setSaveStatus(message, "error");
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Yapılandırma dışa aktarılamadı.";
+    const message = error instanceof Error ? error.message : lx("Yapılandırma dışa aktarılamadı.");
     configTransferNotice = { text: message, tone: "error" };
     setSaveStatus(message, "error");
   } finally {
@@ -3807,28 +4169,28 @@ async function exportConfigThroughDialog(): Promise<void> {
 
 async function importConfigThroughDialog(): Promise<void> {
   if (!state || state.agent.running) {
-    setSaveStatus("Görev çalışırken yapılandırma içe aktarılamaz.", "error");
+    setSaveStatus(lx("Görev çalışırken yapılandırma içe aktarılamaz."), "error");
     return;
   }
-  setSaveStatus("İçe aktarma penceresi açılıyor…", null);
+  setSaveStatus(lx("İçe aktarma penceresi açılıyor…"), null);
   try {
     const result = await skyfall.importConfigFile();
     if (result.ok) {
       configTransferNotice = {
-        text: `${result.fileName} içe aktarıldı. Eksik alanlar varsayılanlarla tamamlandı; API anahtarları kasada kaldı.`,
+        text: lxT("{{0}} içe aktarıldı. Eksik alanlar varsayılanlarla tamamlandı; API anahtarları kasada kaldı.", [result.fileName]),
         tone: "ok",
       };
       applyState(result.state);
-      setSaveStatus("Yapılandırma içe aktarıldı.", "ok");
+      setSaveStatus(lx("Yapılandırma içe aktarıldı."), "ok");
     } else if (result.canceled) {
-      setSaveStatus("İçe aktarma iptal edildi.", null);
+      setSaveStatus(lx("İçe aktarma iptal edildi."), null);
     } else {
-      const message = result.errors?.[0] ?? "Yapılandırma içe aktarılamadı.";
+      const message = result.errors?.[0] ?? lx("Yapılandırma içe aktarılamadı.");
       configTransferNotice = { text: message, tone: "error" };
       setSaveStatus(message, "error");
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Yapılandırma içe aktarılamadı.";
+    const message = error instanceof Error ? error.message : lx("Yapılandırma içe aktarılamadı.");
     configTransferNotice = { text: message, tone: "error" };
     setSaveStatus(message, "error");
   } finally {
@@ -3838,12 +4200,12 @@ async function importConfigThroughDialog(): Promise<void> {
 
 function capabilityShort(cap: ProviderCapabilityResult): string {
   if (cap.blocked) {
-    return `Test: engelli (${cap.errors[0] ?? "izin yok"})`;
+    return lxT("Test: engelli ({{0}})", [cap.errors[0] ?? lx("izin yok")]);
   }
-  const parts = [cap.ok ? "Test: geçti" : "Test: başarısız"];
-  if (cap.visionSupported === true) parts.push("görüntü destekli");
-  else if (cap.visionSupported === false) parts.push("görüntü yok");
-  else if (cap.textOk) parts.push("görüntü bilinmiyor");
+  const parts = [cap.ok ? lx("Test: geçti") : lx("Test: başarısız")];
+  if (cap.visionSupported === true) parts.push(lx("görüntü destekli"));
+  else if (cap.visionSupported === false) parts.push(lx("görüntü yok"));
+  else if (cap.textOk) parts.push(lx("görüntü bilinmiyor"));
   if (cap.latencyMs !== null) parts.push(`${cap.latencyMs} ms`);
   return parts.join(" · ");
 }
@@ -3853,9 +4215,9 @@ function transportLabel(transport: ProviderTransport): string {
     case "gateway":
       return "OpenCode gateway";
     case "auto":
-      return "Otomatik (doğrudan → gateway)";
+      return lx("Otomatik (doğrudan → gateway)");
     case "direct":
-      return "Doğrudan HTTP";
+      return lx("Doğrudan HTTP");
   }
 }
 
@@ -3872,10 +4234,11 @@ const PROVIDER_BLOCKER_HINTS: Record<string, string> = {
 function providerBlockerHint(blockers: readonly { code: string }[]): string {
   const parts: string[] = [];
   for (const blocker of blockers) {
-    const hint = PROVIDER_BLOCKER_HINTS[blocker.code];
+    const rawHint = PROVIDER_BLOCKER_HINTS[blocker.code];
+    const hint = rawHint ? lx(rawHint) : undefined;
     if (hint && !parts.includes(hint)) parts.push(hint);
   }
-  return parts.length > 0 ? ` Kalan engel: ${parts.join(" ")}` : "";
+  return parts.length > 0 ? lxT(" Kalan engel: {{0}}", [parts.join(" ")]) : "";
 }
 
 function catalogProviderFor(provider: ProviderSummary): DiscoveredProvider | undefined {
@@ -3943,53 +4306,53 @@ function buildProviderEntries(): ProviderListEntry[] {
 }
 
 async function chooseProviderFromCatalog(providerId: string): Promise<void> {
-  setSaveStatus("Sağlayıcı seçiliyor…", null);
+  setSaveStatus(lx("Sağlayıcı seçiliyor…"), null);
   try {
     const result = await skyfall.selectProvider(providerId);
     if (!result.ok) {
-      setSaveStatus(result.errors[0] ?? "Sağlayıcı seçilemedi.", "error");
+      setSaveStatus((result.errors[0] ?? lx("Sağlayıcı seçilemedi.")), "error");
       return;
     }
     modelSearchQuery = "";
     modelQueryProvider = null;
     applyState(result.state);
-    setSaveStatus("Sağlayıcı seçildi. Gerekiyorsa API anahtarını girip bir model seçin.", "ok");
+    setSaveStatus(lx("Sağlayıcı seçildi. Gerekiyorsa API anahtarını girip bir model seçin."), "ok");
   } catch (error) {
-    setSaveStatus(error instanceof Error ? error.message : "Sağlayıcı seçilemedi.", "error");
+    setSaveStatus((error instanceof Error ? error.message : lx("Sağlayıcı seçilemedi.")), "error");
   }
 }
 
 async function chooseModelFromCatalog(providerId: string, modelId: string): Promise<void> {
-  setSaveStatus("Model seçiliyor…", null);
+  setSaveStatus(lx("Model seçiliyor…"), null);
   try {
     const result = await skyfall.selectModel(providerId, modelId);
     if (!result.ok) {
-      setSaveStatus(result.errors[0] ?? "Model seçilemedi.", "error");
+      setSaveStatus((result.errors[0] ?? lx("Model seçilemedi.")), "error");
       return;
     }
     applyState(result.state);
-    setSaveStatus("Model seçildi.", "ok");
+    setSaveStatus(lx("Model seçildi."), "ok");
   } catch (error) {
-    setSaveStatus(error instanceof Error ? error.message : "Model seçilemedi.", "error");
+    setSaveStatus((error instanceof Error ? error.message : lx("Model seçilemedi.")), "error");
   }
 }
 
 async function refreshCatalogFromUi(): Promise<void> {
   if (catalogRefreshing) return;
   catalogRefreshing = true;
-  setSaveStatus("OpenCode sağlayıcıları taranıyor…", null);
+  setSaveStatus(lx("OpenCode sağlayıcıları taranıyor…"), null);
   renderSettingsTab(true);
   try {
     const result = await skyfall.refreshCatalog();
     if (result.state) applyState(result.state);
     if (!result.ok) {
-      setSaveStatus(result.errors[0] ?? "Sağlayıcı kataloğu yenilenemedi.", "error");
+      setSaveStatus((result.errors[0] ?? lx("Sağlayıcı kataloğu yenilenemedi.")), "error");
     } else {
-      setSaveStatus("Sağlayıcı kataloğu güncellendi.", "ok");
+      setSaveStatus(lx("Sağlayıcı kataloğu güncellendi."), "ok");
     }
   } catch (error) {
     setSaveStatus(
-      error instanceof Error ? error.message : "Sağlayıcı kataloğu yenilenemedi.",
+      (error instanceof Error ? error.message : lx("Sağlayıcı kataloğu yenilenemedi.")),
       "error",
     );
   } finally {
@@ -4002,7 +4365,7 @@ function buildProviderTab(panel: HTMLElement): void {
   if (!state) return;
   addIntro(
     panel,
-    "OpenAI, Anthropic, Google Gemini, OpenRouter, NVIDIA, Groq, DeepSeek, Ollama, LM Studio veya özel Base URL ile çalışır. Yerleşik sağlayıcılar Skyfall anahtarı yoksa OpenCode gateway'i, varsa önce doğrudan bağlantıyı kullanır. API anahtarınızı kaydedin ve 'Modelleri çek' ile canlı model listesini alın; görüntü destekli modeller ekran görüntüsü alabilir, metin modelleri yerel OCR ve UIA ile çalışır.",
+    lx("OpenAI, Anthropic, Google Gemini, OpenRouter, NVIDIA, Groq, DeepSeek, Ollama, LM Studio veya özel Base URL ile çalışır. Yerleşik sağlayıcılar Skyfall anahtarı yoksa OpenCode gateway'i, varsa önce doğrudan bağlantıyı kullanır. API anahtarınızı kaydedin ve 'Modelleri çek' ile canlı model listesini alın; görüntü destekli modeller ekran görüntüsü alabilir, metin modelleri yerel OCR ve UIA ile çalışır."),
   );
 
   const catalog = state.catalog;
@@ -4010,21 +4373,17 @@ function buildProviderTab(panel: HTMLElement): void {
   const catalogBar = h("div", "catalog-bar");
   const catalogBarText = h("div", "catalog-bar-text");
   catalogBarText.append(
-    h("div", "settings-group-title", "SAĞLAYICILAR · OPENCODE KATALOĞU"),
+    h("div", "settings-group-title", lx("SAĞLAYICILAR · OPENCODE KATALOĞU")),
     h(
       "span",
       "catalog-meta",
-      catalog.providers.length > 0
-        ? `${catalog.providers.length} sağlayıcı · ${new Date(catalog.generatedAt).toLocaleString("tr-TR")}`
-        : catalog.error
-          ? "Katalog alınamadı."
-          : "Katalog henüz yüklenmedi.",
+      (catalog.providers.length > 0 ? lxT("{{0}} sağlayıcı · {{1}}", [catalog.providers.length, new Date(catalog.generatedAt).toLocaleString("tr-TR")]) : (catalog.error ? lx("Katalog alınamadı.") : lx("Katalog henüz yüklenmedi."))),
     ),
   );
   const refreshButton = h(
     "button",
     "btn btn-sm catalog-refresh",
-    catalogRefreshing ? "Taranıyor…" : "Kataloğu yenile",
+    (catalogRefreshing ? lx("Taranıyor…") : lx("Kataloğu yenile")),
   );
   refreshButton.type = "button";
   refreshButton.id = "provider-refresh-catalog";
@@ -4044,7 +4403,7 @@ function buildProviderTab(panel: HTMLElement): void {
       h(
         "p",
         "tab-note provider-empty",
-        "Henüz sağlayıcı profili yok. OpenCode kurulumundaki sağlayıcıları ve modellerini almak için “Kataloğu yenile”ye basın.",
+        lx("Henüz sağlayıcı profili yok. OpenCode kurulumundaki sağlayıcıları ve modellerini almak için “Kataloğu yenile”ye basın."),
       ),
     );
   }
@@ -4062,14 +4421,14 @@ function buildProviderTab(panel: HTMLElement): void {
         h("span", "provider-card-id mono", entry.profileId),
       );
       const flags = h("span", "provider-card-badges");
-      flags.append(badge("PROFİL YOK", "danger"));
+      flags.append(badge(lx("PROFİL YOK"), "danger"));
       top.append(title, flags);
       card.append(
         top,
         h(
           "span",
           "provider-card-meta",
-          `${discovered?.models.length ?? 0} model · Profil oluşturulamadı; “Kataloğu yenile”yi deneyin.`,
+          lxT("{{0}} model · Profil oluşturulamadı; “Kataloğu yenile”yi deneyin.", [(discovered?.models.length ?? 0)]),
         ),
       );
       providerList.append(card);
@@ -4088,12 +4447,12 @@ function buildProviderTab(panel: HTMLElement): void {
       h("span", "provider-card-id mono", summary.id),
     );
     const flags = h("span", "provider-card-badges");
-    if (summary.active) flags.append(badge("ETKİN", "info"));
-    flags.append(badge(summary.local ? "YEREL" : "BULUT", summary.local ? "mint" : "amber"));
+    if (summary.active) flags.append(badge(lx("ETKİN"), "info"));
+    flags.append(badge((summary.local ? lx("YEREL") : lx("BULUT")), summary.local ? "mint" : "amber"));
     if (discovered) {
       flags.append(
         badge(
-          `${discovered.models.length} MODEL`,
+          lxT("{{0}} MODEL", [discovered.models.length]),
           discovered.models.length > 0 ? "muted" : "amber",
         ),
       );
@@ -4104,17 +4463,17 @@ function buildProviderTab(panel: HTMLElement): void {
       transportLabel(summary.transport),
       discovered
         ? summary.model
-          ? `seçili model: ${summary.model}`
-          : "model seçilmedi"
-        : "katalog dışı özel profil",
+          ? lxT("seçili model: {{0}}", [summary.model])
+          : lx("model seçilmedi")
+        : lx("katalog dışı özel profil"),
     ];
     if (summary.local && discovered) {
       metaParts.push(
         summary.online === true
-          ? "yerel sunucu çevrimiçi"
+          ? lx("yerel sunucu çevrimiçi")
           : summary.online === false
-            ? "yerel sunucu çevrimdışı"
-            : "yerel sunucu bilinmiyor",
+            ? lx("yerel sunucu çevrimdışı")
+            : lx("yerel sunucu bilinmiyor"),
       );
     }
     card.append(h("span", "provider-card-meta", metaParts.join(" · ")));
@@ -4123,7 +4482,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "span",
           "provider-card-flag",
-          "No catalog models yet — you can fetch models or type any model ID manually.",
+          lx("No catalog models yet — you can fetch models or type any model ID manually."),
         ),
       );
     } else if (summary.online === false) {
@@ -4131,7 +4490,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "span",
           "provider-card-flag danger",
-          "Local server is offline; start it and refresh.",
+          lx("Local server is offline; start it and refresh."),
         ),
       );
     } else if (discovered && summary.modelImageCapable === false) {
@@ -4139,7 +4498,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "span",
           "provider-card-flag",
-          "Selected model runs in text/OCR mode (local Windows OCR + UIA targets).",
+          lx("Selected model runs in text/OCR mode (local Windows OCR + UIA targets)."),
         ),
       );
     } else if (!discovered) {
@@ -4147,7 +4506,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "span",
           "provider-card-flag",
-          "OpenCode kataloğunda yok; model adı profil ayarlarından elle girilir.",
+          lx("OpenCode kataloğunda yok; model adı profil ayarlarından elle girilir."),
         ),
       );
     }
@@ -4162,13 +4521,13 @@ function buildProviderTab(panel: HTMLElement): void {
   panel.append(catalogGroup);
 
   const addGroupEl = h("section", "settings-group");
-  addGroupEl.dataset.groupTitle = "SAĞLAYICI EKLE · BASE URL";
-  addGroupEl.append(h("div", "settings-group-title", "SAĞLAYICI EKLE · BASE URL"));
+  addGroupEl.dataset.groupTitle = lx("SAĞLAYICI EKLE · BASE URL");
+  addGroupEl.append(h("div", "settings-group-title", lx("SAĞLAYICI EKLE · BASE URL")));
   addGroupEl.append(
     h(
       "p",
       "tab-note",
-      "Listede olmayan OpenAI uyumlu bir sağlayıcıyı base URL'siyle ekleyin (yerel sunucu, proxy veya farklı bir API). Eklendiğinde etkin sağlayıcı olur ve alan adı ağ listesine eklenir. Bulut izni yalnızca siz işaretlerseniz verilir.",
+      lx("Listede olmayan OpenAI uyumlu bir sağlayıcıyı base URL'siyle ekleyin (yerel sunucu, proxy veya farklı bir API). Eklendiğinde etkin sağlayıcı olur ve alan adı ağ listesine eklenir. Bulut izni yalnızca siz işaretlerseniz verilir."),
     ),
   );
   const addFormRow = (label: string, help: string, control: HTMLElement): HTMLElement => {
@@ -4183,49 +4542,47 @@ function buildProviderTab(panel: HTMLElement): void {
   addIdInput.type = "text";
   addIdInput.autocomplete = "off";
   addIdInput.spellcheck = false;
-  addIdInput.placeholder = "örn. my-server veya nvidia-proxy";
-  addIdInput.setAttribute("aria-label", "Sağlayıcı adı");
+  addIdInput.placeholder = lx("örn. my-server veya nvidia-proxy");
+  addIdInput.setAttribute("aria-label", lx("Sağlayıcı adı"));
   const addBaseUrlInput = h("input", "inp inp-text");
   addBaseUrlInput.id = "provider-add-base-url";
   addBaseUrlInput.type = "text";
   addBaseUrlInput.autocomplete = "off";
   addBaseUrlInput.spellcheck = false;
   addBaseUrlInput.placeholder = "https://api.example.com/v1";
-  addBaseUrlInput.setAttribute("aria-label", "Sağlayıcı base URL");
+  addBaseUrlInput.setAttribute("aria-label", lx("Sağlayıcı base URL"));
   const addModelInput = h("input", "inp inp-text");
   addModelInput.id = "provider-add-model";
   addModelInput.type = "text";
   addModelInput.autocomplete = "off";
   addModelInput.spellcheck = false;
-  addModelInput.placeholder = "örn. gpt-4o-mini veya qwen2.5vl:7b";
-  addModelInput.setAttribute("aria-label", "Sağlayıcı modeli");
+  addModelInput.placeholder = lx("örn. gpt-4o-mini veya qwen2.5vl:7b");
+  addModelInput.setAttribute("aria-label", lx("Sağlayıcı modeli"));
   const addApiKeyInput = h("input", "inp inp-text");
   addApiKeyInput.id = "provider-add-api-key";
   addApiKeyInput.type = "password";
   addApiKeyInput.autocomplete = "off";
   addApiKeyInput.spellcheck = false;
-  addApiKeyInput.placeholder = state.vault.persistent
-    ? "Opsiyonel — DPAPI kasasına şifreli kaydedilir"
-    : "Opsiyonel — oturum belleğinde tutulur";
-  addApiKeyInput.setAttribute("aria-label", "Sağlayıcı API anahtarı (opsiyonel)");
+  addApiKeyInput.placeholder = (state.vault.persistent ? lx("Opsiyonel — DPAPI kasasına şifreli kaydedilir") : lx("Opsiyonel — oturum belleğinde tutulur"));
+  addApiKeyInput.setAttribute("aria-label", lx("Sağlayıcı API anahtarı (opsiyonel)"));
   const addReasoningSelect = h("select", "inp inp-select");
   addReasoningSelect.id = "provider-add-reasoning-effort";
   addReasoningSelect.setAttribute("aria-label", t(activeLang(), "reasoning.label"));
   populateReasoningOptions(addReasoningSelect, activeLang(), "auto");
   addGroupEl.append(
     addFormRow(
-      "Sağlayıcı adı (kimlik)",
-      "Küçük harf, rakam, tire ve alt çizgi; örn. nvidia-proxy. Var olan bir kimlik kullanılamaz.",
+      lx("Sağlayıcı adı (kimlik)"),
+      lx("Küçük harf, rakam, tire ve alt çizgi; örn. nvidia-proxy. Var olan bir kimlik kullanılamaz."),
       addIdInput,
     ),
     addFormRow(
-      "Base URL",
-      "OpenAI uyumlu API kökü ya da tam uç nokta: örn. https://api.example.com/v1 veya http://127.0.0.1:11434/v1. Loopback adresler yerel sayılır.",
+      lx("Base URL"),
+      lx("OpenAI uyumlu API kökü ya da tam uç nokta: örn. https://api.example.com/v1 veya http://127.0.0.1:11434/v1. Loopback adresler yerel sayılır."),
       addBaseUrlInput,
     ),
     addFormRow(
-      "Model",
-      "Sağlayıcının beklediği model kimliği; örn. gpt-4o-mini, z-ai/glm-5.3-flash veya qwen2.5vl:7b.",
+      lx("Model"),
+      lx("Sağlayıcının beklediği model kimliği; örn. gpt-4o-mini, z-ai/glm-5.3-flash veya qwen2.5vl:7b."),
       addModelInput,
     ),
     addFormRow(
@@ -4234,8 +4591,8 @@ function buildProviderTab(panel: HTMLElement): void {
       addReasoningSelect,
     ),
     addFormRow(
-      "API anahtarı (opsiyonel)",
-      "Boş bırakılabilir; yerel sunucular çoğunlukla anahtar istemez. Girilirse düz metin diske yazılmaz, DPAPI kasasına kaydedilir.",
+      lx("API anahtarı (opsiyonel)"),
+      lx("Boş bırakılabilir; yerel sunucular çoğunlukla anahtar istemez. Girilirse düz metin diske yazılmaz, DPAPI kasasına kaydedilir."),
       addApiKeyInput,
     ),
   );
@@ -4247,11 +4604,11 @@ function buildProviderTab(panel: HTMLElement): void {
   const addConsentRow = h("div", "field");
   const addConsentInfo = h("div", "field-info");
   addConsentInfo.append(
-    h("span", "field-label", "Bulut sağlayıcı izni"),
+    h("span", "field-label", lx("Bulut sağlayıcı izni")),
     h(
       "span",
       "field-help",
-      "Adres bulut (loopback dışı) ise istek gönderilmesine açıkça izin verir. İşaretlemezseniz sağlayıcı eklenir ama siz izin verene kadar çalıştırma engellenir.",
+      lx("Adres bulut (loopback dışı) ise istek gönderilmesine açıkça izin verir. İşaretlemezseniz sağlayıcı eklenir ama siz izin verene kadar çalıştırma engellenir."),
     ),
   );
   const addConsentControl = h("div", "field-control");
@@ -4262,7 +4619,7 @@ function buildProviderTab(panel: HTMLElement): void {
   addError.hidden = true;
   addGroupEl.append(addError);
   const addActions = h("div", "key-row");
-  const addSubmitButton = h("button", "btn btn-primary btn-sm", "Sağlayıcıyı ekle ve seç");
+  const addSubmitButton = h("button", "btn btn-primary btn-sm", lx("Sağlayıcıyı ekle ve seç"));
   addSubmitButton.type = "button";
   addSubmitButton.id = "provider-add-submit";
   addActions.append(addSubmitButton);
@@ -4279,17 +4636,17 @@ function buildProviderTab(panel: HTMLElement): void {
     const baseUrl = addBaseUrlInput.value.trim();
     const model = addModelInput.value.trim();
     if (!id) {
-      showAddError("Sağlayıcı adı gerekli.");
+      showAddError(lx("Sağlayıcı adı gerekli."));
       addIdInput.focus();
       return;
     }
     if (!baseUrl) {
-      showAddError("Base URL gerekli.");
+      showAddError(lx("Base URL gerekli."));
       addBaseUrlInput.focus();
       return;
     }
     if (!model) {
-      showAddError("Model adı gerekli.");
+      showAddError(lx("Model adı gerekli."));
       addModelInput.focus();
       return;
     }
@@ -4306,13 +4663,13 @@ function buildProviderTab(panel: HTMLElement): void {
       ...(key ? { apiKey: key } : {}),
     };
     addSubmitButton.disabled = true;
-    addSubmitButton.textContent = "Ekleniyor…";
+    addSubmitButton.textContent = lx("Ekleniyor…");
     try {
       const result = await skyfall.addProvider(input);
       if (!result.ok) {
         addSubmitButton.disabled = false;
-        addSubmitButton.textContent = "Sağlayıcıyı ekle ve seç";
-        showAddError(result.errors[0] ?? "Sağlayıcı eklenemedi.");
+        addSubmitButton.textContent = lx("Sağlayıcıyı ekle ve seç");
+        showAddError((result.errors[0] ?? lx("Sağlayıcı eklenemedi.")));
         return;
       }
       addApiKeyInput.value = "";
@@ -4323,15 +4680,13 @@ function buildProviderTab(panel: HTMLElement): void {
       renderSettingsTab(true);
       const hint = providerBlockerHint(added?.blockers ?? []);
       setSaveStatus(
-        hint
-          ? `Sağlayıcı eklendi ve etkinleştirildi.${hint}`
-          : "Sağlayıcı eklendi ve etkinleştirildi. Bağlantıyı test edip çalıştırabilirsiniz.",
+        (hint ? lxT("Sağlayıcı eklendi ve etkinleştirildi.{{0}}", [hint]) : lx("Sağlayıcı eklendi ve etkinleştirildi. Bağlantıyı test edip çalıştırabilirsiniz.")),
         hint ? null : "ok",
       );
     } catch (error) {
       addSubmitButton.disabled = false;
-      addSubmitButton.textContent = "Sağlayıcıyı ekle ve seç";
-      showAddError(error instanceof Error ? error.message : "Sağlayıcı eklenemedi.");
+      addSubmitButton.textContent = lx("Sağlayıcıyı ekle ve seç");
+      showAddError((error instanceof Error ? error.message : lx("Sağlayıcı eklenemedi.")));
     }
   };
   addSubmitButton.addEventListener("click", () => {
@@ -4348,13 +4703,13 @@ function buildProviderTab(panel: HTMLElement): void {
 
   const active = state.providers.find((provider) => provider.active);
   if (!active) {
-    addNote(panel, "Etkin sağlayıcı profili bulunamadı.");
+    addNote(panel, lx("Etkin sağlayıcı profili bulunamadı."));
     return;
   }
   const discovered = catalogProviderFor(active);
 
   const summaryGroup = h("section", "settings-group");
-  summaryGroup.append(h("div", "settings-group-title", "SEÇİLİ SAĞLAYICI"));
+  summaryGroup.append(h("div", "settings-group-title", lx("SEÇİLİ SAĞLAYICI")));
   const summaryWrap = h("div", "provider-summary-wrap");
   const summaryCard = h("div", "provider-card active provider-summary");
   const summaryTop = h("div", "provider-card-top");
@@ -4365,12 +4720,12 @@ function buildProviderTab(panel: HTMLElement): void {
   );
   const summaryFlags = h("span", "provider-card-badges");
   summaryFlags.append(
-    badge(active.local ? "YEREL" : "BULUT", active.local ? "mint" : "amber"),
+    badge((active.local ? lx("YEREL") : lx("BULUT")), active.local ? "mint" : "amber"),
     badge(transportLabel(active.transport), active.transport === "gateway" ? "info" : "muted"),
   );
   if (active.reasoningEffort !== "auto") {
     summaryFlags.append(
-      badge(`THINKING · ${active.reasoningEffort.toUpperCase()}`, "info"),
+      badge(lxT("THINKING · {{0}}", [active.reasoningEffort.toUpperCase()]), "info"),
     );
   }
   summaryTop.append(summaryTitle, summaryFlags);
@@ -4379,7 +4734,7 @@ function buildProviderTab(panel: HTMLElement): void {
     h(
       "span",
       "provider-card-meta",
-      `Model: ${active.model || "seçilmedi"} · ${active.baseUrl || "baseUrl yok (gateway)"}`,
+      lxT("Model: {{0}} · {{1}}", [(active.model || lx("seçilmedi")), (active.baseUrl || lx("baseUrl yok (gateway)"))]),
     ),
   );
   if (active.blockers.length > 0) {
@@ -4389,30 +4744,30 @@ function buildProviderTab(panel: HTMLElement): void {
   }
   if (active.preset === "custom") {
     const deleteRow = h("div", "key-row");
-    const deleteButton = h("button", "btn btn-ghost btn-sm", "Sağlayıcıyı sil");
+    const deleteButton = h("button", "btn btn-ghost btn-sm", lx("Sağlayıcıyı sil"));
     deleteButton.type = "button";
     deleteButton.id = "provider-remove-button";
     deleteButton.addEventListener("click", () => {
       const providerId = active.id;
       const providerName = active.name;
       openConfirm(
-        `${providerName} sağlayıcısı silinsin mi?`,
-        "Özel sağlayıcı profili, kayıtlı API anahtarı ve test sonucu kaldırılır. Bu işlem geri alınamaz.",
-        "Sil",
+        lxT("{{0}} sağlayıcısı silinsin mi?", [providerName]),
+        lx("Özel sağlayıcı profili, kayıtlı API anahtarı ve test sonucu kaldırılır. Bu işlem geri alınamaz."),
+        lx("Sil"),
         () => {
           void (async () => {
             try {
               const result = await skyfall.removeProvider(providerId);
               if (!result.ok) {
-                setSaveStatus(result.errors[0] ?? "Sağlayıcı silinemedi.", "error");
+                setSaveStatus((result.errors[0] ?? lx("Sağlayıcı silinemedi.")), "error");
                 return;
               }
               applyState(result.state);
               renderSettingsTab(true);
-              setSaveStatus("Sağlayıcı silindi.", "ok");
+              setSaveStatus(lx("Sağlayıcı silindi."), "ok");
             } catch (error) {
               setSaveStatus(
-                error instanceof Error ? error.message : "Sağlayıcı silinemedi.",
+                (error instanceof Error ? error.message : lx("Sağlayıcı silinemedi.")),
                 "error",
               );
             }
@@ -4428,31 +4783,31 @@ function buildProviderTab(panel: HTMLElement): void {
   panel.append(summaryGroup);
 
   const keyGroup = h("section", "settings-group");
-  keyGroup.append(h("div", "settings-group-title", "API ANAHTARI · DPAPI KASASI"));
+  keyGroup.append(h("div", "settings-group-title", lx("API ANAHTARI · DPAPI KASASI")));
   const keyVaultAvailable = state.vault.persistent === true;
   const keyVaultNote = keyVaultAvailable
-    ? "Anahtar Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz, ayar dosyasına veya günlüklere girmez."
-    : "Şifreli kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.";
+    ? lx("Anahtar Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz, ayar dosyasına veya günlüklere girmez.")
+    : lx("Şifreli kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.");
   const isGoogleProfile = active.id === "google" || active.preset === "google";
   const autoBuiltin = active.transport === "auto" && active.preset !== "custom";
   const keyTransportNote =
     active.transport === "gateway"
-      ? "Bu profil OpenCode gateway üzerinden çalışır ve OpenCode'un kendi kimlik bilgilerini kullanır; Skyfall kasasında anahtar gerekmez. İsterseniz yine de kaydedebilirsiniz. "
+      ? lx("Bu profil OpenCode gateway üzerinden çalışır ve OpenCode'un kendi kimlik bilgilerini kullanır; Skyfall kasasında anahtar gerekmez. İsterseniz yine de kaydedebilirsiniz. ")
       : autoBuiltin && !active.apiKeyConfigured
-        ? "Skyfall kasasında anahtar yok; bu profil OpenCode gateway üzerinden OpenCode'un kimlik bilgileriyle çalışır. Doğrudan bağlantı için anahtar kaydedebilirsiniz. "
+        ? lx("Skyfall kasasında anahtar yok; bu profil OpenCode gateway üzerinden OpenCode'un kimlik bilgileriyle çalışır. Doğrudan bağlantı için anahtar kaydedebilirsiniz. ")
         : isGoogleProfile
-          ? "Google AI Studio anahtarı doğrudan Gemini API'ye (generativelanguage.googleapis.com/v1beta/openai) gider; aynı anahtar Gemini Live için de kullanılır. "
+          ? lx("Google AI Studio anahtarı doğrudan Gemini API'ye (generativelanguage.googleapis.com/v1beta/openai) gider; aynı anahtar Gemini Live için de kullanılır. ")
           : active.local
-            ? "Yerel sağlayıcılar çoğunlukla anahtar istemez; gerekirse ekleyebilirsiniz. "
+            ? lx("Yerel sağlayıcılar çoğunlukla anahtar istemez; gerekirse ekleyebilirsiniz. ")
             : autoBuiltin
-              ? "Otomatik aktarım: önce doğrudan sağlayıcı, başarısız olursa OpenCode gateway denenir. "
+              ? lx("Otomatik aktarım: önce doğrudan sağlayıcı, başarısız olursa OpenCode gateway denenir. ")
               : "";
   const keyField = h("div", "field field-wide");
   const keyInfo = h("div", "field-info");
   const keyLabel = h(
     "span",
     "field-label",
-    isGoogleProfile ? `${active.name} API anahtarı (AI Studio)` : `${active.name} API anahtarı`,
+    (isGoogleProfile ? lxT("{{0}} API anahtarı (AI Studio)", [active.name]) : lxT("{{0}} API anahtarı", [active.name])),
   );
   keyInfo.append(keyLabel, h("span", "field-help", `${keyTransportNote}${keyVaultNote}`));
   const keyRow = h("div", "key-row");
@@ -4461,22 +4816,16 @@ function buildProviderTab(panel: HTMLElement): void {
   keyInput.type = "password";
   keyInput.autocomplete = "off";
   keyInput.spellcheck = false;
-  keyInput.setAttribute("aria-label", `${active.id} API anahtarı`);
-  keyInput.placeholder = active.apiKeyConfigured
-    ? "Yeni anahtar gir (mevcut anahtar gizli)"
-    : isGoogleProfile
-      ? "AIza… (Google AI Studio API anahtarı)"
-      : keyVaultAvailable
-        ? "API anahtarı (DPAPI kasasına şifreli kaydedilir)"
-        : "Oturumluk anahtar (kaydedilmez)";
+  keyInput.setAttribute("aria-label", lxT("{{0}} API anahtarı", [active.id]));
+  keyInput.placeholder = (active.apiKeyConfigured ? lx("Yeni anahtar gir (mevcut anahtar gizli)") : (isGoogleProfile ? lx("AIza… (Google AI Studio API anahtarı)") : (keyVaultAvailable ? lx("API anahtarı (DPAPI kasasına şifreli kaydedilir)") : lx("Oturumluk anahtar (kaydedilmez)"))));
   const saveKeyButton = h(
     "button",
     "btn btn-sm",
-    active.apiKeyConfigured ? "Değiştir" : "Kaydet",
+    (active.apiKeyConfigured ? lx("Değiştir") : lx("Kaydet")),
   );
   saveKeyButton.type = "button";
   saveKeyButton.id = "provider-api-key-save";
-  const clearKeyButton = h("button", "btn btn-ghost btn-sm", "Sil");
+  const clearKeyButton = h("button", "btn btn-ghost btn-sm", lx("Sil"));
   clearKeyButton.type = "button";
   clearKeyButton.id = "provider-api-key-clear";
   clearKeyButton.disabled = !active.apiKeyConfigured;
@@ -4485,14 +4834,14 @@ function buildProviderTab(panel: HTMLElement): void {
     const raw = keyInput.value;
     keyInput.value = "";
     if (!raw.trim()) {
-      setSaveStatus("API anahtarı boş olamaz.", "error");
+      setSaveStatus(lx("API anahtarı boş olamaz."), "error");
       return;
     }
     const providerId = active.id;
     try {
       const result = await skyfall.setApiKey(providerId, raw);
       if (!result.ok) {
-        setSaveStatus(result.errors[0] ?? "Anahtar kaydedilemedi.", "error");
+        setSaveStatus((result.errors[0] ?? lx("Anahtar kaydedilemedi.")), "error");
         return;
       }
       applyState(result.state);
@@ -4501,14 +4850,14 @@ function buildProviderTab(panel: HTMLElement): void {
       setSaveStatus(
         `${
           result.state.vault.persistent
-            ? "Anahtar DPAPI kasasına kaydedildi."
-            : "Anahtar oturum belleğine alındı."
+            ? lx("Anahtar DPAPI kasasına kaydedildi.")
+            : lx("Anahtar oturum belleğine alındı.")
         }${keyHint}`,
         keyHint ? null : "ok",
       );
       if (isEditingSettings()) renderSettingsTab(true);
     } catch (error) {
-      setSaveStatus(error instanceof Error ? error.message : "Anahtar kaydedilemedi.", "error");
+      setSaveStatus((error instanceof Error ? error.message : lx("Anahtar kaydedilemedi.")), "error");
     }
   };
   saveKeyButton.addEventListener("click", () => {
@@ -4526,18 +4875,18 @@ function buildProviderTab(panel: HTMLElement): void {
       .clearApiKey(providerId)
       .then((result) => {
         if (!result.ok) {
-          setSaveStatus(result.errors[0] ?? "Anahtar silinemedi.", "error");
+          setSaveStatus((result.errors[0] ?? lx("Anahtar silinemedi.")), "error");
           return;
         }
         applyState(result.state);
         setSaveStatus(
-          result.state.vault.persistent ? "Anahtar kasadan silindi." : "Anahtar bellekten silindi.",
+          (result.state.vault.persistent ? lx("Anahtar kasadan silindi.") : lx("Anahtar bellekten silindi.")),
           "ok",
         );
       })
       .catch((error: unknown) => {
         setSaveStatus(
-          error instanceof Error ? error.message : "Anahtar silinemedi.",
+          (error instanceof Error ? error.message : lx("Anahtar silinemedi.")),
           "error",
         );
       });
@@ -4548,19 +4897,11 @@ function buildProviderTab(panel: HTMLElement): void {
   const statusField = h("div", "field");
   const statusInfo = h("div", "field-info");
   statusInfo.append(
-    h("span", "field-label", "Durum"),
+    h("span", "field-label", lx("Durum")),
     h(
       "span",
       "field-help",
-      active.apiKeyConfigured
-        ? state.vault.persistent
-          ? "Anahtar şifreli kasada tanımlı."
-          : "Anahtar oturumda tanımlı."
-        : state.vault.error
-          ? `Kasa hatası: ${state.vault.error}`
-          : active.transport === "gateway" || autoBuiltin
-            ? "Anahtar tanımlı değil; OpenCode gateway kullanılır."
-            : "Anahtar tanımlı değil.",
+      (active.apiKeyConfigured ? (state.vault.persistent ? lx("Anahtar şifreli kasada tanımlı.") : lx("Anahtar oturumda tanımlı.")) : (state.vault.error ? lxT("Kasa hatası: {{0}}", [state.vault.error]) : (active.transport === "gateway" || autoBuiltin ? lx("Anahtar tanımlı değil; OpenCode gateway kullanılır.") : lx("Anahtar tanımlı değil.")))),
     ),
   );
   statusField.append(statusInfo);
@@ -4572,7 +4913,7 @@ function buildProviderTab(panel: HTMLElement): void {
   const modelBarText = h("div", "catalog-bar-text");
   const modelsSourceLabel =
     active.modelsSource === "fetched"
-      ? "canlı API"
+      ? lx("canlı API")
       : active.modelsSource === "catalog"
         ? "katalog"
         : "";
@@ -4580,23 +4921,19 @@ function buildProviderTab(panel: HTMLElement): void {
     h(
       "div",
       "settings-group-title",
-      discovered
-        ? `MODELS · ${discovered.models.length}`
-        : "MODELS",
+      (discovered ? lxT("MODELS · {{0}}", [discovered.models.length]) : lx("MODELS")),
     ),
     h(
       "span",
       "catalog-meta",
-      discovered
-        ? `${modelsSourceLabel ? `${modelsSourceLabel} · ` : ""}${discovered.models.length} chat models (vision & text/OCR)`
-        : "Fetch live models from the provider API or enter any model ID below.",
+      (discovered ? lxT("{{0}}{{1}} chat models (vision & text/OCR)", [(modelsSourceLabel ? `${modelsSourceLabel} · ` : ""), discovered.models.length]) : lx("Fetch live models from the provider API or enter any model ID below.")),
     ),
   );
   const fetchingModels = modelsFetchingFor === active.id;
   const fetchModelsButton = h(
     "button",
     "btn btn-sm catalog-refresh",
-    fetchingModels ? "Çekiliyor…" : "Modelleri çek",
+    (fetchingModels ? lx("Çekiliyor…") : lx("Modelleri çek")),
   );
   fetchModelsButton.type = "button";
   fetchModelsButton.id = "provider-fetch-models";
@@ -4604,19 +4941,19 @@ function buildProviderTab(panel: HTMLElement): void {
   fetchModelsButton.addEventListener("click", () => {
     void (async () => {
       modelsFetchingFor = active.id;
-      setSaveStatus(`${active.name} modelleri çekiliyor…`, null);
+      setSaveStatus(lxT("{{0}} modelleri çekiliyor…", [active.name]), null);
       renderSettingsTab(true);
       try {
         const result = await skyfall.fetchProviderModels(active.id);
         applyState(result.state);
         if (!result.ok) {
-          setSaveStatus(result.error ?? "Modeller çekilemedi.", "error");
+          setSaveStatus((result.error ?? lx("Modeller çekilemedi.")), "error");
         } else {
-          setSaveStatus(`${result.count} model alındı.`, "ok");
+          setSaveStatus(lxT("{{0}} model alındı.", [result.count]), "ok");
         }
       } catch (error) {
         setSaveStatus(
-          error instanceof Error ? error.message : "Modeller çekilemedi.",
+          (error instanceof Error ? error.message : lx("Modeller çekilemedi.")),
           "error",
         );
       } finally {
@@ -4636,7 +4973,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "p",
           "tab-note model-empty",
-          "Özel sağlayıcı: model adını ve base URL'yi elle girip kaydedin. Görüntü desteği varsayılan olarak açıktır; kapatmak için gelişmiş profil ayarlarını kullanın.",
+          lx("Özel sağlayıcı: model adını ve base URL'yi elle girip kaydedin. Görüntü desteği varsayılan olarak açıktır; kapatmak için gelişmiş profil ayarlarını kullanın."),
         ),
       );
       const customModelRow = h("div", "model-search-row key-row");
@@ -4645,16 +4982,16 @@ function buildProviderTab(panel: HTMLElement): void {
       customModelInput.type = "text";
       customModelInput.autocomplete = "off";
       customModelInput.spellcheck = false;
-      customModelInput.placeholder = "Model kimliği (örn. gpt-4o-mini)";
-      customModelInput.setAttribute("aria-label", "Özel sağlayıcı modeli");
+      customModelInput.placeholder = lx("Model kimliği (örn. gpt-4o-mini)");
+      customModelInput.setAttribute("aria-label", lx("Özel sağlayıcı modeli"));
       customModelInput.value = active.model;
-      const customModelSave = h("button", "btn btn-sm", "Modeli kaydet");
+      const customModelSave = h("button", "btn btn-sm", lx("Modeli kaydet"));
       customModelSave.type = "button";
       customModelSave.id = "provider-custom-model-save";
       const saveCustomModel = async (): Promise<void> => {
         const value = customModelInput.value.trim();
         if (!value) {
-          setSaveStatus("Model adı gerekli.", "error");
+          setSaveStatus(lx("Model adı gerekli."), "error");
           return;
         }
         customModelSave.disabled = true;
@@ -4662,15 +4999,15 @@ function buildProviderTab(panel: HTMLElement): void {
           const result = await skyfall.selectModel(active.id, value);
           customModelSave.disabled = false;
           if (!result.ok) {
-            setSaveStatus(result.errors[0] ?? "Model kaydedilemedi.", "error");
+            setSaveStatus((result.errors[0] ?? lx("Model kaydedilemedi.")), "error");
             return;
           }
           applyState(result.state);
           renderSettingsTab(true);
-          setSaveStatus("Model kaydedildi.", "ok");
+          setSaveStatus(lx("Model kaydedildi."), "ok");
         } catch (error) {
           customModelSave.disabled = false;
-          setSaveStatus(error instanceof Error ? error.message : "Model kaydedilemedi.", "error");
+          setSaveStatus((error instanceof Error ? error.message : lx("Model kaydedilemedi.")), "error");
         }
       };
       customModelSave.addEventListener("click", () => {
@@ -4690,15 +5027,15 @@ function buildProviderTab(panel: HTMLElement): void {
       customUrlInput.autocomplete = "off";
       customUrlInput.spellcheck = false;
       customUrlInput.placeholder = "https://api.example.com/v1";
-      customUrlInput.setAttribute("aria-label", "Özel sağlayıcı base URL");
+      customUrlInput.setAttribute("aria-label", lx("Özel sağlayıcı base URL"));
       customUrlInput.value = active.baseUrl;
-      const customUrlSave = h("button", "btn btn-ghost btn-sm", "Base URL kaydet");
+      const customUrlSave = h("button", "btn btn-ghost btn-sm", lx("Base URL kaydet"));
       customUrlSave.type = "button";
       customUrlSave.id = "provider-custom-base-url-save";
       customUrlSave.addEventListener("click", () => {
         const value = customUrlInput.value.trim();
         if (!value) {
-          setSaveStatus("Base URL gerekli.", "error");
+          setSaveStatus(lx("Base URL gerekli."), "error");
           return;
         }
         const providerId = active.id;
@@ -4716,11 +5053,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "p",
           "tab-note model-empty",
-          state.catalog.error
-            ? `Katalog alınamadı: ${state.catalog.error} Özel profillerde model alanını aşağıdaki profil ayarlarından düzenleyebilirsiniz.`
-            : active.id === "google" || active.preset === "google"
-              ? `Google Gemini doğrudan API ile çalışır; varsayılan model ${active.model || "gemini-flash-latest"}. Görüntü destekli model listesini görmek için “Kataloğu yenile”ye basın; modeli gelişmiş profil ayarlarından da değiştirebilirsiniz.`
-              : "Bu profil OpenCode kataloğunda bulunamadı. Görüntü destekli modelleri otomatik listelemek için “Kataloğu yenile”ye basın; özel profillerde model alanı aşağıdaki profil ayarlarındadır.",
+          (state.catalog.error ? lxT("Katalog alınamadı: {{0}} Özel profillerde model alanını aşağıdaki profil ayarlarından düzenleyebilirsiniz.", [state.catalog.error]) : (active.id === "google" || active.preset === "google" ? lxT("Google Gemini doğrudan API ile çalışır; varsayılan model {{0}}. Görüntü destekli model listesini görmek için “Kataloğu yenile”ye basın; modeli gelişmiş profil ayarlarından da değiştirebilirsiniz.", [(active.model || lx("gemini-flash-latest"))]) : lx("Bu profil OpenCode kataloğunda bulunamadı. Görüntü destekli modelleri otomatik listelemek için “Kataloğu yenile”ye basın; özel profillerde model alanı aşağıdaki profil ayarlarındadır."))),
         ),
       );
     }
@@ -4729,22 +5062,20 @@ function buildProviderTab(panel: HTMLElement): void {
       h(
         "p",
         "tab-note model-empty",
-        "No models listed yet. Click Fetch Models or enter any model ID below.",
+        lx("No models listed yet. Click Fetch Models or enter any model ID below."),
       ),
     );
   } else {
     if (active.modelImageCapable === true) {
       modelGroup.append(
-        h("div", "model-current", `Selected model (vision): ${active.model}`),
+        h("div", "model-current", lxT("Selected model (vision): {{0}}", [active.model])),
       );
     } else {
       modelGroup.append(
         h(
           "div",
           "model-current",
-          active.model
-            ? `Selected model (text/OCR + UIA): ${active.model}`
-            : "Select a model below or enter any model ID manually.",
+          (active.model ? lxT("Selected model (text/OCR + UIA): {{0}}", [active.model]) : lx("Select a model below or enter any model ID manually.")),
         ),
       );
     }
@@ -4758,8 +5089,8 @@ function buildProviderTab(panel: HTMLElement): void {
     searchInput.type = "text";
     searchInput.autocomplete = "off";
     searchInput.spellcheck = false;
-    searchInput.placeholder = `Search ${discovered.models.length} models…`;
-    searchInput.setAttribute("aria-label", "Search models");
+    searchInput.placeholder = lxT("Search {{0}} models…", [discovered.models.length]);
+    searchInput.setAttribute("aria-label", lx("Search models"));
     searchInput.value = modelSearchQuery;
     searchRow.append(searchInput);
     modelGroup.append(searchRow);
@@ -4773,7 +5104,7 @@ function buildProviderTab(panel: HTMLElement): void {
       });
       if (filtered.length === 0) {
         listWrap.append(
-          h("p", "tab-note model-empty", "No matching models found."),
+          h("p", "tab-note model-empty", lx("No matching models found.")),
         );
         return;
       }
@@ -4787,10 +5118,10 @@ function buildProviderTab(panel: HTMLElement): void {
         const info = h("span", "model-info");
         info.append(h("span", "model-name", model.name), h("span", "model-id mono", model.id));
         const tags = h("span", "model-tags");
-        if (model.vision !== false) tags.append(badge("VISION", "info"));
-        else tags.append(badge("TEXT", "muted"));
-        if (model.free) tags.append(badge("FREE", "mint"));
-        if (selected) tags.append(badge("SELECTED", "info"));
+        if (model.vision !== false) tags.append(badge(lx("VISION"), "info"));
+        else tags.append(badge(lx("TEXT"), "muted"));
+        if (model.free) tags.append(badge(lx("FREE"), "mint"));
+        if (selected) tags.append(badge(lx("SELECTED"), "info"));
         row.append(mark, info, tags);
         row.addEventListener("click", () => {
           if (selected) return;
@@ -4814,16 +5145,16 @@ function buildProviderTab(panel: HTMLElement): void {
     manualModelInput.type = "text";
     manualModelInput.autocomplete = "off";
     manualModelInput.spellcheck = false;
-    manualModelInput.placeholder = "Any model ID (e.g. gpt-4o, deepseek-chat, llama-4-scout…)";
-    manualModelInput.setAttribute("aria-label", "Manual model ID");
+    manualModelInput.placeholder = lx("Any model ID (e.g. gpt-4o, deepseek-chat, llama-4-scout…)");
+    manualModelInput.setAttribute("aria-label", lx("Manual model ID"));
     manualModelInput.value = active.model;
-    const manualModelSave = h("button", "btn btn-ghost btn-sm", "Set model");
+    const manualModelSave = h("button", "btn btn-ghost btn-sm", lx("Set model"));
     manualModelSave.type = "button";
     manualModelSave.id = "provider-manual-model-save";
     const saveManualModel = async (): Promise<void> => {
       const value = manualModelInput.value.trim();
       if (!value) {
-        setSaveStatus("Model ID is required.", "error");
+        setSaveStatus(lx("Model ID is required."), "error");
         return;
       }
       manualModelSave.disabled = true;
@@ -4831,15 +5162,15 @@ function buildProviderTab(panel: HTMLElement): void {
         const result = await skyfall.selectModel(active.id, value);
         manualModelSave.disabled = false;
         if (!result.ok) {
-          setSaveStatus(result.errors[0] ?? "Could not save model.", "error");
+          setSaveStatus((result.errors[0] ?? lx("Could not save model.")), "error");
           return;
         }
         applyState(result.state);
         renderSettingsTab(true);
-        setSaveStatus(`Model set: ${value}`, "ok");
+        setSaveStatus(lxT("Model set: {{0}}", [value]), "ok");
       } catch (error) {
         manualModelSave.disabled = false;
-        setSaveStatus(error instanceof Error ? error.message : "Could not save model.", "error");
+        setSaveStatus((error instanceof Error ? error.message : lx("Could not save model.")), "error");
       }
     };
     manualModelSave.addEventListener("click", () => {
@@ -4888,58 +5219,58 @@ function buildProviderTab(panel: HTMLElement): void {
   panel.append(reasoningGroup);
 
   const capGroup = h("section", "settings-group");
-  capGroup.append(h("div", "settings-group-title", "BAĞLANTI VE YETENEK TESTİ"));
+  capGroup.append(h("div", "settings-group-title", lx("BAĞLANTI VE YETENEK TESTİ")));
   const cap = active.capability;
   if (cap) {
     const tristate = (value: boolean | null, yes: string, no: string): string =>
-      value === true ? yes : value === false ? no : "Bilinmiyor";
+      value === true ? yes : value === false ? no : lx("Bilinmiyor");
     const rows: Array<[string, string]> = [
-      ["Son test", new Date(cap.checkedAt).toLocaleString("tr-TR")],
-      ["Sonuç", cap.blocked ? "Engelli" : cap.ok ? "Başarılı" : "Başarısız"],
-      ["Erişim", tristate(cap.reachable, "Açık", "Kapalı (ağ hatası)")],
-      ["Kimlik doğrulama", tristate(cap.authOk, "Kabul edildi", "Reddedildi")],
-      ["Metin akışı", cap.textOk ? "Çalışıyor" : "Başarısız"],
-      ["Görüntü (vision)", tristate(cap.visionSupported, "Destekliyor", "Desteklemiyor")],
-      ["Model listede", tristate(cap.modelListed, "Evet", "Hayır")],
-      ["İlk yanıt gecikmesi", cap.latencyMs !== null ? `${cap.latencyMs} ms` : "—"],
-      ["Toplam süre", `${cap.durationMs} ms`],
+      [lx("Son test"), new Date(cap.checkedAt).toLocaleString(uiLocale(activeLang()))],
+      [lx("Sonuç"), cap.blocked ? lx("Engelli") : cap.ok ? lx("Başarılı") : lx("Başarısız")],
+      [lx("Erişim"), tristate(cap.reachable, lx("Açık"), lx("Kapalı (ağ hatası)"))],
+      [lx("Kimlik doğrulama"), tristate(cap.authOk, lx("Kabul edildi"), lx("Reddedildi"))],
+      [lx("Metin akışı"), cap.textOk ? lx("Çalışıyor") : lx("Başarısız")],
+      [lx("Görüntü (vision)"), tristate(cap.visionSupported, lx("Destekliyor"), lx("Desteklemiyor"))],
+      [lx("Model listede"), tristate(cap.modelListed, lx("Evet"), lx("Hayır"))],
+      [lx("İlk yanıt gecikmesi"), cap.latencyMs !== null ? `${cap.latencyMs} ms` : "—"],
+      [lx("Toplam süre"), `${cap.durationMs} ms`],
     ];
     for (const [label, value] of rows) {
       const row = h("div", "field field-wide field-readonly");
       const info = h("div", "field-info");
       info.append(h("span", "field-label", label));
-      if (label === "Sonuç" && cap.blockers.length > 0) {
+      if (label === lx("Sonuç") && cap.blockers.length > 0) {
         info.append(h("span", "field-help", cap.blockers.map((b) => b.message).join(" · ")));
       }
       row.append(info, h("span", "readonly-value", value));
       capGroup.append(row);
     }
     if (cap.errors.length > 0) {
-      capGroup.append(h("p", "tab-note cap-note", `Hatalar: ${cap.errors.join(" · ")}`));
+      capGroup.append(h("p", "tab-note cap-note", lxT("Hatalar: {{0}}", [cap.errors.join(" · ")])));
     }
     if (cap.visionError && cap.visionSupported !== true) {
-      capGroup.append(h("p", "tab-note cap-note", `Görüntü testi: ${cap.visionError}`));
+      capGroup.append(h("p", "tab-note cap-note", lxT("Görüntü testi: {{0}}", [cap.visionError])));
     }
   } else {
     capGroup.append(
       h(
         "p",
         "tab-note cap-note",
-        "Bu profil için henüz test çalıştırılmadı. Test yalnızca sabit bir metin istemi ve sentetik 1×1 PNG gönderir; göreviniz, ekran kareleriniz veya yazdıklarınız gönderilmez. Bulut profilleri için izin, API anahtarı ve ağ listesi kuralları önce yerelde denetlenir.",
+        lx("Bu profil için henüz test çalıştırılmadı. Test yalnızca sabit bir metin istemi ve sentetik 1×1 PNG gönderir; göreviniz, ekran kareleriniz veya yazdıklarınız gönderilmez. Bulut profilleri için izin, API anahtarı ve ağ listesi kuralları önce yerelde denetlenir."),
       ),
     );
   }
   const testBtn = h(
     "button",
     "btn btn-sm cap-test-btn",
-    cap ? "Yeniden test et" : "Bağlantıyı test et",
+    (cap ? lx("Yeniden test et") : lx("Bağlantıyı test et")),
   );
   testBtn.type = "button";
   testBtn.id = "provider-test-button";
   testBtn.addEventListener("click", () => {
     const providerId = active.id;
     testBtn.disabled = true;
-    testBtn.textContent = "Test ediliyor…";
+    testBtn.textContent = lx("Test ediliyor…");
     void skyfall
       .testProvider(providerId)
       .then((result) => {
@@ -4947,60 +5278,58 @@ function buildProviderTab(panel: HTMLElement): void {
           applyState(result.state);
         } else {
           testBtn.disabled = false;
-          testBtn.textContent = "Bağlantıyı test et";
+          testBtn.textContent = lx("Bağlantıyı test et");
         }
         if (result.ok) {
-          setSaveStatus("Sağlayıcı testi geçti.", "ok");
+          setSaveStatus(lx("Sağlayıcı testi geçti."), "ok");
         } else {
           const capHint = result.capability?.blocked
             ? providerBlockerHint(result.capability.blockers)
             : "";
           setSaveStatus(
-            `${result.errors[0] ?? "Sağlayıcı testi başarısız."}${capHint}`,
+            `${result.errors[0] ?? lx("Sağlayıcı testi başarısız.")}${capHint}`,
             "error",
           );
         }
       })
       .catch((error: unknown) => {
         testBtn.disabled = false;
-        testBtn.textContent = "Bağlantıyı test et";
-        setSaveStatus(error instanceof Error ? error.message : "Test çalıştırılamadı.", "error");
+        testBtn.textContent = lx("Bağlantıyı test et");
+        setSaveStatus((error instanceof Error ? error.message : lx("Test çalıştırılamadı.")), "error");
       });
   });
   capGroup.append(testBtn);
   panel.append(capGroup);
 
-  addGroup(panel, "İZİNLER", [
+  addGroup(panel, lx("İZİNLER"), [
     {
-      label: "Bulut sağlayıcı izni",
-      help: active.consentRequired
-        ? "Bu sağlayıcıya istek gönderilmesine açıkça izin verir. İzin verilmeden çalıştırma engellenir."
-        : "Yerel uç nokta için bulut izni gerekmez; yine de kayıt tutulur.",
+      label: lx("Bulut sağlayıcı izni"),
+      help: (active.consentRequired ? lx("Bu sağlayıcıya istek gönderilmesine açıkça izin verir. İzin verilmeden çalıştırma engellenir.") : lx("Yerel uç nokta için bulut izni gerekmez; yine de kayıt tutulur.")),
       type: "toggle",
       get: () =>
         state ? readPath(state.config, `privacy.providerConsent.${active.id}`) === true : false,
       patch: (value) => buildPatch(`privacy.providerConsent.${active.id}`, value),
     },
-    fToggle("Ekran karelerini bu sağlayıcıya gönder", `providers.profiles.${active.id}.consentToSendFrames`, {
-      help: `Etkili olması için Gizlilik sekmesinde "Bulutla kare paylaş" da açık olmalı. Şu an: ${active.framesAllowed ? "paylaşım izinli" : "paylaşım kapalı"}.`,
+    fToggle(lx("Ekran karelerini bu sağlayıcıya gönder"), `providers.profiles.${active.id}.consentToSendFrames`, {
+      help: lxT("Etkili olması için Gizlilik sekmesinde \"Bulutla kare paylaş\" da açık olmalı. Şu an: {{0}}.", [(active.framesAllowed ? lx("paylaşım izinli") : lx("paylaşım kapalı"))]),
     }),
   ]);
 
-  addGroup(panel, "YEDEKLEME", [
-    fLines("Yedek sağlayıcılar (sırayla)", "providers.fallback", {
+  addGroup(panel, lx("YEDEKLEME"), [
+    fLines(lx("Yedek sağlayıcılar (sırayla)"), "providers.fallback", {
       level: "advanced",
       placeholder: "ollama\ndeepseek",
-      help: "Aktif sağlayıcı ilk yanıt gelmeden başarısız olursa (ağ hatası, HTTP hatası, zaman aşımı) bu profiller sırayla denenir. Yalnızca yerel mod, izin, API anahtarı ve ağ listesi kurallarını geçen profiller kullanılabilir. Boşsa yedek denenmez.",
+      help: lx("Aktif sağlayıcı ilk yanıt gelmeden başarısız olursa (ağ hatası, HTTP hatası, zaman aşımı) bu profiller sırayla denenir. Yalnızca yerel mod, izin, API anahtarı ve ağ listesi kurallarını geçen profiller kullanılabilir. Boşsa yedek denenmez."),
     }),
   ], { level: "advanced" });
 
   const base = `providers.profiles.${active.id}`;
   const presetOptions: SelectOption[] = [
-    { value: "opencode-zen", label: "OpenCode Zen" },
-    { value: "deepseek", label: "DeepSeek" },
-    { value: "ollama", label: "Ollama (yerel)" },
-    { value: "google", label: "Google Gemini (AI Studio)" },
-    { value: "custom", label: "Özel (OpenAI uyumlu)" },
+    { value: "opencode-zen", label: lx("OpenCode Zen") },
+    { value: "deepseek", label: lx("DeepSeek") },
+    { value: "ollama", label: lx("Ollama (yerel)") },
+    { value: "google", label: lx("Google Gemini (AI Studio)") },
+    { value: "custom", label: lx("Özel (OpenAI uyumlu)") },
   ];
   if (!presetOptions.some((option) => option.value === active.preset)) {
     presetOptions.unshift({
@@ -5008,46 +5337,46 @@ function buildProviderTab(panel: HTMLElement): void {
       label: `${discovered?.name ?? active.name} (${active.preset})`,
     });
   }
-  addGroup(panel, `PROFİL AYARLARI · ${active.name.toLocaleUpperCase("tr")}`, [
-    fSelect("Taşıma", `${base}.transport`, [
-      { value: "auto", label: "Otomatik (doğrudan → gateway)" },
-      { value: "direct", label: "Doğrudan HTTP" },
-      { value: "gateway", label: "OpenCode gateway" },
+  addGroup(panel, lxT("PROFİL AYARLARI · {{0}}", [active.name.toLocaleUpperCase(uiLocale(activeLang()))]), [
+    fSelect(lx("Taşıma"), `${base}.transport`, [
+      { value: "auto", label: lx("Otomatik (doğrudan → gateway)") },
+      { value: "direct", label: lx("Doğrudan HTTP") },
+      { value: "gateway", label: lx("OpenCode gateway") },
     ], {
       level: "advanced",
-      help: "Doğrudan HTTP, sağlayıcıya Skyfall API anahtarıyla gider. OpenCode gateway, OpenCode'un kendi kimlik bilgilerini kullanır ve Skyfall kasasında anahtar istemez. Otomatik önce doğrudanı dener, ilk parça gelmeden hata olursa gateway'e düşer; yerleşik profillerde Skyfall anahtarı yoksa doğrudan gateway'den başlar.",
+      help: lx("Doğrudan HTTP, sağlayıcıya Skyfall API anahtarıyla gider. OpenCode gateway, OpenCode'un kendi kimlik bilgilerini kullanır ve Skyfall kasasında anahtar istemez. Otomatik önce doğrudanı dener, ilk parça gelmeden hata olursa gateway'e düşer; yerleşik profillerde Skyfall anahtarı yoksa doğrudan gateway'den başlar."),
     }),
-    fSelect("Ön ayar", `${base}.preset`, presetOptions, {
+    fSelect(lx("Ön ayar"), `${base}.preset`, presetOptions, {
       level: "expert",
-      help: "Profilin sağlayıcı ailesi; katalog eşlemesi ve varsayılan alanlar bu ön ayardan türetilir.",
+      help: lx("Profilin sağlayıcı ailesi; katalog eşlemesi ve varsayılan alanlar bu ön ayardan türetilir."),
     }),
-    fText("Base URL", `${base}.baseUrl`, {
+    fText(lx("Base URL"), `${base}.baseUrl`, {
       level: "advanced",
-      help: "Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1, https://generativelanguage.googleapis.com/v1beta/openai veya http://127.0.0.1:11434/v1",
+      help: lx("Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1, https://generativelanguage.googleapis.com/v1beta/openai veya http://127.0.0.1:11434/v1"),
     }),
-    fText("Model", `${base}.model`, {
+    fText(lx("Model"), `${base}.model`, {
       level: "advanced",
-      help: "Katalogdaki sağlayıcılar için modeli yukarıdaki model listesinden seçin. Bu alan yalnızca katalog dışı özel profiller içindir.",
+      help: lx("Katalogdaki sağlayıcılar için modeli yukarıdaki model listesinden seçin. Bu alan yalnızca katalog dışı özel profiller içindir."),
     }),
-    fToggle("Yerel uç nokta", `${base}.local`, {
+    fToggle(lx("Yerel uç nokta"), `${base}.local`, {
       level: "advanced",
-      help: "Yalnızca loopback (127.0.0.1 / localhost) adresleri gerçekten yerel sayılır; uzak adres bulut kuralına tabidir.",
+      help: lx("Yalnızca loopback (127.0.0.1 / localhost) adresleri gerçekten yerel sayılır; uzak adres bulut kuralına tabidir."),
     }),
-    fToggle("Görüntü (vision) desteği", `${base}.vision`, {
+    fToggle(lx("Görüntü (vision) desteği"), `${base}.vision`, {
       level: "advanced",
-      help: "Katalog veya canlı API modeli görüntü girdisini destekliyorsa otomatik açılır. Kapatılırsa planlayıcı yalnızca metin ve yerel algı durumunu kullanır.",
+      help: lx("Katalog veya canlı API modeli görüntü girdisini destekliyorsa otomatik açılır. Kapatılırsa planlayıcı yalnızca metin ve yerel algı durumunu kullanır."),
     }),
     fSelect(t(activeLang(), "reasoning.label"), `${base}.reasoningEffort`, reasoningOptions(activeLang()), {
       level: "basic",
       help: t(activeLang(), "reasoning.help"),
     }),
-    fNumber("Maks. çıktı token", `${base}.maxTokens`, { level: "expert", min: 64, max: 32768, step: 1 }),
-    fNumber("Sıcaklık", `${base}.temperature`, { level: "expert", min: 0, max: 2, step: 0.05 }),
+    fNumber(lx("Maks. çıktı token"), `${base}.maxTokens`, { level: "expert", min: 64, max: 32768, step: 1 }),
+    fNumber(lx("Sıcaklık"), `${base}.temperature`, { level: "expert", min: 0, max: 2, step: 0.05 }),
   ], { level: "advanced" });
 
   if (active.blockers.length > 0) {
     const warn = h("section", "settings-group");
-    warn.append(h("div", "settings-group-title", "AKTİF ENGELLER"));
+    warn.append(h("div", "settings-group-title", lx("AKTİF ENGELLER")));
     const list = h("ul", "blocker-list padded");
     for (const blocker of active.blockers) list.append(h("li", "", blocker.message));
     warn.append(list);
@@ -5058,52 +5387,52 @@ function buildProviderTab(panel: HTMLElement): void {
 function buildCaptureTab(panel: HTMLElement): void {
   addIntro(
     panel,
-    "Yakalama hattı 45–60 FPS için yerel çalışır; kareler halka tamponda RAM'de tutulur ve karar modellerine ham 60 FPS akış gönderilmez.",
+    lx("Yakalama hattı 45–60 FPS için yerel çalışır; kareler halka tamponda RAM'de tutulur ve karar modellerine ham 60 FPS akış gönderilmez."),
   );
-  addGroup(panel, "YAKALAMA ARKA UCU", [
+  addGroup(panel, lx("YAKALAMA ARKA UCU"), [
     fSelect(
-      "Arka uç",
+      lx("Arka uç"),
       "capture.backend",
       [
-        { value: "auto", label: "Otomatik (DXGI → GDI)" },
-        { value: "dxgi", label: "DXGI Desktop Duplication" },
-        { value: "gdi", label: "GDI BitBlt (yedek)" },
-        { value: "desktop_capturer", label: "Desktop Capturer (P1)" },
+        { value: "auto", label: lx("Otomatik (DXGI → GDI)") },
+        { value: "dxgi", label: lx("DXGI Desktop Duplication") },
+        { value: "gdi", label: lx("GDI BitBlt (yedek)") },
+        { value: "desktop_capturer", label: lx("Desktop Capturer (P1)") },
       ],
-      { level: "advanced", help: "DXGI önerilir; kilit ekranı veya GPU kaybında GDI'ya düşer." },
+      { level: "advanced", help: lx("DXGI önerilir; kilit ekranı veya GPU kaybında GDI'ya düşer.") },
     ),
-    fNumber("Hedef FPS", "capture.targetFps", {
+    fNumber(lx("Hedef FPS"), "capture.targetFps", {
       level: "advanced",
       min: 1,
       max: 120,
       step: 1,
       unit: "FPS",
-      help: "Yerel yakalama hedefi (P0 doğrulaması 60 FPS).",
+      help: lx("Yerel yakalama hedefi (P0 doğrulaması 60 FPS)."),
     }),
-    fNumber("Kare bütçesi", "capture.frameBudgetMs", {
+    fNumber(lx("Kare bütçesi"), "capture.frameBudgetMs", {
       level: "advanced",
       min: 1,
       max: 100,
       step: 1,
       unit: "ms",
-      help: "16 ms = 60 FPS bütçesi.",
+      help: lx("16 ms = 60 FPS bütçesi."),
     }),
-    fNumber("Azami genişlik", "capture.maxWidth", { level: "expert", min: 160, max: 7680, step: 1, unit: "px" }),
-    fNumber("Azami yükseklik", "capture.maxHeight", { level: "expert", min: 120, max: 4320, step: 1, unit: "px" }),
+    fNumber(lx("Azami genişlik"), "capture.maxWidth", { level: "expert", min: 160, max: 7680, step: 1, unit: "px" }),
+    fNumber(lx("Azami yükseklik"), "capture.maxHeight", { level: "expert", min: 120, max: 4320, step: 1, unit: "px" }),
   ], { level: "advanced" });
-  addGroup(panel, "TAMPON VE KALİTE", [
-    fNumber("JPEG kalitesi", "capture.jpegQuality", { level: "expert", min: 10, max: 100, step: 1 }),
-    fNumber("Değişim eşiği", "capture.diffThreshold", {
+  addGroup(panel, lx("TAMPON VE KALİTE"), [
+    fNumber(lx("JPEG kalitesi"), "capture.jpegQuality", { level: "expert", min: 10, max: 100, step: 1 }),
+    fNumber(lx("Değişim eşiği"), "capture.diffThreshold", {
       level: "expert",
       min: 0,
       max: 1,
       step: 0.005,
-      help: "İki kare arasındaki fark bu oranın altındaysa değişmemiş sayılır.",
+      help: lx("İki kare arasındaki fark bu oranın altındaysa değişmemiş sayılır."),
     }),
-    fNumber("Halka tampon kare", "capture.ringBufferFrames", { level: "expert", min: 1, max: 240, step: 1 }),
-    fToggle("Kareleri diske kaydet", "capture.saveFrames", {
+    fNumber(lx("Halka tampon kare"), "capture.ringBufferFrames", { level: "expert", min: 1, max: 240, step: 1 }),
+    fToggle(lx("Kareleri diske kaydet"), "capture.saveFrames", {
       level: "expert",
-      help: "Varsayılan kapalı. Açılsa bile kayıt yalnızca açık rıza ile ve şifreli kasada yapılır (P1).",
+      help: lx("Varsayılan kapalı. Açılsa bile kayıt yalnızca açık rıza ile ve şifreli kasada yapılır (P1)."),
     }),
   ], { level: "expert" });
 }
@@ -5111,39 +5440,39 @@ function buildCaptureTab(panel: HTMLElement): void {
 function buildVisionTab(panel: HTMLElement): void {
   addIntro(
     panel,
-    "Set-of-Mark hedef kimlikleri ve yerel OCR ayarları. Bulut modeller yalnızca özet durum ve hedef listesi görür.",
+    lx("Set-of-Mark hedef kimlikleri ve yerel OCR ayarları. Bulut modeller yalnızca özet durum ve hedef listesi görür."),
   );
-  addGroup(panel, "HEDEFLER", [
-    fToggle("Set-of-Mark hedef kimlikleri", "vision.somEnabled", {
+  addGroup(panel, lx("HEDEFLER"), [
+    fToggle(lx("Set-of-Mark hedef kimlikleri"), "vision.somEnabled", {
       level: "advanced",
-      help: "Hedeflere e1, e2… kimlikleri atanır; tıklamalar taze karede yeniden doğrulanır.",
+      help: lx("Hedeflere e1, e2… kimlikleri atanır; tıklamalar taze karede yeniden doğrulanır."),
     }),
-    fToggle("Görsel hedef etiketleri (Set-of-Mark)", "vision.somOverlay", {
+    fToggle(lx("Görsel hedef etiketleri (Set-of-Mark)"), "vision.somOverlay", {
       level: "advanced",
-      help: "Ekran görüntüsüne yüksek kontrastlı numara rozetleri çizerek modelin doğru düğmeyi seçmesini hızlandırır.",
+      help: lx("Ekran görüntüsüne yüksek kontrastlı numara rozetleri çizerek modelin doğru düğmeyi seçmesini hızlandırır."),
     }),
-    fNumber("Azami hedef sayısı", "vision.somMaxTargets", { level: "expert", min: 1, max: 500, step: 1 }),
+    fNumber(lx("Azami hedef sayısı"), "vision.somMaxTargets", { level: "expert", min: 1, max: 500, step: 1 }),
   ], { level: "advanced" });
-  addGroup(panel, "YEREL METİN TANIMA", [
-    fToggle("OCR etkin", "vision.ocrEnabled", {
+  addGroup(panel, lx("YEREL METİN TANIMA"), [
+    fToggle(lx("OCR etkin"), "vision.ocrEnabled", {
       level: "advanced",
-      help: "Windows OCR yerel çalışır; ekran görüntüsü diskine yazılmaz ve buluta gönderilmez.",
+      help: lx("Windows OCR yerel çalışır; ekran görüntüsü diskine yazılmaz ve buluta gönderilmez."),
     }),
-    fSelect("OCR arka ucu", "vision.ocrBackend", [
-      { value: "off", label: "Kapalı" },
-      { value: "windows", label: "Windows OCR (yerel)" },
-      { value: "tesseract", label: "Tesseract (yerel · bağlı değil)" },
+    fSelect(lx("OCR arka ucu"), "vision.ocrBackend", [
+      { value: "off", label: lx("Kapalı") },
+      { value: "windows", label: lx("Windows OCR (yerel)") },
+      { value: "tesseract", label: lx("Tesseract (yerel · bağlı değil)") },
     ], { level: "expert" }),
-    fNumber("Analiz sıklığı", "vision.analyzeHz", {
+    fNumber(lx("Analiz sıklığı"), "vision.analyzeHz", {
       level: "advanced",
       min: 0.1,
       max: 30,
       step: 0.1,
       unit: "Hz",
-      help: "Bulut planlayıcı sıklığından bağımsız yerel görü analizi.",
+      help: lx("Bulut planlayıcı sıklığından bağımsız yerel görü analizi."),
     }),
   ], { level: "advanced" });
-  addNote(panel, "Güvenli alan (şifre) tespiti OCR'dan bağımsızdır; güvenli alan işaretlendiğinde yazma eylemleri yerel politikayla engellenir. OCR metni yalnızca hedef listesi ve ekran metnine eklenir; bulut sağlayıcıya çerçeve gönderilmez.");
+  addNote(panel, lx("Güvenli alan (şifre) tespiti OCR'dan bağımsızdır; güvenli alan işaretlendiğinde yazma eylemleri yerel politikayla engellenir. OCR metni yalnızca hedef listesi ve ekran metnine eklenir; bulut sağlayıcıya çerçeve gönderilmez."));
 }
 
 async function submitGeminiKey(input: HTMLInputElement): Promise<void> {
@@ -5151,7 +5480,7 @@ async function submitGeminiKey(input: HTMLInputElement): Promise<void> {
   const key = input.value.trim();
   input.value = "";
   if (!key) {
-    geminiKeyNotice = { text: "API anahtarı boş olamaz.", tone: "error" };
+    geminiKeyNotice = { text: lx("API anahtarı boş olamaz."), tone: "error" };
     renderSettingsTab(true);
     return;
   }
@@ -5162,21 +5491,19 @@ async function submitGeminiKey(input: HTMLInputElement): Promise<void> {
     const result = await skyfall.setVoiceKey(key);
     if (!result.ok) {
       geminiKeyNotice = {
-        text: result.errors[0] ?? "Gemini API anahtarı kaydedilemedi.",
+        text: (result.errors[0] ?? lx("Gemini API anahtarı kaydedilemedi.")),
         tone: "error",
       };
     } else {
       applyState(result.state);
       geminiKeyNotice = {
-        text: result.state.vault.persistent
-          ? "Gemini API anahtarı DPAPI kasasına kaydedildi."
-          : "Gemini API anahtarı oturum belleğine alındı (kasa yok).",
+        text: (result.state.vault.persistent ? lx("Gemini API anahtarı DPAPI kasasına kaydedildi.") : lx("Gemini API anahtarı oturum belleğine alındı (kasa yok).")),
         tone: "ok",
       };
     }
   } catch (error) {
     geminiKeyNotice = {
-      text: error instanceof Error ? error.message : "Gemini API anahtarı kaydedilemedi.",
+      text: (error instanceof Error ? error.message : lx("Gemini API anahtarı kaydedilemedi.")),
       tone: "error",
     };
   } finally {
@@ -5194,16 +5521,16 @@ async function clearGeminiKey(): Promise<void> {
     const result = await skyfall.clearVoiceKey();
     if (!result.ok) {
       geminiKeyNotice = {
-        text: result.errors[0] ?? "Gemini API anahtarı silinemedi.",
+        text: (result.errors[0] ?? lx("Gemini API anahtarı silinemedi.")),
         tone: "error",
       };
     } else {
       applyState(result.state);
-      geminiKeyNotice = { text: "Gemini API anahtarı kasadan silindi.", tone: "ok" };
+      geminiKeyNotice = { text: lx("Gemini API anahtarı kasadan silindi."), tone: "ok" };
     }
   } catch (error) {
     geminiKeyNotice = {
-      text: error instanceof Error ? error.message : "Gemini API anahtarı silinemedi.",
+      text: (error instanceof Error ? error.message : lx("Gemini API anahtarı silinemedi.")),
       tone: "error",
     };
   } finally {
@@ -5219,254 +5546,246 @@ function buildVoiceTab(panel: HTMLElement): void {
   const whisper = voice.whisper;
   const gem = voice.gemini;
   const activeLevel = effectiveSettingsLevel();
-  const sttStatus = `${voice.stt.backend} · ${voice.stt.mode}${voice.stt.available ? "" : " · kullanılamıyor"}`;
-  const ttsStatus = `${voice.tts.backend} · ${voice.tts.mode}${voice.tts.available ? "" : " · kapalı"}`;
+  const sttStatus = `${voice.stt.backend} · ${voice.stt.mode}${voice.stt.available ? "" : lx(" · kullanılamıyor")}`;
+  const ttsStatus = `${voice.tts.backend} · ${voice.tts.mode}${voice.tts.available ? "" : lx(" · kapalı")}`;
   const liveStatus = !voice.enabled
-    ? "kapalı"
+    ? lx("kapalı")
     : live.active
-      ? `etkin · ${livePhaseLabel(live.phase).replace("…", "")}${
-          live.backend === "gemini"
-            ? " · Gemini Live"
-            : live.backend === "local"
-              ? " · yerel Whisper"
-              : ""
-        }`
+      ? lxT("etkin · {{0}}{{1}}", [livePhaseLabel(live.phase).replace("…", ""), (live.backend === "gemini" ? lx(" · Gemini Live") : live.backend === "local" ? lx(" · yerel Whisper") : "")])
       : live.available
-        ? "hazır"
+        ? lx("hazır")
         : !voice.liveMode
-          ? "kapalı (tek seferlik sesli komut)"
+          ? lx("kapalı (tek seferlik sesli komut)")
           : state.config.voice.liveBackend === "gemini" || state.config.voice.liveBackend === "auto"
             ? !gem.permitted && !gem.keyConfigured
-              ? "Gemini için API anahtarı ve bulut ses izni gerekli"
+              ? lx("Gemini için API anahtarı ve bulut ses izni gerekli")
               : !gem.keyConfigured
-                ? "Gemini API anahtarı yok"
+                ? lx("Gemini API anahtarı yok")
                 : !gem.permitted
-                  ? "Gemini bulut ses izni yok"
-                  : "kullanılamıyor"
+                  ? lx("Gemini bulut ses izni yok")
+                  : lx("kullanılamıyor")
             : voice.stt.mode !== "local_whisper"
-              ? "yerel Whisper seçili değil"
-              : "kullanılamıyor";
+              ? lx("yerel Whisper seçili değil")
+              : lx("kullanılamıyor");
   const geminiStatus = gem.active
-    ? `etkin · ${gem.model}`
+    ? lxT("etkin · {{0}}", [gem.model])
     : gem.error
-      ? `hazır değil · ${gem.error}`
+      ? lxT("hazır değil · {{0}}", [gem.error])
       : gem.permitted && gem.keyConfigured
-        ? `hazır · ${gem.model}`
+        ? lxT("hazır · {{0}}", [gem.model])
         : !gem.keyConfigured && !gem.permitted
-          ? "API anahtarı yok · bulut ses izni yok"
+          ? lx("API anahtarı yok · bulut ses izni yok")
           : !gem.keyConfigured
-            ? "API anahtarı yok"
-            : "bulut ses izni yok";
+            ? lx("API anahtarı yok")
+            : lx("bulut ses izni yok");
   const whisperProgress = whisperSetupText(whisper);
   const whisperStatus = whisper.ready
-    ? `hazır · ${whisper.model}`
+    ? lxT("hazır · {{0}}", [whisper.model])
     : whisper.installed
-      ? "kurulu · ilk komutta başlatılır"
+      ? lx("kurulu · ilk komutta başlatılır")
       : whisperProgress.text
         ? whisperProgress.text.replace("Yerel Whisper ", "")
-        : "kurulu değil (ilk canlı oturumda otomatik kurulur)";
+        : lx("kurulu değil (ilk canlı oturumda otomatik kurulur)");
   const mb = (bytes: number) => (Math.max(0, bytes) / 1048576).toFixed(1);
   const duckInfo = voice.duck;
   const duckPercent = Math.round(duckInfo.volume * 100);
   const duckReasonText =
     duckInfo.reason === "speaking"
-      ? "Skyfall konuşuyor"
+      ? lx("Skyfall konuşuyor")
       : duckInfo.reason === "pc_audio"
-        ? "PC sesi duymayı engelliyor"
+        ? lx("PC sesi duymayı engelliyor")
         : duckInfo.reason === "listening"
-          ? "komut işleniyor"
+          ? lx("komut işleniyor")
           : duckInfo.reason === "restoring"
-            ? "geri açılıyor"
+            ? lx("geri açılıyor")
             : "";
   const duckStatus = !duckInfo.enabled
-    ? "kapalı"
+    ? lx("kapalı")
     : duckInfo.ducked
-      ? `PC sesi kısıldı · %${duckPercent}${duckReasonText ? ` · ${duckReasonText}` : ""}`
+      ? lxT("PC sesi kısıldı · %{{0}}{{1}}", [duckPercent, (duckReasonText ? ` · ${duckReasonText}` : "")])
       : duckInfo.error
-        ? `kısılamadı · ${duckInfo.error}`
+        ? lxT("kısılamadı · {{0}}", [duckInfo.error])
         : duckInfo.active
           ? duckInfo.available
             ? duckInfo.reason === "pc_audio"
-              ? "kısma hazırlanıyor…"
+              ? lx("kısma hazırlanıyor…")
               : duckReasonText
-                ? `kısma sırası bekliyor · ${duckReasonText}`
-                : "kısma sırası bekliyor"
-            : "yardımcı hazır değil"
+                ? lxT("kısma sırası bekliyor · {{0}}", [duckReasonText])
+                : lx("kısma sırası bekliyor")
+            : lx("yardımcı hazır değil")
           : duckInfo.available
-            ? "izleniyor"
-            : "yardımcı hazır değil";
+            ? lx("izleniyor")
+            : lx("yardımcı hazır değil");
 
   addIntro(
     panel,
-    "Canlı ses tüm modellerde çalışır. Yerel modda mikrofon sesi bu bilgisayarda Whisper ile yazıya çevrilir ve ajan yanıtı seslendirilir; ses ve metin bilgisayardan çıkmaz. Gemini Live seçilip izin verildiğinde ses canlı akış olarak Google'a gider.",
+    lx("Canlı ses tüm modellerde çalışır. Yerel modda mikrofon sesi bu bilgisayarda Whisper ile yazıya çevrilir ve ajan yanıtı seslendirilir; ses ve metin bilgisayardan çıkmaz. Gemini Live seçilip izin verildiğinde ses canlı akış olarak Google'a gider."),
   );
   const statusFields: FieldDef[] = [
     fInfo(
-      "Dinleme",
+      lx("Dinleme"),
       live.active
         ? livePhaseLabel(live.phase).replace("…", "")
         : voice.listening
-          ? "dinliyor (tek seferlik)"
+          ? lx("dinliyor (tek seferlik)")
           : voice.enabled
-            ? "bekliyor"
-            : "kapalı",
+            ? lx("bekliyor")
+            : lx("kapalı"),
     ),
-    fInfo("Canlı ses", liveStatus),
-    fInfo("Gemini Live", geminiStatus),
-    fInfo("Yerel Whisper", whisperStatus),
-    fInfo("Konuşma tanıma motoru", sttStatus),
-    fInfo("Seslendirme motoru", voice.speaking ? `${ttsStatus} · konuşuyor` : ttsStatus),
-    fInfo("Akıllı PC sesi kısma", duckStatus),
+    fInfo(lx("Canlı ses"), liveStatus),
+    fInfo(lx("Gemini Live"), geminiStatus),
+    fInfo(lx("Yerel Whisper"), whisperStatus),
+    fInfo(lx("Konuşma tanıma motoru"), sttStatus),
+    fInfo(lx("Seslendirme motoru"), voice.speaking ? lxT("{{0}} · konuşuyor", [ttsStatus]) : ttsStatus),
+    fInfo(lx("Akıllı PC sesi kısma"), duckStatus),
     fInfo(
-      "Bas-konuş kısayolu",
-      `${voice.hotkey} · ${voice.hotkeyRegistered ? "kayıtlı" : "kayıtlı değil"}${
+      lx("Bas-konuş kısayolu"),
+      `${voice.hotkey} · ${voice.hotkeyRegistered ? lx("kayıtlı") : lx("kayıtlı değil")}${
         voice.hotkeyError ? ` · ${voice.hotkeyError}` : ""
       }`,
     ),
   ];
-  if (voice.stt.error) statusFields.push(fInfo("STT hatası", voice.stt.error));
-  if (voice.tts.error) statusFields.push(fInfo("TTS hatası", voice.tts.error));
-  addGroup(panel, "CANLI DURUM", statusFields);
+  if (voice.stt.error) statusFields.push(fInfo(lx("STT hatası"), voice.stt.error));
+  if (voice.tts.error) statusFields.push(fInfo(lx("TTS hatası"), voice.tts.error));
+  addGroup(panel, lx("CANLI DURUM"), statusFields);
 
-  addGroup(panel, "CANLI SES", [
-    fToggle("Canlı ses modu (sürekli dinleme)", "voice.liveMode", {
-      help: "Tüm modellerde çalışır: konuşmanız yerel Whisper ile yazıya dökülür, ajan yanıtlar, yanıt seslendirilir ve siz durdurana kadar mikrofon açık kalır.",
+  addGroup(panel, lx("CANLI SES"), [
+    fToggle(lx("Canlı ses modu (sürekli dinleme)"), "voice.liveMode", {
+      help: lx("Tüm modellerde çalışır: konuşmanız yerel Whisper ile yazıya dökülür, ajan yanıtlar, yanıt seslendirilir ve siz durdurana kadar mikrofon açık kalır."),
     }),
-    fToggle("Otomatik sesli yanıt", "voice.speakReplies", {
-      help: "Yanıtlar otomatik seslendirilir; kapatırsanız yalnızca yazılı yanıt görürsünüz. Ana ekrandaki 'Sesli yanıt' düğmesi de bu ayarı değiştirir.",
+    fToggle(lx("Otomatik sesli yanıt"), "voice.speakReplies", {
+      help: lx("Yanıtlar otomatik seslendirilir; kapatırsanız yalnızca yazılı yanıt görürsünüz. Ana ekrandaki 'Sesli yanıt' düğmesi de bu ayarı değiştirir."),
     }),
-    fToggle("Mikrofon açıkken efektler", "voice.effects", {
-      help: "Mikrofon açılışında, konuşma algılanınca ve komut gönderilince yumuşak sesli ipuçları; canlı dalga ve ışık geri bildirimi.",
+    fToggle(lx("Mikrofon açıkken efektler"), "voice.effects", {
+      help: lx("Mikrofon açılışında, konuşma algılanınca ve komut gönderilince yumuşak sesli ipuçları; canlı dalga ve ışık geri bildirimi."),
     }),
-    fToggle("Söz kesme (barge-in)", "voice.bargeIn", {
+    fToggle(lx("Söz kesme (barge-in)"), "voice.bargeIn", {
       level: "advanced",
-      help: "Skyfall konuşurken siz konuşmaya başlarsanız seslendirme durur, çalışan görev iptal edilir ve yeni komut dinlenir.",
+      help: lx("Skyfall konuşurken siz konuşmaya başlarsanız seslendirme durur, çalışan görev iptal edilir ve yeni komut dinlenir."),
     }),
-    fToggle("Anlık altyazı (partial)", "voice.livePartials", {
+    fToggle(lx("Anlık altyazı (partial)"), "voice.livePartials", {
       level: "advanced",
-      help: "Konuşurken son 5 saniyeden ara metin yakalanır; yazı akışı canlı görünür.",
+      help: lx("Konuşurken son 5 saniyeden ara metin yakalanır; yazı akışı canlı görünür."),
     }),
   ]);
 
-  addGroup(panel, "AKILLI PC SESİ KISMA", [
-    fToggle("Akıllı PC sesi kısma", "voice.duck.enabled", {
-      help: "Müzik/video sesi Skyfall'un sizi duymasını ya da Skyfall'un sesini duymanızı engellediğinde Windows ana ses düzeyini geçici olarak kısar, sonra tam eski düzeyine geri getirir. Sesi asla açmaz; elle değiştirdiğiniz düzeyi ezmez.",
+  addGroup(panel, lx("AKILLI PC SESİ KISMA"), [
+    fToggle(lx("Akıllı PC sesi kısma"), "voice.duck.enabled", {
+      help: lx("Müzik/video sesi Skyfall'un sizi duymasını ya da Skyfall'un sesini duymanızı engellediğinde Windows ana ses düzeyini geçici olarak kısar, sonra tam eski düzeyine geri getirir. Sesi asla açmaz; elle değiştirdiğiniz düzeyi ezmez."),
     }),
-    fToggle("Skyfall konuşurken PC sesini kıs", "voice.duck.speaking", {
-      help: "Skyfall sesli yanıt verirken (Gemini Live PCM oynatma veya yerel SAPI) arka plandaki müzik/video sesi kısılır; konuşma bitince yumuşakça geri açılır.",
+    fToggle(lx("Skyfall konuşurken PC sesini kıs"), "voice.duck.speaking", {
+      help: lx("Skyfall sesli yanıt verirken (Gemini Live PCM oynatma veya yerel SAPI) arka plandaki müzik/video sesi kısılır; konuşma bitince yumuşakça geri açılır."),
     }),
-    fToggle("Dinlerken PC sesi duymayı engelliyorsa kıs", "voice.duck.listening", {
-      help: "Canlı dinleme açıkken PC çıkışı eşiğin üzerinde iki ölçüm üst üste gelirse (tek bir bildirim sesi yetmez) ses kısılır. Komutunuz işlenip yanıt bittikten sonra ses geri açılır; bir sonraki komut için müzik yeniden kısılabilir. Video/müzik kendiliğinden susarsa kısma beklemeden kalkar.",
+    fToggle(lx("Dinlerken PC sesi duymayı engelliyorsa kıs"), "voice.duck.listening", {
+      help: lx("Canlı dinleme açıkken PC çıkışı eşiğin üzerinde iki ölçüm üst üste gelirse (tek bir bildirim sesi yetmez) ses kısılır. Komutunuz işlenip yanıt bittikten sonra ses geri açılır; bir sonraki komut için müzik yeniden kısılabilir. Video/müzik kendiliğinden susarsa kısma beklemeden kalkar."),
     }),
-    fNumber("Kısma düzeyi", "voice.duck.level", {
+    fNumber(lx("Kısma düzeyi"), "voice.duck.level", {
       min: 1,
       max: 100,
       step: 1,
       unit: "%",
-      help: "Kısılmış sesin özgün düzeye oranı. %25 = sesin dörtte biri. Değiştirirken kısma sürüyorsa yeni oran eski düzeye göre hemen uygulanır.",
+      help: lx("Kısılmış sesin özgün düzeye oranı. %25 = sesin dörtte biri. Değiştirirken kısma sürüyorsa yeni oran eski düzeye göre hemen uygulanır."),
     }),
-    fNumber("Algılama eşiği", "voice.duck.threshold", {
+    fNumber(lx("Algılama eşiği"), "voice.duck.threshold", {
       min: 1,
       max: 100,
       step: 1,
       unit: "%",
-      help: "Canlı dinlemede PC çıkışının 'duymayı engelliyor' sayılması için tepe ölçümünün aşması gereken eşik. Yükseltirseniz yalnızca daha yüksek sesler kısmayı tetikler.",
+      help: lx("Canlı dinlemede PC çıkışının 'duymayı engelliyor' sayılması için tepe ölçümünün aşması gereken eşik. Yükseltirseniz yalnızca daha yüksek sesler kısmayı tetikler."),
     }),
-    fNumber("Geri açma gecikmesi", "voice.duck.restoreDelayMs", {
+    fNumber(lx("Geri açma gecikmesi"), "voice.duck.restoreDelayMs", {
       level: "advanced",
       min: 0,
       max: 10000,
       step: 100,
       unit: "ms",
-      help: "Kısma nedeni kalmadıktan sonra sesin eski düzeyine dönmesini bekleyen süre. Bu süre içinde yeniden konuşmaya başlarsanız geri açma iptal olur.",
+      help: lx("Kısma nedeni kalmadıktan sonra sesin eski düzeyine dönmesini bekleyen süre. Bu süre içinde yeniden konuşmaya başlarsanız geri açma iptal olur."),
     }),
-    fNumber("Yumuşatma süresi", "voice.duck.fadeMs", {
+    fNumber(lx("Yumuşatma süresi"), "voice.duck.fadeMs", {
       level: "advanced",
       min: 0,
       max: 1500,
       step: 10,
       unit: "ms",
-      help: "Sesin kısılma ve geri açılma rampası; sıçrama yerine yumuşak geçiş sağlar.",
+      help: lx("Sesin kısılma ve geri açılma rampası; sıçrama yerine yumuşak geçiş sağlar."),
     }),
-    fNumber("Bekleme süresi (cooldown)", "voice.duck.cooldownMs", {
+    fNumber(lx("Bekleme süresi (cooldown)"), "voice.duck.cooldownMs", {
       level: "advanced",
       min: 0,
       max: 30000,
       step: 100,
       unit: "ms",
-      help: "Bir komut tamamlandıktan sonra müziğin geri açık kalma süresi. Bu süre dolmadan PC sesi yeniden kısmayı tetiklemez; sonraki komut için tekrar kısar.",
+      help: lx("Bir komut tamamlandıktan sonra müziğin geri açık kalma süresi. Bu süre dolmadan PC sesi yeniden kısmayı tetiklemez; sonraki komut için tekrar kısar."),
     }),
-    fNumber("Sessizlik onay süresi", "voice.duck.quietReleaseMs", {
+    fNumber(lx("Sessizlik onay süresi"), "voice.duck.quietReleaseMs", {
       level: "advanced",
       min: 500,
       max: 30000,
       step: 100,
       unit: "ms",
-      help: "Kısılmışken PC çıkışı bu süre boyunca sessiz kalırsa (video/müzik durdu) kısma kendiliğinden kalkar; kısa sessiz aralıklar kısmayı bozmaz.",
+      help: lx("Kısılmışken PC çıkışı bu süre boyunca sessiz kalırsa (video/müzik durdu) kısma kendiliğinden kalkar; kısa sessiz aralıklar kısmayı bozmaz."),
     }),
     fInfo(
-      "Kısma durumu",
+      lx("Kısma durumu"),
       duckInfo.ducked
-        ? `etkin · %${duckPercent}${duckReasonText ? ` · ${duckReasonText}` : ""}`
+        ? lxT("etkin · %{{0}}{{1}}", [duckPercent, duckReasonText ? lxT(" · {{0}}", [duckReasonText]) : ""])
         : duckInfo.error
-          ? `kısılamadı · ${duckInfo.error}`
+          ? lxT("kısılamadı · {{0}}", [duckInfo.error])
           : duckInfo.available
             ? duckInfo.enabled
-              ? "hazır · ses düzeyi izleniyor"
-              : "kapalı"
-            : "yardımcı hazır değil",
+              ? lx("hazır · ses düzeyi izleniyor")
+              : lx("kapalı")
+            : lx("yardımcı hazır değil"),
     ),
   ]);
 
-  addGroup(panel, "CANLI SES (GEMINI LIVE · OPENAI REALTIME)", [
+  addGroup(panel, lx("CANLI SES (GEMINI LIVE · OPENAI REALTIME)"), [
     fSelect(
-      "Canlı ses arka ucu",
+      lx("Canlı ses arka ucu"),
       "voice.liveBackend",
       [
-        { value: "auto", label: "Otomatik — Gemini Live → OpenAI Realtime → Yerel Whisper" },
-        { value: "local_whisper", label: "Yalnızca yerel Whisper — ses buluta gitmez" },
-        { value: "gemini", label: "Gemini Live — bulut ses" },
-        { value: "openai_realtime", label: "OpenAI Realtime — bulut ses" },
+        { value: "auto", label: lx("Otomatik — Gemini Live → OpenAI Realtime → Yerel Whisper") },
+        { value: "local_whisper", label: lx("Yalnızca yerel Whisper — ses buluta gitmez") },
+        { value: "gemini", label: lx("Gemini Live — bulut ses") },
+        { value: "openai_realtime", label: lx("OpenAI Realtime — bulut ses") },
       ],
       {
-        help: "Bulut canlı ses yalnızca API anahtarı, 'Bulutla ses paylaş' ve ilgili sağlayıcı izni açıkken çalışır. Başlatılamazsa yerel Whisper'a düşülür. Ekran kareleri yalnızca 'Bulutla kare paylaş' da açıksa gönderilir.",
+        help: lx("Bulut canlı ses yalnızca API anahtarı, 'Bulutla ses paylaş' ve ilgili sağlayıcı izni açıkken çalışır. Başlatılamazsa yerel Whisper'a düşülür. Ekran kareleri yalnızca 'Bulutla kare paylaş' da açıksa gönderilir."),
       },
     ),
-    fText("Gemini Live modeli", "voice.geminiModel", {
+    fText(lx("Gemini Live modeli"), "voice.geminiModel", {
       level: "advanced",
       placeholder: "gemini-4-live",
-      help: "Gemini Live oturumunda kullanılan model kimliği.",
+      help: lx("Gemini Live oturumunda kullanılan model kimliği."),
     }),
-    fText("Gemini sesi", "voice.geminiVoice", {
+    fText(lx("Gemini sesi"), "voice.geminiVoice", {
       level: "advanced",
       placeholder: "Zephyr",
-      help: "Gemini Live seslendirme sesi (örn. Zephyr, Puck, Charon, Kore, Fenrir, Aoede).",
+      help: lx("Gemini Live seslendirme sesi (örn. Zephyr, Puck, Charon, Kore, Fenrir, Aoede)."),
     }),
-    fText("OpenAI Realtime modeli", "voice.openaiRealtimeModel", {
+    fText(lx("OpenAI Realtime modeli"), "voice.openaiRealtimeModel", {
       level: "advanced",
       placeholder: "gpt-realtime",
-      help: "OpenAI Realtime oturumunda kullanılan model kimliği.",
+      help: lx("OpenAI Realtime oturumunda kullanılan model kimliği."),
     }),
-    fText("OpenAI Realtime sesi", "voice.openaiRealtimeVoice", {
+    fText(lx("OpenAI Realtime sesi"), "voice.openaiRealtimeVoice", {
       level: "advanced",
       placeholder: "alloy",
-      help: "OpenAI Realtime seslendirme sesi (örn. alloy, ash, ballad, coral, echo, sage, shimmer, verse).",
+      help: lx("OpenAI Realtime seslendirme sesi (örn. alloy, ash, ballad, coral, echo, sage, shimmer, verse)."),
     }),
   ]);
 
   const gemGroup = h("section", "settings-group");
-  gemGroup.dataset.groupTitle = "GEMINI LIVE BAĞLANTISI";
-  gemGroup.append(h("div", "settings-group-title", "GEMINI LIVE BAĞLANTISI"));
+  gemGroup.dataset.groupTitle = lx("GEMINI LIVE BAĞLANTISI");
+  gemGroup.append(h("div", "settings-group-title", lx("GEMINI LIVE BAĞLANTISI")));
   const gemField = h("div", "field field-wide");
   const gemInfo = h("div", "field-info");
   gemInfo.append(
-    h("span", "field-label", "Gemini API anahtarı"),
+    h("span", "field-label", lx("Gemini API anahtarı")),
     h(
       "span",
       "field-help",
-      gem.keyConfigured
-        ? "Anahtar şifreli yerel kasada (vault.bin) kayıtlı; düz metin diske yazılmaz ve arayüze geri okunmaz. Sağlayıcı anahtarı (google / gemini) da kullanılabilir."
-        : "Google AI Studio anahtarı yalnızca ana süreçte kullanılır ve DPAPI ile şifrelenmiş yerel kasaya yazılır. Google sağlayıcı anahtarı da varsa otomatik kullanılır.",
+      (gem.keyConfigured ? lx("Anahtar şifreli yerel kasada (vault.bin) kayıtlı; düz metin diske yazılmaz ve arayüze geri okunmaz. Sağlayıcı anahtarı (google / gemini) da kullanılabilir.") : lx("Google AI Studio anahtarı yalnızca ana süreçte kullanılır ve DPAPI ile şifrelenmiş yerel kasaya yazılır. Google sağlayıcı anahtarı da varsa otomatik kullanılır.")),
     ),
   );
   const gemRow = h("div", "key-row");
@@ -5476,19 +5795,17 @@ function buildVoiceTab(panel: HTMLElement): void {
   gemInput.autocomplete = "off";
   gemInput.spellcheck = false;
   gemInput.disabled = geminiKeyBusy;
-  gemInput.setAttribute("aria-label", "Gemini API anahtarı");
-  gemInput.placeholder = gem.keyConfigured
-    ? "Yeni anahtar gir (mevcut anahtar gizli)"
-    : "AIza…";
+  gemInput.setAttribute("aria-label", lx("Gemini API anahtarı"));
+  gemInput.placeholder = (gem.keyConfigured ? lx("Yeni anahtar gir (mevcut anahtar gizli)") : lx("AIza…"));
   const gemSave = h(
     "button",
     "btn btn-sm",
-    geminiKeyBusy ? "Kaydediliyor…" : gem.keyConfigured ? "Değiştir" : "Kaydet",
+    (geminiKeyBusy ? lx("Kaydediliyor…") : (gem.keyConfigured ? lx("Değiştir") : lx("Kaydet"))),
   );
   gemSave.type = "button";
   gemSave.id = "voice-gemini-key-save";
   gemSave.disabled = geminiKeyBusy;
-  const gemClear = h("button", "btn btn-ghost btn-sm", "Sil");
+  const gemClear = h("button", "btn btn-ghost btn-sm", lx("Sil"));
   gemClear.type = "button";
   gemClear.id = "voice-gemini-key-clear";
   gemClear.disabled = !gem.keyConfigured || geminiKeyBusy;
@@ -5511,26 +5828,26 @@ function buildVoiceTab(panel: HTMLElement): void {
   const gemStatusRow = h("div", "field field-wide field-readonly");
   const gemStatusInfo = h("div", "field-info");
   gemStatusInfo.append(
-    h("span", "field-label", "Gemini Live durumu"),
+    h("span", "field-label", lx("Gemini Live durumu")),
     h(
       "span",
       "field-help",
-      "Anahtar ve izinler burada doğrulanır; gerçek bağlantı mikrofon açıldığında kurulur.",
+      lx("Anahtar ve izinler burada doğrulanır; gerçek bağlantı mikrofon açıldığında kurulur."),
     ),
   );
   gemStatusRow.append(gemStatusInfo, h("span", "readonly-value", geminiStatus));
   gemGroup.append(gemStatusRow);
 
   const gemNotes: string[] = [];
-  if (gem.error) gemNotes.push(`Gemini hatası: ${gem.error}`);
+  if (gem.error) gemNotes.push(lxT("Gemini hatası: {{0}}", [gem.error]));
   if (state.config.privacy.localOnly) {
-    gemNotes.push("Yalnızca yerel mod açık; bulut ses ve Gemini Live engellenir (Gizlilik & Veri → Yerel mod).");
+    gemNotes.push(lx("Yalnızca yerel mod açık; bulut ses ve Gemini Live engellenir (Gizlilik & Veri → Yerel mod)."));
   }
   if (!state.config.privacy.shareAudioWithCloud) {
-    gemNotes.push("Bulut ses paylaşımı kapalı: Gizlilik & Veri → Paylaşım → 'Bulutla ses paylaş' seçeneğini açın.");
+    gemNotes.push(lx("Bulut ses paylaşımı kapalı: Gizlilik & Veri → Paylaşım → 'Bulutla ses paylaş' seçeneğini açın."));
   }
   if (!gem.permitted) {
-    gemNotes.push("Google/Gemini sağlayıcı izni yok: Gizlilik & Veri → Sağlayıcı izinleri → google anahtarını açın.");
+    gemNotes.push(lx("Google/Gemini sağlayıcı izni yok: Gizlilik & Veri → Sağlayıcı izinleri → google anahtarını açın."));
   }
   for (const line of gemNotes) gemGroup.append(h("p", "tab-note cap-note", line));
   if (geminiKeyNotice) {
@@ -5546,7 +5863,7 @@ function buildVoiceTab(panel: HTMLElement): void {
     h(
       "p",
       "tab-note cap-note",
-      "Gemini Live seçildiğinde mikrofon sesi canlı akış olarak Google'a gider. Ekran kareleri bu izinden ayrıdır ve yalnızca 'Bulutla kare paylaş' da açıksa paylaşılır; sağlayıcı izni olmadan hiçbir bulut isteği yapılmaz.",
+      lx("Gemini Live seçildiğinde mikrofon sesi canlı akış olarak Google'a gider. Ekran kareleri bu izinden ayrıdır ve yalnızca 'Bulutla kare paylaş' da açıksa paylaşılır; sağlayıcı izni olmadan hiçbir bulut isteği yapılmaz."),
     ),
   );
   panel.append(gemGroup);
@@ -5560,27 +5877,23 @@ function buildVoiceTab(panel: HTMLElement): void {
     voiceNotice !== null;
   if (whisperGroupNeeded) {
     const whisperGroup = h("section", "settings-group");
-    whisperGroup.dataset.groupTitle = "YEREL WHISPER (STT)";
-    whisperGroup.append(h("div", "settings-group-title", "YEREL WHISPER (STT)"));
+    whisperGroup.dataset.groupTitle = lx("YEREL WHISPER (STT)");
+    whisperGroup.append(h("div", "settings-group-title", lx("YEREL WHISPER (STT)")));
     const field = h("div", "field field-wide");
     const info = h("div", "field-info");
     info.append(
-      h("span", "field-label", "Yerel Whisper motoru ve modeli"),
+      h("span", "field-label", lx("Yerel Whisper motoru ve modeli")),
       h(
         "span",
         "field-help",
-        `${whisper.engine} · ${whisper.model} · ${whisperStatus}. Motor ve model indirildikten sonra SHA-256 ile doğrulanır; ses yalnızca 127.0.0.1 üzerindeki yerel sunucuya gider.`,
+        lxT("{{0}} · {{1}} · {{2}}. Motor ve model indirildikten sonra SHA-256 ile doğrulanır; ses yalnızca 127.0.0.1 üzerindeki yerel sunucuya gider.", [whisper.engine, whisper.model, whisperStatus]),
       ),
     );
     const row = h("div", "key-row config-transfer-row");
     const installButton = h(
       "button",
       "btn btn-sm",
-      whisperInstallBusy
-        ? "Kuruluyor…"
-        : whisper.installed
-          ? "Yeniden kur / onar"
-          : "Yerel Whisper'ı kur",
+      (whisperInstallBusy ? lx("Kuruluyor…") : (whisper.installed ? lx("Yeniden kur / onar") : lx("Yerel Whisper'ı kur"))),
     );
     installButton.type = "button";
     installButton.id = "voice-whisper-install";
@@ -5595,14 +5908,14 @@ function buildVoiceTab(panel: HTMLElement): void {
         .then((result) => {
           whisperInstallBusy = false;
           voiceNotice = result.ok
-            ? { text: "Yerel Whisper hazır.", tone: "ok" }
-            : { text: `Kurulamadı: ${result.message}`, tone: "error" };
+            ? { text: lx("Yerel Whisper hazır."), tone: "ok" }
+            : { text: lxT("Kurulamadı: {{0}}", [result.message]), tone: "error" };
           renderSettingsTab(true);
         })
         .catch((error: unknown) => {
           whisperInstallBusy = false;
           voiceNotice = {
-            text: error instanceof Error ? error.message : "Yerel Whisper kurulamadı.",
+            text: (error instanceof Error ? error.message : lx("Yerel Whisper kurulamadı.")),
             tone: "error",
           };
           renderSettingsTab(true);
@@ -5619,7 +5932,7 @@ function buildVoiceTab(panel: HTMLElement): void {
         h(
           "p",
           "tab-note voice-whisper-progress",
-          `${whisperProgress.text} · ${mb(whisper.receivedBytes)} / ${mb(whisper.totalBytes)} MB`,
+          lxT("{{0}} · {{1}} / {{2}} MB", [whisperProgress.text, mb(whisper.receivedBytes), mb(whisper.totalBytes)]),
         ),
       );
     }
@@ -5636,57 +5949,57 @@ function buildVoiceTab(panel: HTMLElement): void {
     panel.append(whisperGroup);
   }
 
-  addGroup(panel, "GİRİŞ", [
-    fToggle("Sesli komut etkin", "voice.enabled"),
-    fToggle("Bas-konuş", "voice.pushToTalk", {
-      help: "Bas-konuş kapalıyken her komut uyandırma kelimesiyle başlamalıdır; canlı modda uyandırma sonrası takip penceresi açılır.",
+  addGroup(panel, lx("GİRİŞ"), [
+    fToggle(lx("Sesli komut etkin"), "voice.enabled"),
+    fToggle(lx("Bas-konuş"), "voice.pushToTalk", {
+      help: lx("Bas-konuş kapalıyken her komut uyandırma kelimesiyle başlamalıdır; canlı modda uyandırma sonrası takip penceresi açılır."),
     }),
-    fText("Skyfall'ı ekrana getir kısayolu", "voice.hotkey", {
-      help: "Varsayılan Ctrl+Shift+Space. Skyfall'ı ekrana geri getirir, mikrofonu açmaz. Esc ekrandan gizler.",
+    fText(lx("Skyfall'ı ekrana getir kısayolu"), "voice.hotkey", {
+      help: lx("Varsayılan Ctrl+Shift+Space. Skyfall'ı ekrana geri getirir, mikrofonu açmaz. Esc ekrandan gizler."),
     }),
-    fText("Uyandırma kelimesi", "voice.wakeWord", { level: "advanced" }),
+    fText(lx("Uyandırma kelimesi"), "voice.wakeWord", { level: "advanced" }),
     fSelect(
-      "Konuşma tanıma",
+      lx("Konuşma tanıma"),
       "voice.stt",
       [
-        { value: "local_whisper", label: "Yerel Whisper (whisper.cpp)" },
-        { value: "provider", label: "Sağlayıcı (bulut) — bağlı değil" },
-        { value: "off", label: "Kapalı" },
+        { value: "local_whisper", label: lx("Yerel Whisper (whisper.cpp)") },
+        { value: "provider", label: lx("Sağlayıcı (bulut) — bağlı değil") },
+        { value: "off", label: lx("Kapalı") },
       ],
       {
         level: "advanced",
-        help: "Yerel Whisper sesi bu bilgisayarda yazar; motor ve model ilk canlı oturumda otomatik indirilir. Ses buluta gönderilmez.",
+        help: lx("Yerel Whisper sesi bu bilgisayarda yazar; motor ve model ilk canlı oturumda otomatik indirilir. Ses buluta gönderilmez."),
       },
     ),
   ]);
 
   addGroup(
     panel,
-    "WHISPER MOTORU",
+    lx("WHISPER MOTORU"),
     [
       fSelect(
-        "Yerel Whisper modeli",
+        lx("Yerel Whisper modeli"),
         "voice.localWhisperModel",
-        [{ value: "base", label: "Base · çok dilli · ~60 MB" }],
+        [{ value: "base", label: lx("Base · çok dilli · ~60 MB") }],
         {
-          help: "Yerel STT modeli; ilk canlı oturumda otomatik indirilir ve SHA-256 ile doğrulanır.",
+          help: lx("Yerel STT modeli; ilk canlı oturumda otomatik indirilir ve SHA-256 ile doğrulanır."),
         },
       ),
       fSelect(
-        "Konuşma dili",
+        lx("Konuşma dili"),
         "voice.language",
         [
-          { value: "auto", label: "Otomatik algıla" },
-          { value: "tr", label: "Türkçe" },
-          { value: "en", label: "English" },
+          { value: "auto", label: lx("Otomatik algıla") },
+          { value: "tr", label: lx("Türkçe") },
+          { value: "en", label: lx("English") },
         ],
-        { help: "Whisper için dil ipucu; otomatik algılama çok dillidir." },
+        { help: lx("Whisper için dil ipucu; otomatik algılama çok dillidir.") },
       ),
-      fNumber("Whisper iş parçacığı", "voice.whisperThreads", {
+      fNumber(lx("Whisper iş parçacığı"), "voice.whisperThreads", {
         min: 1,
         max: 32,
         step: 1,
-        help: "Yerel çıkarım için CPU iş parçacığı sayısı.",
+        help: lx("Yerel çıkarım için CPU iş parçacığı sayısı."),
       }),
     ],
     { level: "advanced" },
@@ -5694,43 +6007,43 @@ function buildVoiceTab(panel: HTMLElement): void {
 
   addGroup(
     panel,
-    "ZAMANLAMA VE MİKROFON",
+    lx("ZAMANLAMA VE MİKROFON"),
     [
-      fNumber("Sessizlik eşiği", "voice.silenceMs", {
+      fNumber(lx("Sessizlik eşiği"), "voice.silenceMs", {
         min: 300,
         max: 3000,
         step: 50,
         unit: "ms",
-        help: "Konuşma bittikten sonra komutun tamamlanması için beklenen sessizlik süresi.",
+        help: lx("Konuşma bittikten sonra komutun tamamlanması için beklenen sessizlik süresi."),
       }),
-      fNumber("En kısa konuşma", "voice.minSpeechMs", {
+      fNumber(lx("En kısa konuşma"), "voice.minSpeechMs", {
         min: 100,
         max: 1500,
         step: 50,
         unit: "ms",
-        help: "Bundan kısa ses parçaları yok sayılır.",
+        help: lx("Bundan kısa ses parçaları yok sayılır."),
       }),
-      fNumber("En uzun komut", "voice.maxUtteranceMs", {
+      fNumber(lx("En uzun komut"), "voice.maxUtteranceMs", {
         min: 2000,
         max: 30000,
         step: 500,
         unit: "ms",
-        help: "Tek komutun azami süresi; dolunca kesilip gönderilir.",
+        help: lx("Tek komutun azami süresi; dolunca kesilip gönderilir."),
       }),
-      fNumber("Takip penceresi", "voice.followUpMs", {
+      fNumber(lx("Takip penceresi"), "voice.followUpMs", {
         min: 0,
         max: 120000,
         step: 1000,
         unit: "ms",
-        help: "Uyandırma kelimesinden sonra ek komutların uyandırma kelimesi aranmadan kabul edildiği süre.",
+        help: lx("Uyandırma kelimesinden sonra ek komutların uyandırma kelimesi aranmadan kabul edildiği süre."),
       }),
     ],
     { level: "advanced" },
   );
 
-  addGroup(panel, "ÇIKIŞ", [
-    fToggle("Yanıtları otomatik seslendir", "voice.speakReplies", {
-      help: "Açıkken Skyfall her görev yanıtını ve 'say' mesajını otomatik olarak sesli okur.",
+  addGroup(panel, lx("ÇIKIŞ"), [
+    fToggle(lx("Yanıtları otomatik seslendir"), "voice.speakReplies", {
+      help: lx("Açıkken Skyfall her görev yanıtını ve 'say' mesajını otomatik olarak sesli okur."),
     }),
     fSelect(
       "Seslendirme",
@@ -5741,45 +6054,45 @@ function buildVoiceTab(panel: HTMLElement): void {
         { value: "local", label: t(activeLang(), "tts.engine.local") },
         { value: "off", label: t(activeLang(), "tts.engine.off") },
       ],
-      { help: "Her dilde doğal ses: dil otomatik algılanır (Türkçe, İngilizce, Almanca, Arapça, Rusça, Çince ve 60+ dil). İnternet veya yerel model yoksa otomatik olarak Windows OneCore / SAPI sesine düşer." },
+      { help: lx("Her dilde doğal ses: dil otomatik algılanır (Türkçe, İngilizce, Almanca, Arapça, Rusça, Çince ve 60+ dil). İnternet veya yerel model yoksa otomatik olarak Windows OneCore / SAPI sesine düşer.") },
     ),
-    fText("Seslendirme sesi (isteğe bağlı)", "voice.ttsVoice", {
+    fText(lx("Seslendirme sesi (isteğe bağlı)"), "voice.ttsVoice", {
       level: "advanced",
-      placeholder: "Otomatik (dile göre seçilir)",
-      help: "Boş bırakılırsa metnin diline göre en iyi neural/Windows sesi otomatik seçilir. Örn. tr_TR-dfki-medium veya Microsoft Tolga.",
+      placeholder: lx("Otomatik (dile göre seçilir)"),
+      help: lx("Boş bırakılırsa metnin diline göre en iyi neural/Windows sesi otomatik seçilir. Örn. tr_TR-dfki-medium veya Microsoft Tolga."),
     }),
-    fNumber("Konuşma hızı", "voice.ttsRate", {
+    fNumber(lx("Konuşma hızı"), "voice.ttsRate", {
       level: "advanced",
       min: -10,
       max: 10,
       step: 1,
-      help: "-10 en yavaş, +10 en hızlı; 0 normal hızdır.",
+      help: lx("-10 en yavaş, +10 en hızlı; 0 normal hızdır."),
     }),
-    fNumber("Ses düzeyi", "voice.ttsVolume", {
+    fNumber(lx("Ses düzeyi"), "voice.ttsVolume", {
       level: "advanced",
       min: 0,
       max: 100,
       step: 5,
       unit: "%",
-      help: "Seslendirme çıkış yüzdesi.",
+      help: lx("Seslendirme çıkış yüzdesi."),
     }),
   ]);
 
   {
     const pickerGroup = h("section", "settings-group");
-    pickerGroup.dataset.groupTitle = "SES SEÇİCİ";
-    pickerGroup.append(h("div", "settings-group-title", "SES SEÇİCİ"));
+    pickerGroup.dataset.groupTitle = lx("SES SEÇİCİ");
+    pickerGroup.append(h("div", "settings-group-title", lx("SES SEÇİCİ")));
     const field = h("div", "field field-wide");
     const info = h("div", "field-info");
     info.append(
-      h("span", "field-label", "Çok dilli Neural & Windows sesleri"),
-      h("span", "field-help", "Boş bırakırsanız her cümle kendi dilinde otomatik okunur. İstediğiniz sesi seçebilir veya tek tıkla deneyebilirsiniz."),
+      h("span", "field-label", lx("Çok dilli Neural & Windows sesleri")),
+      h("span", "field-help", lx("Boş bırakırsanız her cümle kendi dilinde otomatik okunur. İstediğiniz sesi seçebilir veya tek tıkla deneyebilirsiniz.")),
     );
     const row = h("div", "key-row config-transfer-row");
     const loadButton = h(
       "button",
       "btn btn-sm",
-      ttsVoicesBusy ? "Getiriliyor…" : ttsVoices ? "Yenile" : "Sesleri listele",
+      (ttsVoicesBusy ? lx("Getiriliyor…") : (ttsVoices ? lx("Yenile") : lx("Sesleri listele"))),
     );
     loadButton.type = "button";
     loadButton.id = "voice-voices-load";
@@ -5798,7 +6111,7 @@ function buildVoiceTab(panel: HTMLElement): void {
         })
         .catch(() => {
           ttsVoicesBusy = false;
-          voiceNotice = { text: "Kurulu sesler alınamadı.", tone: "error" };
+          voiceNotice = { text: lx("Kurulu sesler alınamadı."), tone: "error" };
           renderSettingsTab(true);
         });
     });
@@ -5808,7 +6121,7 @@ function buildVoiceTab(panel: HTMLElement): void {
     testSpeakButton.disabled = !voice.enabled || voice.tts.mode === "off";
     testSpeakButton.addEventListener("click", () => {
       testSpeakButton.disabled = true;
-      testSpeakButton.textContent = "Konuşuyor…";
+      testSpeakButton.textContent = lx("Konuşuyor…");
       const sample = t(activeLang(), "tts.test_sample");
       void skyfall
         .speak(sample)
@@ -5819,7 +6132,7 @@ function buildVoiceTab(panel: HTMLElement): void {
             voiceNotice = { text: res.message, tone: "error" };
             renderSettingsTab(true);
           } else {
-            voiceNotice = { text: "Ses testi tamamlandı.", tone: "ok" };
+            voiceNotice = { text: lx("Ses testi tamamlandı."), tone: "ok" };
             renderSettingsTab(true);
           }
         })
@@ -5827,7 +6140,7 @@ function buildVoiceTab(panel: HTMLElement): void {
           testSpeakButton.disabled = !voice.enabled || voice.tts.mode === "off";
           testSpeakButton.textContent = t(activeLang(), "tts.test_button");
           voiceNotice = {
-            text: error instanceof Error ? error.message : "Ses testi başarısız.",
+            text: (error instanceof Error ? error.message : lx("Ses testi başarısız.")),
             tone: "error",
           };
           renderSettingsTab(true);
@@ -5846,7 +6159,7 @@ function buildVoiceTab(panel: HTMLElement): void {
     }
     if (ttsVoices) {
       const choices = h("div", "voice-choices");
-      const defaultChoice = h("button", "btn btn-sm", "Otomatik (dile göre)");
+      const defaultChoice = h("button", "btn btn-sm", lx("Otomatik (dile göre)"));
       defaultChoice.type = "button";
       defaultChoice.setAttribute("aria-pressed", String(!voice.ttsVoice));
       if (!voice.ttsVoice) defaultChoice.classList.add("btn-primary");
@@ -5856,7 +6169,7 @@ function buildVoiceTab(panel: HTMLElement): void {
       });
       choices.append(defaultChoice);
       if (ttsVoices.length === 0) {
-        choices.append(h("span", "field-help", "Ses bulunamadı."));
+        choices.append(h("span", "field-help", lx("Ses bulunamadı.")));
       }
       for (const item of ttsVoices) {
         const choice = h(
@@ -5881,28 +6194,215 @@ function buildVoiceTab(panel: HTMLElement): void {
 
   addNote(
     panel,
-    "Neural modda 67+ dil desteklenir (Piper ONNX yerelde çalışır, API anahtarı gerekmez). Metnin dili otomatik algılanır; çevrimdışı modda veya yerel model henüz inmediğinde Windows OneCore (örn. Microsoft Tolga) / SAPI sesi anında devreye girer. Ctrl+Shift+Space Skyfall'ı ekrana getirir (mikrofon açmaz); Esc ekrandan gizler.",
+    lx("Neural modda 67+ dil desteklenir (Piper ONNX yerelde çalışır, API anahtarı gerekmez). Metnin dili otomatik algılanır; çevrimdışı modda veya yerel model henüz inmediğinde Windows OneCore (örn. Microsoft Tolga) / SAPI sesi anında devreye girer. Ctrl+Shift+Space Skyfall'ı ekrana getirir (mikrofon açmaz); Esc ekrandan gizler."),
   );
+}
+
+const AGENT_PRESET_UI_LIMIT = 40;
+const AGENT_PRESET_NAME_LIMIT = 80;
+const AGENT_PRESET_INSTRUCTIONS_LIMIT = 4000;
+
+function appendAgentPresets(panel: HTMLElement): void {
+  if (!state) return;
+  const presets = state.config.agent.presets;
+  const activePreset = state.config.agent.activePreset;
+  const group = h("section", "settings-group preset-group");
+  const title = lx("AJAN PROFİLLERİ");
+  group.dataset.groupTitle = title;
+  group.append(h("div", "settings-group-title", title));
+  group.append(
+    h(
+      "p",
+      "field-help",
+      lx("Profil, ajanın sistem istemine eklenen kendi talimatlarınızdır. Örneğin “kısa ve net yanıt ver”, “önce kodu oku, sonra değiştir” veya “her adımda durumu tek satırda özetle”. Talimatlar güvenlik, onay ve gizlilik kurallarının üzerinde değildir."),
+    ),
+  );
+
+  const commitPresets = (nextPresets: { id: string; name: string; instructions: string }[], nextActive: string): void => {
+    void savePatch({ agent: { presets: nextPresets, activePreset: nextActive } });
+  };
+
+  const toolbar = h("div", "preset-toolbar");
+  toolbar.append(h("span", "preset-count", `${presets.length} / ${AGENT_PRESET_UI_LIMIT}`));
+  const newButton = h("button", "btn btn-ghost btn-sm", lx("Yeni profil"));
+  newButton.type = "button";
+  newButton.disabled = presets.length >= AGENT_PRESET_UI_LIMIT;
+  toolbar.append(newButton);
+  group.append(toolbar);
+
+  const list = h("div", "preset-list");
+  if (presets.length === 0) {
+    list.append(
+      h(
+        "p",
+        "preset-empty",
+        lx("Henüz özel profil yok. Yeni bir profil oluşturarak ajanın üslubunu ve çalışma tarzını yönlendirebilirsiniz."),
+      ),
+    );
+  }
+  for (const preset of presets) {
+    const isActive = preset.id === activePreset;
+    const card = h("article", "preset-card");
+    if (isActive) card.classList.add("preset-card-active");
+    const head = h("div", "preset-card-head");
+    const titleRow = h("div", "preset-card-title-row");
+    titleRow.append(h("div", "preset-card-title", preset.name));
+    if (isActive) titleRow.append(h("span", "badge badge-mint", lx("Etkin")));
+    const actions = h("div", "preset-card-actions");
+    const toggleActive = h("button", "btn btn-ghost btn-sm", isActive ? lx("Devre dışı bırak") : lx("Etkinleştir"));
+    toggleActive.type = "button";
+    toggleActive.addEventListener("click", () => {
+      commitPresets(
+        presets.map((entry) => ({ id: entry.id, name: entry.name, instructions: entry.instructions })),
+        isActive ? "" : preset.id,
+      );
+    });
+    const editButton = h("button", "btn btn-ghost btn-sm", lx("Düzenle"));
+    editButton.type = "button";
+    const deleteButton = h("button", "btn btn-ghost btn-sm preset-danger", lx("Sil"));
+    deleteButton.type = "button";
+    deleteButton.addEventListener("click", () => {
+      const remaining = presets
+        .filter((entry) => entry.id !== preset.id)
+        .map((entry) => ({ id: entry.id, name: entry.name, instructions: entry.instructions }));
+      commitPresets(remaining, isActive ? "" : activePreset);
+    });
+    actions.append(toggleActive, editButton, deleteButton);
+    head.append(titleRow, actions);
+    card.append(head);
+    card.append(h("p", "preset-card-text", preset.instructions));
+    list.append(card);
+
+    editButton.addEventListener("click", () => openEditor(preset));
+  }
+  group.append(list);
+
+  const closeEditor = (): void => {
+    const existing = group.querySelector(".preset-editor");
+    if (existing) existing.remove();
+  };
+
+  const openEditor = (preset: { id: string; name: string; instructions: string } | null): void => {
+    closeEditor();
+    const editing = preset !== null;
+    const editor = h("div", "preset-editor");
+    const editorHead = h("div", "preset-editor-head");
+    editorHead.append(
+      h("div", "preset-editor-title", editing ? lx("Ajan profilini düzenle") : lx("Yeni ajan profili")),
+    );
+    editor.append(editorHead);
+
+    const nameLabel = h("label", "preset-field");
+    nameLabel.append(h("span", "preset-field-label", lx("Profil adı")));
+    const nameInput = h("input", "inp inp-text preset-input");
+    nameInput.type = "text";
+    nameInput.maxLength = AGENT_PRESET_NAME_LIMIT;
+    nameInput.value = preset ? preset.name : "";
+    nameInput.autocomplete = "off";
+    nameInput.spellcheck = false;
+    nameInput.placeholder = lx("Örn. Kısa yanıt uzmanı");
+    nameLabel.append(nameInput);
+    editor.append(nameLabel);
+
+    const instructionsLabel = h("label", "preset-field");
+    instructionsLabel.append(h("span", "preset-field-label", lx("Talimatlar")));
+    const instructionsInput = h("textarea", "inp preset-textarea");
+    instructionsInput.rows = 7;
+    instructionsInput.maxLength = AGENT_PRESET_INSTRUCTIONS_LIMIT;
+    instructionsInput.value = preset ? preset.instructions : "";
+    instructionsInput.spellcheck = false;
+    instructionsInput.placeholder = lx("Örn. Kısa ve net yanıt ver; kod değiştirmeden önce ilgili dosyayı oku; her adımda ne yaptığını tek cümleyle açıkla.");
+    instructionsLabel.append(instructionsInput);
+    editor.append(instructionsLabel);
+
+    const metaRow = h("div", "preset-editor-meta");
+    const counter = h("span", "preset-counter", `${instructionsInput.value.length} / ${AGENT_PRESET_INSTRUCTIONS_LIMIT}`);
+    instructionsInput.addEventListener("input", () => {
+      counter.textContent = `${instructionsInput.value.length} / ${AGENT_PRESET_INSTRUCTIONS_LIMIT}`;
+    });
+    metaRow.append(h("span", "field-help", lx("Talimatlar sistem istemine eklenir; güvenlik, onay ve gizlilik kurallarını değiştiremez.")), counter);
+    editor.append(metaRow);
+
+    const activateLabel = h("label", "preset-check");
+    const activateInput = h("input");
+    activateInput.type = "checkbox";
+    activateInput.checked = editing ? preset.id === activePreset : true;
+    activateLabel.append(activateInput, h("span", "", lx("Kaydedince bu profili etkinleştir")));
+    editor.append(activateLabel);
+
+    const editorActions = h("div", "preset-editor-actions");
+    const cancelButton = h("button", "btn btn-ghost btn-sm", lx("Vazgeç"));
+    cancelButton.type = "button";
+    cancelButton.addEventListener("click", closeEditor);
+    const saveButton = h("button", "btn btn-primary btn-sm", lx("Kaydet"));
+    saveButton.type = "button";
+    saveButton.addEventListener("click", () => {
+      const name = nameInput.value.trim();
+      const instructions = instructionsInput.value.trim();
+      if (!name) {
+        setSaveStatus(lx("Profil adı boş olamaz."), "error");
+        nameInput.focus();
+        return;
+      }
+      if (!instructions) {
+        setSaveStatus(lx("Profil talimatları boş olamaz."), "error");
+        instructionsInput.focus();
+        return;
+      }
+      if (name.length > AGENT_PRESET_NAME_LIMIT || instructions.length > AGENT_PRESET_INSTRUCTIONS_LIMIT) {
+        setSaveStatus(lx("Profil adı en fazla 80, talimatlar en fazla 4000 karakter olabilir."), "error");
+        return;
+      }
+      const baseList = presets.map((entry) => ({ id: entry.id, name: entry.name, instructions: entry.instructions }));
+      let nextPresets: { id: string; name: string; instructions: string }[];
+      let targetId: string;
+      if (editing) {
+        targetId = preset.id;
+        nextPresets = baseList.map((entry) => (entry.id === targetId ? { id: targetId, name, instructions } : entry));
+      } else {
+        if (baseList.length >= AGENT_PRESET_UI_LIMIT) {
+          setSaveStatus(lx("En fazla 40 profil oluşturabilirsiniz."), "error");
+          return;
+        }
+        let index = 1;
+        while (baseList.some((entry) => entry.id === `preset-${index}`)) index += 1;
+        targetId = `preset-${index}`;
+        nextPresets = [...baseList, { id: targetId, name, instructions }];
+      }
+      const nextActive = activateInput.checked ? targetId : activePreset === targetId ? "" : activePreset;
+      // Leave the editor before the config round-trip so the panel re-renders
+      // with the saved profile instead of being skipped as "still editing".
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      commitPresets(nextPresets, nextActive);
+    });
+    editorActions.append(saveButton, cancelButton);
+    editor.append(editorActions);
+    group.append(editor);
+    nameInput.focus();
+  };
+
+  newButton.addEventListener("click", () => openEditor(null));
+  panel.append(group);
 }
 
 function buildAgentTab(panel: HTMLElement): void {
   if (!state) return;
-  addIntro(panel, "Planlayıcı hızı, tur ve adım limitleri. Mod üstteki mod şeridinden onaylı olarak değiştirilir.");
+  addIntro(panel, lx("Planlayıcı hızı, tur ve adım limitleri. Mod üstteki mod şeridinden onaylı olarak değiştirilir."));
   const activeLangNow = activeLang();
   const modeGroup = h("section", "settings-group");
   modeGroup.dataset.groupTitle = "MOD";
-  modeGroup.append(h("div", "settings-group-title", "MOD"));
+  modeGroup.append(h("div", "settings-group-title", lx("MOD")));
   const modeRow = h("div", "field");
   const modeInfoEl = h("div", "field-info");
   modeInfoEl.append(
-    h("span", "field-label", "Etkin mod"),
+    h("span", "field-label", lx("Etkin mod")),
     h("span", "field-help", t(activeLangNow, `mode.${state.config.agent.mode}.desc`)),
   );
   const modeSelect = h("select", "inp inp-select");
   modeSelect.id = "agent-mode-select";
-  modeSelect.setAttribute("aria-label", "Etkin mod");
+  modeSelect.setAttribute("aria-label", lx("Etkin mod"));
   for (const mode of MODES) {
-    const opt = h("option", "", MODE_INFO[mode].label);
+    const opt = h("option", "", modeLabel(mode));
     opt.value = mode;
     modeSelect.append(opt);
   }
@@ -5916,211 +6416,212 @@ function buildAgentTab(panel: HTMLElement): void {
   modeRow.append(modeInfoEl, modeSelect);
   modeGroup.append(modeRow);
   panel.append(modeGroup);
-  addGroup(panel, "OTURUM", [
-    fNumber("Planlayıcı sıklığı", "agent.plannerHz", {
+  appendAgentPresets(panel);
+  addGroup(panel, lx("OTURUM"), [
+    fNumber(lx("Planlayıcı sıklığı"), "agent.plannerHz", {
       level: "advanced",
       min: 0.1,
       max: 10,
       step: 0.1,
       unit: "Hz",
-      help: "Bulut planlayıcı çağrı hızı (tipik 0.5–2 Hz). 60 FPS akıştan bağımsızdır.",
+      help: lx("Bulut planlayıcı çağrı hızı (tipik 0.5–2 Hz). 60 FPS akıştan bağımsızdır."),
     }),
-    fNumber("Azami tur", "agent.maxTurns", {
+    fNumber(lx("Azami tur"), "agent.maxTurns", {
       min: 0,
       max: 1000,
       step: 1,
-      help: "0 = sınırsız. Görev bitene kadar devam eder; bağlam dolunca eski turlar otomatik özetlenir.",
+      help: lx("0 = sınırsız. Görev bitene kadar devam eder; bağlam dolunca eski turlar otomatik özetlenir."),
     }),
-    fNumber("Görev başına azami adım", "agent.maxStepsPerTask", {
+    fNumber(lx("Görev başına azami adım"), "agent.maxStepsPerTask", {
       min: 0,
       max: 5000,
       step: 1,
-      help: "0 = sınırsız. Görev bitene kadar devam eder.",
+      help: lx("0 = sınırsız. Görev bitene kadar devam eder."),
     }),
-    fNumber("Adım zaman aşımı", "agent.stepTimeoutMs", {
+    fNumber(lx("Adım zaman aşımı"), "agent.stepTimeoutMs", {
       level: "advanced",
       min: 1000,
       max: 300000,
       step: 1000,
       unit: "ms",
-      help: "Tek sağlayıcı isteği için üst sınır.",
+      help: lx("Tek sağlayıcı isteği için üst sınır."),
     }),
   ]);
-  addGroup(panel, "DOĞRULAMA", [
-    fToggle("Eylem sonrası doğrula", "agent.verifyAfterAction", {
+  addGroup(panel, lx("DOĞRULAMA"), [
+    fToggle(lx("Eylem sonrası doğrula"), "agent.verifyAfterAction", {
       level: "advanced",
-      help: "Her eylemden sonra taze kare ve durum kontrolü (P1 algı hattıyla etkin).",
+      help: lx("Her eylemden sonra taze kare ve durum kontrolü (P1 algı hattıyla etkin)."),
     }),
-    fToggle("Geri alınamaz eylemleri onaylat", "agent.confirmIrreversible", {
-      help: "Yıkıcı kısayollar ve izin isteyen eylemler her zaman yerel onay ister.",
+    fToggle(lx("Geri alınamaz eylemleri onaylat"), "agent.confirmIrreversible", {
+      help: lx("Yıkıcı kısayollar ve izin isteyen eylemler her zaman yerel onay ister."),
     }),
   ]);
-  addGroup(panel, "FARE DENETİMİ", [
-    fToggle("Fare denetimi", "mouse.enabled", {
-      help: "Skyfall tıklama, sürükleme, kaydırma ve tekerlek eylemlerini gerçek Windows fare girişiyle uygular; yerel güvenlik kapısı ve onay kuralları aynen geçerlidir.",
+  addGroup(panel, lx("FARE DENETİMİ"), [
+    fToggle(lx("Fare denetimi"), "mouse.enabled", {
+      help: lx("Skyfall tıklama, sürükleme, kaydırma ve tekerlek eylemlerini gerçek Windows fare girişiyle uygular; yerel güvenlik kapısı ve onay kuralları aynen geçerlidir."),
     }),
-    fToggle("İnsanlaştırılmış fare (Humanized)", "mouse.humanized", {
-      help: "Fare robot gibi ışınlanmaz: insan bileği gibi hafif kavisli, doğal hızlanıp yavaşlayan, tıklamadan önce kısa bekleyen ve yumuşak kaydıran hareketler yapar.",
+    fToggle(lx("İnsanlaştırılmış fare (Humanized)"), "mouse.humanized", {
+      help: lx("Fare robot gibi ışınlanmaz: insan bileği gibi hafif kavisli, doğal hızlanıp yavaşlayan, tıklamadan önce kısa bekleyen ve yumuşak kaydıran hareketler yapar."),
     }),
-    fSelect("Fare hız profili", "mouse.speedProfile", [
-      { value: "human", label: "İnsan gibi (Önerilen)" },
-      { value: "slow", label: "Sakin / Yavaş (takip etmesi çok kolay)" },
-      { value: "fast", label: "Hızlı / Pro (insandan hızlı)" },
+    fSelect(lx("Fare hız profili"), "mouse.speedProfile", [
+      { value: "human", label: lx("İnsan gibi (Önerilen)") },
+      { value: "slow", label: lx("Sakin / Yavaş (takip etmesi çok kolay)") },
+      { value: "fast", label: lx("Hızlı / Pro (insandan hızlı)") },
     ], {
-      help: "Tek seçimle fare hızını ayarlar; milisaniye değerleriyle uğraşmanıza gerek kalmaz.",
+      help: lx("Tek seçimle fare hızını ayarlar; milisaniye değerleriyle uğraşmanıza gerek kalmaz."),
     }),
-    fToggle("Yumuşak imleç hareketi", "mouse.smoothMove", {
+    fToggle(lx("Yumuşak imleç hareketi"), "mouse.smoothMove", {
       level: "advanced",
-      help: "İmleç hedefe tek sıçramayla değil, kısa yumuşak bir yörüngeyle gider.",
+      help: lx("İmleç hedefe tek sıçramayla değil, kısa yumuşak bir yörüngeyle gider."),
     }),
-    fNumber("Hareket süresi", "mouse.moveDurationMs", {
+    fNumber(lx("Hareket süresi"), "mouse.moveDurationMs", {
       level: "advanced",
       min: 20,
       max: 3000,
       step: 10,
       unit: "ms",
-      help: "Yumuşak imleç hareketinin süresi.",
+      help: lx("Yumuşak imleç hareketinin süresi."),
     }),
-    fToggle("Yavaş fare modu", "mouse.slowMode", {
-      help: "İmleç hedefe daha yavaş ve sakin gider; tıklamadan önce kısa bir oturma beklemesi eklenir. Kalabalık arayüzlerde hedefi takip etmeyi kolaylaştırır.",
+    fToggle(lx("Yavaş fare modu"), "mouse.slowMode", {
+      help: lx("İmleç hedefe daha yavaş ve sakin gider; tıklamadan önce kısa bir oturma beklemesi eklenir. Kalabalık arayüzlerde hedefi takip etmeyi kolaylaştırır."),
     }),
-    fNumber("Yavaşlık çarpanı", "mouse.slowFactor", {
+    fNumber(lx("Yavaşlık çarpanı"), "mouse.slowFactor", {
       level: "advanced",
       min: 1,
       max: 10,
       step: 1,
       unit: "x",
-      help: "Yavaş fare modu açıkken hareket, tıklama aralığı ve tekerlek beklemesi bu kat kadar uzar (ör. 3x: 180 ms → 540 ms).",
+      help: lx("Yavaş fare modu açıkken hareket, tıklama aralığı ve tekerlek beklemesi bu kat kadar uzar (ör. 3x: 180 ms → 540 ms)."),
     }),
-    fToggle("Bitince imleci eski yerine döndür", "mouse.restoreCursor", {
+    fToggle(lx("Bitince imleci eski yerine döndür"), "mouse.restoreCursor", {
       level: "advanced",
-      help: "Eylem başlamadan önceki imleç konumu hatırlanır ve iş bitince geri yüklenir.",
+      help: lx("Eylem başlamadan önceki imleç konumu hatırlanır ve iş bitince geri yüklenir."),
     }),
-    fToggle("Kullanıcı sürüklerse bırak", "mouse.guardUserDrag", {
+    fToggle(lx("Kullanıcı sürüklerse bırak"), "mouse.guardUserDrag", {
       level: "advanced",
-      help: "Skyfall hareket ederken siz fareyi kullanırsanız denetim size geçer ve otomasyon durur.",
+      help: lx("Skyfall hareket ederken siz fareyi kullanırsanız denetim size geçer ve otomasyon durur."),
     }),
-    fNumber("Devralma mesafesi", "mouse.takeoverDistancePx", {
+    fNumber(lx("Devralma mesafesi"), "mouse.takeoverDistancePx", {
       level: "advanced",
       min: 20,
       max: 2000,
       step: 10,
       unit: "px",
-      help: "Gerçek imleç istenen konumdan bu kadar uzaklaşırsa hareket iptal edilir.",
+      help: lx("Gerçek imleç istenen konumdan bu kadar uzaklaşırsa hareket iptal edilir."),
     }),
-    fNumber("Tekerlek beklemesi", "mouse.wheelRestMs", {
+    fNumber(lx("Tekerlek beklemesi"), "mouse.wheelRestMs", {
       level: "advanced",
       min: 0,
       max: 2000,
       step: 10,
       unit: "ms",
-      help: "Tekerlek kaydırmasından sonra arayüzün oturması için beklenen süre.",
+      help: lx("Tekerlek kaydırmasından sonra arayüzün oturması için beklenen süre."),
     }),
-    fToggle("Hassas kaydırma (mikro adım)", "mouse.precisionScroll", {
-      help: "Tekerlek kaydırmasını tek seferde büyük sıçrama yerine yüksek çözünürlüklü mikro adımlara böler; dikey ve yatayda tam gerektiği kadar kaydırır.",
+    fToggle(lx("Hassas kaydırma (mikro adım)"), "mouse.precisionScroll", {
+      help: lx("Tekerlek kaydırmasını tek seferde büyük sıçrama yerine yüksek çözünürlüklü mikro adımlara böler; dikey ve yatayda tam gerektiği kadar kaydırır."),
     }),
-    fNumber("Dikey kaydırma hassasiyeti", "mouse.scrollSensitivity", {
+    fNumber(lx("Dikey kaydırma hassasiyeti"), "mouse.scrollSensitivity", {
       min: 0.2,
       max: 3,
       step: 0.1,
       unit: "x",
-      help: "Yukarı/aşağı tekerlek kaydırma mesafesi çarpanı (1.0x varsayılan; daha az kaydırmak için 0.5x–0.8x yapın).",
+      help: lx("Yukarı/aşağı tekerlek kaydırma mesafesi çarpanı (1.0x varsayılan; daha az kaydırmak için 0.5x–0.8x yapın)."),
     }),
-    fNumber("Yatay kaydırma hassasiyeti", "mouse.horizontalScrollSensitivity", {
+    fNumber(lx("Yatay kaydırma hassasiyeti"), "mouse.horizontalScrollSensitivity", {
       min: 0.2,
       max: 3,
       step: 0.1,
       unit: "x",
-      help: "Sola/sağa yatay kaydırma mesafesi çarpanı (1.0x varsayılan; tablolar ve yan kaydırma için bağımsız ayarlanır).",
+      help: lx("Sola/sağa yatay kaydırma mesafesi çarpanı (1.0x varsayılan; tablolar ve yan kaydırma için bağımsız ayarlanır)."),
     }),
   ]);
   appendCalibrationControls(panel);
-  addGroup(panel, "HAFIZA VE SÜREKLİ OTURUM", [
-    fToggle("Sürekli hafıza", "memory.enabled", {
-      help: "Aynı oturum siz durdurana kadar açık kalır; öğretilen bilgiler, tercihler ve son sohbet bağlamı sonraki görevlere eklenir. Veriler bu bilgisayarda şifreli saklanır.",
+  addGroup(panel, lx("HAFIZA VE SÜREKLİ OTURUM"), [
+    fToggle(lx("Sürekli hafıza"), "memory.enabled", {
+      help: lx("Aynı oturum siz durdurana kadar açık kalır; öğretilen bilgiler, tercihler ve son sohbet bağlamı sonraki görevlere eklenir. Veriler bu bilgisayarda şifreli saklanır."),
     }),
-    fToggle("Oturum geçmişini şifreli sakla", "memory.persistSession", {
+    fToggle(lx("Oturum geçmişini şifreli sakla"), "memory.persistSession", {
       level: "advanced",
-      help: "Kapatılırsa sohbet geçmişi ve öğretilenler yalnızca bu oturumun belleğinde tutulur, diske yazılmaz.",
+      help: lx("Kapatılırsa sohbet geçmişi ve öğretilenler yalnızca bu oturumun belleğinde tutulur, diske yazılmaz."),
     }),
-    fNumber("Bağlama eklenecek son tur", "memory.sessionContextTurns", {
+    fNumber(lx("Bağlama eklenecek son tur"), "memory.sessionContextTurns", {
       level: "advanced",
       min: 1,
       max: 20,
       step: 1,
-      unit: "tur",
-      help: "Her görevde modele bağlam olarak verilecek son sohbet turu sayısı.",
+      unit: lx("tur"),
+      help: lx("Her görevde modele bağlam olarak verilecek son sohbet turu sayısı."),
     }),
-    fNumber("Azami bilgi sayısı", "memory.maxFacts", {
+    fNumber(lx("Azami bilgi sayısı"), "memory.maxFacts", {
       level: "advanced",
       min: 4,
       max: 100,
       step: 1,
-      help: "Hafızada tutulacak en fazla öğretilmiş bilgi.",
+      help: lx("Hafızada tutulacak en fazla öğretilmiş bilgi."),
     }),
-    fNumber("Azami tercih sayısı", "memory.maxPreferences", {
+    fNumber(lx("Azami tercih sayısı"), "memory.maxPreferences", {
       level: "advanced",
       min: 4,
       max: 50,
       step: 1,
-      help: "Hafızada tutulacak en fazla tercih.",
+      help: lx("Hafızada tutulacak en fazla tercih."),
     }),
-    fToggle("Tercihleri otomatik çıkar", "memory.autoExtractPreferences", {
+    fToggle(lx("Tercihleri otomatik çıkar"), "memory.autoExtractPreferences", {
       level: "advanced",
-      help: "Görev metninde açıkça belirttiğiniz tercihler (örn. 'kısa yanıt ver') yerel olarak hafızaya eklenir.",
+      help: lx("Görev metninde açıkça belirttiğiniz tercihler (örn. 'kısa yanıt ver') yerel olarak hafızaya eklenir."),
     }),
   ]);
   addNote(
     panel,
-    "Hafızayı düzenlemek, silmek veya sıfırlamak için oturum başlığındaki 'Hafıza' düğmesini kullanın. Komutla da öğretebilirsiniz: “hatırla: …”, “unut: …”, “güncelle: eski => yeni”, “yeni oturum”. Gizli bilgiye benzeyen metinler hafızaya kaydedilmez.",
+    lx("Hafızayı düzenlemek, silmek veya sıfırlamak için oturum başlığındaki 'Hafıza' düğmesini kullanın. Komutla da öğretebilirsiniz: “hatırla: …”, “unut: …”, “güncelle: eski => yeni”, “yeni oturum”. Gizli bilgiye benzeyen metinler hafızaya kaydedilmez."),
   );
 }
 
 function buildSafetyTab(panel: HTMLElement): void {
   addIntro(
     panel,
-    "Yerel güvenlik politikası model çıktısından önce uygulanır. Kurallar model tarafından değiştirilemez; şifre alanlarına yazma kilitli olarak engellenir.",
+    lx("Yerel güvenlik politikası model çıktısından önce uygulanır. Kurallar model tarafından değiştirilemez; şifre alanlarına yazma kilitli olarak engellenir."),
   );
-  addGroup(panel, "ACİL DURDURMA", [
-    fInfo("Tetikleyici", "Esc ×2 (her uygulamada)"),
-    fNumber("Basış sayısı", "safety.killSwitch.presses", {
+  addGroup(panel, lx("ACİL DURDURMA"), [
+    fInfo(lx("Tetikleyici"), lx("Esc ×2 (her uygulamada)")),
+    fNumber(lx("Basış sayısı"), "safety.killSwitch.presses", {
       level: "advanced",
       min: 1,
       max: 5,
       step: 1,
-      help: "Yardımcının tekrar başlatılmasıyla etkinleşir.",
+      help: lx("Yardımcının tekrar başlatılmasıyla etkinleşir."),
     }),
-    fNumber("Zaman penceresi", "safety.killSwitch.windowMs", {
+    fNumber(lx("Zaman penceresi"), "safety.killSwitch.windowMs", {
       level: "advanced",
       min: 100,
       max: 3000,
       step: 50,
       unit: "ms",
-      help: "Basışlar bu süre içinde yapılmalıdır.",
+      help: lx("Basışlar bu süre içinde yapılmalıdır."),
     }),
-    fToggle("Güvenli alanlarda yazmayı engelle", "safety.blockSecureFields", {
+    fToggle(lx("Güvenli alanlarda yazmayı engelle"), "safety.blockSecureFields", {
       locked: true,
-      help: "Kilitli true: şifre alanlarında type/press/hotkey her zaman reddedilir.",
+      help: lx("Kilitli true: şifre alanlarında type/press/hotkey her zaman reddedilir."),
     }),
-    fNumber("Onay zaman aşımı", "safety.approvalTimeoutMs", {
+    fNumber(lx("Onay zaman aşımı"), "safety.approvalTimeoutMs", {
       level: "advanced",
       min: 1000,
       max: 600000,
       step: 1000,
       unit: "ms",
-      help: "Süre dolunca onay bekleyen eylem reddedilir (varsayılan 60 sn).",
+      help: lx("Süre dolunca onay bekleyen eylem reddedilir (varsayılan 60 sn)."),
     }),
   ]);
 
   const ruleFields: FieldDef[] = ACTION_KINDS.map((kind) => ({
     label: kind,
-    help: `Yerleşik varsayılan: ${DEFAULT_RULES[kind]}`,
+    help: lxT("Yerleşik varsayılan: {{0}}", [DEFAULT_RULES[kind]]),
     type: "select" as const,
     level: "expert" as const,
     options: [
-      { value: "allow", label: "İzin ver" },
-      { value: "ask", label: "Onay iste" },
-      { value: "deny", label: "Engelle" },
+      { value: "allow", label: lx("İzin ver") },
+      { value: "ask", label: lx("Onay iste") },
+      { value: "deny", label: lx("Engelle") },
     ],
     get: () => {
       const override = state ? readPath(state.config, `safety.rules.${kind}`) : undefined;
@@ -6128,26 +6629,26 @@ function buildSafetyTab(panel: HTMLElement): void {
     },
     patch: (value: unknown) => buildPatch(`safety.rules.${kind}`, value),
   }));
-  addGroup(panel, "EYLEM KURALLARI", ruleFields, { level: "expert" });
-  addNote(panel, "Yıkıcı kısayollar (Alt+F4, Ctrl+Alt+Del vb.) politika 'izin ver' dese bile her zaman onay ister.", "expert");
+  addGroup(panel, lx("EYLEM KURALLARI"), ruleFields, { level: "expert" });
+  addNote(panel, lx("Yıkıcı kısayollar (Alt+F4, Ctrl+Alt+Del vb.) politika 'izin ver' dese bile her zaman onay ister."), "expert");
 }
 
 function buildPrivacyTab(panel: HTMLElement): void {
   const lang = activeLang();
   addIntro(panel, t(lang, "privacy.intro"));
-  addGroup(panel, "YEREL MOD", [
-    fToggle("Yalnızca yerel mod", "privacy.localOnly", {
-      help: "Açıkken bulut sağlayıcılara hiçbir istek veya kare gönderilmez. Sağlayıcı izni ve anahtar olsa bile bulut profilleri engellenir; yalnızca loopback (127.0.0.1 / localhost) profilleri çalışır.",
+  addGroup(panel, lx("YEREL MOD"), [
+    fToggle(lx("Yalnızca yerel mod"), "privacy.localOnly", {
+      help: lx("Açıkken bulut sağlayıcılara hiçbir istek veya kare gönderilmez. Sağlayıcı izni ve anahtar olsa bile bulut profilleri engellenir; yalnızca loopback (127.0.0.1 / localhost) profilleri çalışır."),
     }),
   ]);
-  addGroup(panel, "TELEMETRİ (KİLİTLİ)", [
-    fToggle("Telemetri", "privacy.telemetry", {
+  addGroup(panel, lx("TELEMETRİ (KİLİTLİ)"), [
+    fToggle(lx("Telemetri"), "privacy.telemetry", {
       locked: true,
-      help: "Kilitli false: Skyfall hiçbir kullanım verisi toplamaz veya göndermez.",
+      help: lx("Kilitli false: Skyfall hiçbir kullanım verisi toplamaz veya göndermez."),
     }),
-    fToggle("Çökme raporları", "privacy.crashReports", {
+    fToggle(lx("Çökme raporları"), "privacy.crashReports", {
       locked: true,
-      help: "Kilitli false: çökme raporu hiçbir yere gönderilmez.",
+      help: lx("Kilitli false: çökme raporu hiçbir yere gönderilmez."),
     }),
   ]);
 
@@ -6164,43 +6665,43 @@ function buildPrivacyTab(panel: HTMLElement): void {
           buildPatch(`privacy.providerConsent.${provider.id}`, value),
       }))
     : [];
-  addGroup(panel, "SAĞLAYICI İZİNLERİ", consentFields);
+  addGroup(panel, lx("SAĞLAYICI İZİNLERİ"), consentFields);
 
-  addGroup(panel, "PAYLAŞIM", [
-    fToggle("Bulutla kare paylaş", "privacy.shareFramesWithCloud", {
-      help: "Küresel ana anahtar. Kapalıyken hiçbir bulut sağlayıcı kare almaz.",
+  addGroup(panel, lx("PAYLAŞIM"), [
+    fToggle(lx("Bulutla kare paylaş"), "privacy.shareFramesWithCloud", {
+      help: lx("Küresel ana anahtar. Kapalıyken hiçbir bulut sağlayıcı kare almaz."),
     }),
-    fToggle("Bulutla ses paylaş", "privacy.shareAudioWithCloud", { help: "Varsayılan kapalı." }),
-    fToggle("Yazılan metni sakla", "privacy.storeTypedText", {
+    fToggle(lx("Bulutla ses paylaş"), "privacy.shareAudioWithCloud", { help: lx("Varsayılan kapalı.") }),
+    fToggle(lx("Yazılan metni sakla"), "privacy.storeTypedText", {
       level: "advanced",
-      help: "Kapalıyken yazılan metin yalnızca uzunluk olarak kaydedilir.",
+      help: lx("Kapalıyken yazılan metin yalnızca uzunluk olarak kaydedilir."),
     }),
-    fToggle("Ekran görüntülerini sakla", "privacy.storeScreenshots", {
+    fToggle(lx("Ekran görüntülerini sakla"), "privacy.storeScreenshots", {
       level: "advanced",
-      help: "Kapalıyken kareler yalnızca RAM halka tamponunda tutulur.",
+      help: lx("Kapalıyken kareler yalnızca RAM halka tamponunda tutulur."),
     }),
   ]);
-  addGroup(panel, "GÜNLÜKLER", [
-    fSelect("Günlük seviyesi", "privacy.logLevel", [
-      { value: "debug", label: "debug" },
-      { value: "info", label: "info" },
-      { value: "warn", label: "warn" },
-      { value: "error", label: "error" },
+  addGroup(panel, lx("GÜNLÜKLER"), [
+    fSelect(lx("Günlük seviyesi"), "privacy.logLevel", [
+      { value: "debug", label: lx("debug") },
+      { value: "info", label: lx("info") },
+      { value: "warn", label: lx("warn") },
+      { value: "error", label: lx("error") },
     ], { level: "advanced" }),
-    fNumber("Günlük saklama", "privacy.logRetentionDays", {
+    fNumber(lx("Günlük saklama"), "privacy.logRetentionDays", {
       level: "advanced",
       min: 1,
       max: 365,
       step: 1,
-      unit: "gün",
+      unit: lx("gün"),
     }),
-    fNumber("Kare saklama", "privacy.frameRetentionSeconds", {
+    fNumber(lx("Kare saklama"), "privacy.frameRetentionSeconds", {
       level: "expert",
       min: 0,
       max: 3600,
       step: 1,
-      unit: "sn",
-      help: "0 = kareler yalnızca RAM'de.",
+      unit: lx("sn"),
+      help: lx("0 = kareler yalnızca RAM'de."),
     }),
   ]);
 
@@ -6228,23 +6729,23 @@ function buildPrivacyTab(panel: HTMLElement): void {
 }
 
 function buildNetworkTab(panel: HTMLElement): void {
-  addIntro(panel, "Çıkış kısıtları. Varsayılan olarak yalnızca izin listesindeki host'lara bağlantı açılır.");
-  addGroup(panel, "PROXY", [
-    fSelect("Proxy modu", "network.proxyMode", [
-      { value: "system", label: "Sistem proxy'si" },
-      { value: "none", label: "Proxy yok" },
-      { value: "manual", label: "Elle" },
+  addIntro(panel, lx("Çıkış kısıtları. Varsayılan olarak yalnızca izin listesindeki host'lara bağlantı açılır."));
+  addGroup(panel, lx("PROXY"), [
+    fSelect(lx("Proxy modu"), "network.proxyMode", [
+      { value: "system", label: lx("Sistem proxy'si") },
+      { value: "none", label: lx("Proxy yok") },
+      { value: "manual", label: lx("Elle") },
     ], { level: "advanced" }),
-    fText("Proxy URL", "network.proxyUrl", { level: "advanced", placeholder: "http://127.0.0.1:7890" }),
+    fText(lx("Proxy URL"), "network.proxyUrl", { level: "advanced", placeholder: "http://127.0.0.1:7890" }),
   ], { level: "advanced" });
-  addGroup(panel, "ÇIKIŞ İZİN LİSTESİ", [
-    fToggle("Yalnızca izin verilen host'lara çıkış", "network.allowlistOnly", {
+  addGroup(panel, lx("ÇIKIŞ İZİN LİSTESİ"), [
+    fToggle(lx("Yalnızca izin verilen host'lara çıkış"), "network.allowlistOnly", {
       level: "advanced",
-      help: "Kapalıyken bile sağlayıcı izni ve yerel politika geçerlidir.",
+      help: lx("Kapalıyken bile sağlayıcı izni ve yerel politika geçerlidir."),
     }),
-    fLines("İzinli host'lar (satır başına bir tane)", "network.allowedHosts", {
+    fLines(lx("İzinli host'lar (satır başına bir tane)"), "network.allowedHosts", {
       level: "expert",
-      help: "Alt alan adları da eşleşir. Yerel sağlayıcılar için 127.0.0.1 ve localhost satırlarını koruyun.",
+      help: lx("Alt alan adları da eşleşir. Yerel sağlayıcılar için 127.0.0.1 ve localhost satırlarını koruyun."),
       placeholder: "opencode.ai\napi.deepseek.com\n127.0.0.1\nlocalhost",
     }),
   ], { level: "advanced" });
@@ -6255,34 +6756,34 @@ function buildIntegrationsTab(panel: HTMLElement): void {
   const info = state.integrations;
   addIntro(
     panel,
-    "Yerel MCP ve CLI köprüsü kapalı gelir. Açıldığında yalnızca 127.0.0.1 üzerinde dinler; her istek bearer token ister, onay istemleri bu uçlardan yanıtlanamaz; token config.json'a, olaylara veya günlüklere yazılmaz.",
+    lx("Yerel MCP ve CLI köprüsü kapalı gelir. Açıldığında yalnızca 127.0.0.1 üzerinde dinler; her istek bearer token ister, onay istemleri bu uçlardan yanıtlanamaz; token config.json'a, olaylara veya günlüklere yazılmaz."),
   );
-  addGroup(panel, "MCP SUNUCUSU", [
-    fToggle("Yerel MCP köprüsü", "integrations.mcp.enabled", {
+  addGroup(panel, lx("MCP SUNUCUSU"), [
+    fToggle(lx("Yerel MCP köprüsü"), "integrations.mcp.enabled", {
       level: "advanced",
-      help: "Yalnızca 127.0.0.1 üzerinde dinler; varsayılan kapalı.",
+      help: lx("Yalnızca 127.0.0.1 üzerinde dinler; varsayılan kapalı."),
     }),
-    fNumber("Port", "integrations.mcp.port", { level: "expert", min: 1024, max: 65535, step: 1 }),
-    { ...fInfo("Bağlama adresi", "127.0.0.1 (sabit)"), level: "advanced" as const },
+    fNumber(lx("Port"), "integrations.mcp.port", { level: "expert", min: 1024, max: 65535, step: 1 }),
+    { ...fInfo(lx("Bağlama adresi"), lx("127.0.0.1 (sabit)")), level: "advanced" as const },
   ], { level: "advanced" });
-  addGroup(panel, "CLI VE WEBHOOK", [
-    fToggle("CLI köprüsü", "integrations.cli.enabled", {
+  addGroup(panel, lx("CLI VE WEBHOOK"), [
+    fToggle(lx("CLI köprüsü"), "integrations.cli.enabled", {
       level: "advanced",
-      help: "Yerel komut satırı köprüsü (/v1/status, /v1/run, /v1/cancel); varsayılan kapalı.",
+      help: lx("Yerel komut satırı köprüsü (/v1/status, /v1/run, /v1/cancel); varsayılan kapalı."),
     }),
-    fToggle("Giden webhook'lar", "integrations.webhooks.enabled", {
+    fToggle(lx("Giden webhook'lar"), "integrations.webhooks.enabled", {
       level: "advanced",
-      help: "Varsayılan kapalı.",
+      help: lx("Varsayılan kapalı."),
     }),
-    fLines("Webhook uç noktaları", "integrations.webhooks.endpoints", {
+    fLines(lx("Webhook uç noktaları"), "integrations.webhooks.endpoints", {
       level: "expert",
       placeholder: "https://…",
-      help: "Yalnızca webhook'lar etkinse ve izin listesi uygunsa çağrılır.",
+      help: lx("Yalnızca webhook'lar etkinse ve izin listesi uygunsa çağrılır."),
     }),
   ], { level: "advanced" });
 
   const statusGroup = h("section", "settings-group");
-  statusGroup.append(h("div", "settings-group-title", "YEREL KÖPRÜ DURUMU"));
+  statusGroup.append(h("div", "settings-group-title", lx("YEREL KÖPRÜ DURUMU")));
   const appendInfoRow = (label: string, value: string | Node): void => {
     const row = h("div", "field field-wide field-readonly");
     const rowInfo = h("div", "field-info");
@@ -6296,53 +6797,49 @@ function buildIntegrationsTab(panel: HTMLElement): void {
     }
     statusGroup.append(row);
   };
-  if (info.error) appendInfoRow("Durum", badge("HATA", "danger"));
-  else if (info.running) appendInfoRow("Durum", badge("ÇALIŞIYOR", "mint"));
-  else if (info.enabled) appendInfoRow("Durum", badge("BAŞLATILIYOR", "amber"));
-  else appendInfoRow("Durum", badge("KAPALI", "muted"));
-  appendInfoRow("Bağlama", "127.0.0.1 (sabit) · yalnızca loopback");
-  appendInfoRow("MCP uç noktası", info.mcpEnabled ? info.mcpUrl : `${info.mcpUrl} (kapalı)`);
+  if (info.error) appendInfoRow(lx("Durum"), badge(lx("HATA"), "danger"));
+  else if (info.running) appendInfoRow(lx("Durum"), badge(lx("ÇALIŞIYOR"), "mint"));
+  else if (info.enabled) appendInfoRow(lx("Durum"), badge(lx("BAŞLATILIYOR"), "amber"));
+  else appendInfoRow(lx("Durum"), badge(lx("KAPALI"), "muted"));
+  appendInfoRow(lx("Bağlama"), lx("127.0.0.1 (sabit) · yalnızca loopback"));
+  appendInfoRow(lx("MCP uç noktası"), (info.mcpEnabled ? info.mcpUrl : lxT("{{0}} (kapalı)", [info.mcpUrl])));
   appendInfoRow(
-    "CLI adresi",
-    info.cliEnabled ? info.cliBaseUrl : `${info.cliBaseUrl} (kapalı)`,
+    lx("CLI adresi"),
+    (info.cliEnabled ? info.cliBaseUrl : lxT("{{0}} (kapalı)", [info.cliBaseUrl])),
   );
   appendInfoRow(
-    "Bearer token",
-    !info.tokenAvailable
-      ? "henüz oluşturulmadı"
-      : info.tokenStored === "vault"
-        ? "şifreli kasada (vault.bin)"
-        : "yalnızca bu oturumda (kasa yok veya erişilemez)",
+    lx("Bearer token"),
+    (!info.tokenAvailable ? lx("henüz oluşturulmadı") : (info.tokenStored === "vault" ? lx("şifreli kasada (vault.bin)") : lx("yalnızca bu oturumda (kasa yok veya erişilemez)"))),
   );
   if (info.error) {
-    statusGroup.append(h("p", "tab-note cap-note integration-error", `Köprü hatası: ${info.error}`));
+    statusGroup.append(h("p", "tab-note cap-note integration-error", lxT("Köprü hatası: {{0}}", [info.error])));
   }
   statusGroup.append(
     h(
       "p",
       "tab-note cap-note",
-      "Köprüyü açtığınızda 32 rastgele baytlık bearer token üretilir; kasa kullanılabiliyorsa DPAPI ile şifrelenmiş vault.bin içinde saklanır. Token'ı yalnızca güvendiğiniz yerel istemcilere verin.",
+      lx("Köprüyü açtığınızda 32 rastgele baytlık bearer token üretilir; kasa kullanılabiliyorsa DPAPI ile şifrelenmiş vault.bin içinde saklanır. Token'ı yalnızca güvendiğiniz yerel istemcilere verin."),
     ),
   );
   if (canShowLevel("advanced")) panel.append(statusGroup);
 
   const tokenGroup = h("section", "settings-group");
-  tokenGroup.append(h("div", "settings-group-title", "BEARER TOKEN · İSTEMCİ BAĞLANTISI"));
+  tokenGroup.append(h("div", "settings-group-title", lx("BEARER TOKEN · İSTEMCİ BAĞLANTISI")));
   const tokenRow = h("div", "field field-wide");
   const tokenInfo = h("div", "field-info");
   tokenInfo.append(
-    h("span", "field-label", "Entegrasyon token'ı"),
+    h("span", "field-label", lx("Entegrasyon token'ı")),
     h(
       "span",
       "field-help",
-      "Token yalnızca buradaki düğmelerle açığa çıkar; sekmeden ayrılınca veya ayarlar kapanınca arayüzden silinir. CLI için SKYFALL_TOKEN ortam değişkenine kopyalayın.",
+      lx("Token yalnızca buradaki düğmelerle açığa çıkar; sekmeden ayrılınca veya ayarlar kapanınca arayüzden silinir. CLI için SKYFALL_TOKEN ortam değişkenine kopyalayın."),
     ),
   );
   const tokenControls = h("div", "key-row integration-token-row");
   const revealButton = h(
     "button",
     "btn btn-sm",
-    integrationTokenReveal ? "Token'ı gizle" : "Token'ı göster",
+    (integrationTokenReveal ? lx("Token'ı gizle") : lx("Token'ı göster")),
   );
   revealButton.type = "button";
   revealButton.id = "integration-reveal-token";
@@ -6356,23 +6853,23 @@ function buildIntegrationsTab(panel: HTMLElement): void {
       void revealIntegrationToken();
     }
   });
-  const copyButton = h("button", "btn btn-sm", "Kopyala");
+  const copyButton = h("button", "btn btn-sm", lx("Kopyala"));
   copyButton.type = "button";
   copyButton.id = "integration-copy-token";
   copyButton.disabled = !info.tokenAvailable || integrationBusy;
   copyButton.addEventListener("click", () => {
     void copyIntegrationToken();
   });
-  const rotateButton = h("button", "btn btn-ghost btn-sm", "Token'ı yenile");
+  const rotateButton = h("button", "btn btn-ghost btn-sm", lx("Token'ı yenile"));
   rotateButton.type = "button";
   rotateButton.id = "integration-rotate-token";
   rotateButton.disabled = !info.enabled || integrationBusy;
   rotateButton.addEventListener("click", () => {
     if (!state?.integrations.enabled || integrationBusy) return;
     openConfirm(
-      "Entegrasyon token'ı yenilensin mi?",
-      "Mevcut bearer token hemen geçersiz olur; bağlı MCP/CLI istemcilerinin yeni token ile güncellenmesi gerekir. Yeni token yalnızca kasa/oturum belleğinde tutulur ve burada bir kez açığa çıkarılabilir.",
-      "Yenile",
+      lx("Entegrasyon token'ı yenilensin mi?"),
+      lx("Mevcut bearer token hemen geçersiz olur; bağlı MCP/CLI istemcilerinin yeni token ile güncellenmesi gerekir. Yeni token yalnızca kasa/oturum belleğinde tutulur ve burada bir kez açığa çıkarılabilir."),
+      lx("Yenile"),
       () => {
         void rotateIntegrationTokenNow();
       },
@@ -6387,7 +6884,7 @@ function buildIntegrationsTab(panel: HTMLElement): void {
     tokenOutput.spellcheck = false;
     tokenOutput.autocomplete = "off";
     tokenOutput.id = "integration-token-value";
-    tokenOutput.setAttribute("aria-label", "Entegrasyon bearer token");
+    tokenOutput.setAttribute("aria-label", lx("Entegrasyon bearer token"));
     tokenOutput.value = integrationTokenReveal;
     tokenRow.append(tokenOutput);
   }
@@ -6414,7 +6911,7 @@ async function revealIntegrationToken(): Promise<void> {
     const result = await skyfall.getIntegrationToken();
     if (!result.ok) {
       integrationNotice = {
-        text: result.errors[0] ?? "Entegrasyon token'ı alınamadı.",
+        text: (result.errors[0] ?? lx("Entegrasyon token'ı alınamadı.")),
         tone: "error",
       };
       return;
@@ -6423,7 +6920,7 @@ async function revealIntegrationToken(): Promise<void> {
     applyState(result.state);
   } catch (error) {
     integrationNotice = {
-      text: error instanceof Error ? error.message : "Entegrasyon token'ı alınamadı.",
+      text: (error instanceof Error ? error.message : lx("Entegrasyon token'ı alınamadı.")),
       tone: "error",
     };
   } finally {
@@ -6441,7 +6938,7 @@ async function copyIntegrationToken(): Promise<void> {
       const result = await skyfall.getIntegrationToken();
       if (!result.ok) {
         integrationNotice = {
-          text: result.errors[0] ?? "Entegrasyon token'ı alınamadı.",
+          text: (result.errors[0] ?? lx("Entegrasyon token'ı alınamadı.")),
           tone: "error",
         };
         return;
@@ -6452,11 +6949,11 @@ async function copyIntegrationToken(): Promise<void> {
     }
     const copied = await skyfall.copyText(token);
     integrationNotice = copied
-      ? { text: "Token panoya kopyalandı.", tone: "ok" }
-      : { text: "Token panoya kopyalanamadı.", tone: "error" };
+      ? { text: lx("Token panoya kopyalandı."), tone: "ok" }
+      : { text: lx("Token panoya kopyalanamadı."), tone: "error" };
   } catch (error) {
     integrationNotice = {
-      text: error instanceof Error ? error.message : "Token panoya kopyalanamadı.",
+      text: (error instanceof Error ? error.message : lx("Token panoya kopyalanamadı.")),
       tone: "error",
     };
   } finally {
@@ -6473,17 +6970,17 @@ async function rotateIntegrationTokenNow(): Promise<void> {
     const result = await skyfall.rotateIntegrationToken();
     if (!result.ok) {
       integrationNotice = {
-        text: result.errors[0] ?? "Entegrasyon token'ı yenilenemedi.",
+        text: (result.errors[0] ?? lx("Entegrasyon token'ı yenilenemedi.")),
         tone: "error",
       };
       return;
     }
     integrationTokenReveal = result.token;
-    integrationNotice = { text: "Token yenilendi; eski token artık geçersiz.", tone: "ok" };
+    integrationNotice = { text: lx("Token yenilendi; eski token artık geçersiz."), tone: "ok" };
     applyState(result.state);
   } catch (error) {
     integrationNotice = {
-      text: error instanceof Error ? error.message : "Entegrasyon token'ı yenilenemedi.",
+      text: (error instanceof Error ? error.message : lx("Entegrasyon token'ı yenilenemedi.")),
       tone: "error",
     };
   } finally {
@@ -6509,7 +7006,7 @@ async function applyOnboardingPatch(patch: unknown, okMessage?: string): Promise
   const result = await skyfall.updateConfig(patch);
   if (!result.ok) {
     onboardingNotice = {
-      text: result.errors[0] ?? "Ayar kaydedilemedi.",
+      text: (result.errors[0] ?? lx("Ayar kaydedilemedi.")),
       tone: "error",
     };
     renderOnboarding(true);
@@ -6592,7 +7089,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       statRow([
         [t(lang, "onboarding.stat.local_val"), t(lang, "onboarding.stat.local_label")],
         ["0", t(lang, "onboarding.stat.telemetry_label")],
-        ["RAM", t(lang, "onboarding.stat.frames_label")],
+        [lx("RAM"), t(lang, "onboarding.stat.frames_label")],
       ]),
       onboardingBullets([
         t(lang, "onboarding.bullet.ram"),
@@ -6717,7 +7214,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       h(
         "span",
         "provider-model mono",
-        active.baseUrl || (active.transport === "gateway" ? "OpenCode gateway" : t(lang, "onboarding.provider.no_baseurl")),
+        (active.baseUrl || ((active.transport === "gateway" ? lx("OpenCode gateway") : t(lang, "onboarding.provider.no_baseurl")))),
       ),
       h(
         "span",
@@ -6925,7 +7422,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
         t(lang, "onboarding.safety.secure_label"),
         t(lang, "onboarding.safety.secure_val"),
       ),
-      onboardingReadonlyRow(t(lang, "onboarding.safety.mode_label"), MODE_INFO[cfg.agent.mode].label),
+      onboardingReadonlyRow(t(lang, "onboarding.safety.mode_label"), modeLabel(cfg.agent.mode)),
       onboardingBullets([
         t(lang, "onboarding.safety.b1"),
         t(lang, "onboarding.safety.b2"),
@@ -7024,14 +7521,14 @@ async function saveOnboardingKey(providerId: string, input: HTMLInputElement): P
   const savedProvider = result.state.providers.find((provider) => provider.id === providerId);
   const hint = providerBlockerHint(savedProvider?.blockers ?? []);
   if (!result.state.vault.persistent) {
-    onboardingNotice = { text: "Kasa kullanılamıyor; anahtar yalnızca bu oturumda tutuluyor.", tone: "error" };
+    onboardingNotice = { text: lx("Kasa kullanılamıyor; anahtar yalnızca bu oturumda tutuluyor."), tone: "error" };
   } else if (hint) {
     onboardingNotice = {
-      text: `API anahtarı DPAPI kasasına kaydedildi.${hint}`,
+      text: lxT("API anahtarı DPAPI kasasına kaydedildi.{{0}}", [hint]),
       tone: "error",
     };
   } else {
-    onboardingNotice = { text: "API anahtarı DPAPI kasasına kaydedildi.", tone: "ok" };
+    onboardingNotice = { text: lx("API anahtarı DPAPI kasasına kaydedildi."), tone: "ok" };
   }
   renderOnboarding(true);
   return true;
@@ -7041,14 +7538,14 @@ async function clearOnboardingKey(providerId: string): Promise<void> {
   const result = await skyfall.clearApiKey(providerId);
   if (!result.ok) {
     onboardingNotice = {
-      text: result.errors[0] ?? "API anahtarı silinemedi.",
+      text: (result.errors[0] ?? lx("API anahtarı silinemedi.")),
       tone: "error",
     };
     renderOnboarding(true);
     return;
   }
   applyState(result.state);
-  onboardingNotice = { text: "API anahtarı silindi.", tone: "ok" };
+  onboardingNotice = { text: lx("API anahtarı silindi."), tone: "ok" };
   renderOnboarding(true);
 }
 
@@ -7170,52 +7667,52 @@ function renderOnboarding(force: boolean): void {
 }
 
 function buildPerformanceTab(panel: HTMLElement): void {
-  addIntro(panel, "Yerel yakalama ve algı iş parçacığı önceliği. 60 FPS hedefi için 16 ms kare bütçesi korunur.");
-  addGroup(panel, "İŞ PARÇACIKLARI", [
-    fSelect("Yakalama önceliği", "performance.capturePriority", [
-      { value: "normal", label: "Normal" },
-      { value: "high", label: "Yüksek" },
+  addIntro(panel, lx("Yerel yakalama ve algı iş parçacığı önceliği. 60 FPS hedefi için 16 ms kare bütçesi korunur."));
+  addGroup(panel, lx("İŞ PARÇACIKLARI"), [
+    fSelect(lx("Yakalama önceliği"), "performance.capturePriority", [
+      { value: "normal", label: lx("Normal") },
+      { value: "high", label: lx("Yüksek") },
     ], { level: "advanced" }),
-    fToggle("GPU kullan", "performance.useGpu", {
+    fToggle(lx("GPU kullan"), "performance.useGpu", {
       level: "advanced",
-      help: "DXGI Desktop Duplication donanım yolunu tercih eder.",
+      help: lx("DXGI Desktop Duplication donanım yolunu tercih eder."),
     }),
-    fNumber("Bütçe uyarı eşiği", "performance.budgetWarningMs", {
+    fNumber(lx("Bütçe uyarı eşiği"), "performance.budgetWarningMs", {
       level: "expert",
       min: 1,
       max: 1000,
       step: 1,
       unit: "ms",
-      help: "Aşıldığında geliştirici katmanında uyarı üretilir.",
+      help: lx("Aşıldığında geliştirici katmanında uyarı üretilir."),
     }),
   ], { level: "advanced" });
 }
 
 function buildDeveloperTab(panel: HTMLElement): void {
-  addIntro(panel, "Geliştirici ve tanılama seçenekleri. Replay bellek içi halka tamponu kullanır; kareler diske yazılmaz.");
-  addGroup(panel, "TANILAMA", [
-    fToggle("Geliştirici modu", "developer.devMode", {
+  addIntro(panel, lx("Geliştirici ve tanılama seçenekleri. Replay bellek içi halka tamponu kullanır; kareler diske yazılmaz."));
+  addGroup(panel, lx("TANILAMA"), [
+    fToggle(lx("Geliştirici modu"), "developer.devMode", {
       level: "expert",
-      help: "Ayrıntılı günlük ve DevTools erişimi (paketlenmiş sürümde sınırlı).",
+      help: lx("Ayrıntılı günlük ve DevTools erişimi (paketlenmiş sürümde sınırlı)."),
     }),
-    fToggle("Durum katmanı gösterimi", "developer.showOverlay", {
+    fToggle(lx("Durum katmanı gösterimi"), "developer.showOverlay", {
       level: "expert",
-      help: "Hedef kutuları ve kare süresi katmanı (P1 algı hattıyla).",
+      help: lx("Hedef kutuları ve kare süresi katmanı (P1 algı hattıyla)."),
     }),
-    fToggle("Halka tampon tekrar oynatma", "developer.replay.enabled", {
+    fToggle(lx("Halka tampon tekrar oynatma"), "developer.replay.enabled", {
       level: "expert",
-      help: "Yalnızca RAM'de son kareleri tutar (P1).",
+      help: lx("Yalnızca RAM'de son kareleri tutar (P1)."),
     }),
-    fNumber("Azami tekrar süresi", "developer.replay.maxSeconds", {
+    fNumber(lx("Azami tekrar süresi"), "developer.replay.maxSeconds", {
       level: "expert",
       min: 1,
       max: 300,
       step: 1,
-      unit: "sn",
+      unit: lx("sn"),
     }),
-    fToggle("Açılışta yakalama ölçümü", "developer.benchOnStart", {
+    fToggle(lx("Açılışta yakalama ölçümü"), "developer.benchOnStart", {
       level: "expert",
-      help: "Yardımcı açılır açılmaz kısa FPS ölçümü çalıştırır.",
+      help: lx("Yardımcı açılır açılmaz kısa FPS ölçümü çalıştırır."),
     }),
   ], { level: "expert" });
 }
@@ -7388,53 +7885,53 @@ function paletteIconForAction(action: string): PaletteIconName {
 function paletteActionTitle(action: string): string {
   switch (action) {
     case "look":
-      return "Ekrana bakar";
+      return lx("Ekrana bakar");
     case "move":
-      return "İmleci taşır";
+      return lx("İmleci taşır");
     case "click":
-      return "Tıklar";
+      return lx("Tıklar");
     case "double_click":
-      return "Çift tıklar";
+      return lx("Çift tıklar");
     case "right_click":
-      return "Sağ tıklar";
+      return lx("Sağ tıklar");
     case "middle_click":
-      return "Orta tıklar";
+      return lx("Orta tıklar");
     case "drag":
-      return "Sürükler";
+      return lx("Sürükler");
     case "stroke":
-      return "Serbest çizer";
+      return lx("Serbest çizer");
     case "scroll":
-      return "Kaydırır";
+      return lx("Kaydırır");
     case "type":
       return "Yazar";
     case "press":
-      return "Tuşa basar";
+      return lx("Tuşa basar");
     case "hotkey":
-      return "Kısayol kullanır";
+      return lx("Kısayol kullanır");
     case "wait":
       return "Bekler";
     case "focus_window":
-      return "Pencereye odaklanır";
+      return lx("Pencereye odaklanır");
     case "window":
-      return "Pencereyi yönetir";
+      return lx("Pencereyi yönetir");
     case "launch_app":
-      return "Uygulama açar";
+      return lx("Uygulama açar");
     case "open":
-      return "Açar";
+      return lx("Açar");
     case "clipboard_read":
-      return "Panoyu okur";
+      return lx("Panoyu okur");
     case "clipboard_write":
-      return "Panoya yazar";
+      return lx("Panoya yazar");
     case "invoke":
-      return "Öğeye tıklar";
+      return lx("Öğeye tıklar");
     case "set_value":
-      return "Değer yazar";
+      return lx("Değer yazar");
     case "list_windows":
-      return "Pencereleri listeler";
+      return lx("Pencereleri listeler");
     case "say":
-      return "Konuşur";
+      return lx("Konuşur");
     case "done":
-      return "Görevi bitirir";
+      return lx("Görevi bitirir");
     default:
       return action;
   }
@@ -7468,9 +7965,9 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
   const runItem: PaletteItem | null = busy
     ? {
         icon: "stop",
-        title: "Çalışmayı durdur",
-        subtitle: raw || current || "Çalışan görev iptal edilir",
-        side: "DURDUR",
+        title: lx("Çalışmayı durdur"),
+        subtitle: ((raw || current) || lx("Çalışan görev iptal edilir")),
+        side: lx("DURDUR"),
         sideTone: "danger",
         run: () => {
           void skyfall.cancel().finally(() => closePalette());
@@ -7479,11 +7976,11 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     : raw
       ? {
           icon: "run",
-          title: "Görevi çalıştır",
+          title: lx("Görevi çalıştır"),
           subtitle: raw.length > 110 ? `${raw.slice(0, 107)}…` : raw,
           ...(state
             ? {
-                side: MODE_INFO[state.config.agent.mode].label.toLocaleUpperCase("tr"),
+                side: modeLabel(state.config.agent.mode).toLocaleUpperCase(uiLocale(activeLang())),
                 sideTone: "info" as const,
               }
             : {}),
@@ -7494,9 +7991,9 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
   const actions: PaletteItem[] = [
     {
       icon: "settings",
-      title: "Ayarları aç",
-      subtitle: "Sağlayıcı, model, güvenlik ve gizlilik panelleri",
-      section: "EYLEMLER",
+      title: lx("Ayarları aç"),
+      subtitle: lx("Sağlayıcı, model, güvenlik ve gizlilik panelleri"),
+      section: lx("EYLEMLER"),
       run: () => {
         closePalette();
         openSettings();
@@ -7504,9 +8001,9 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     },
     {
       icon: "globe",
-      title: "Sağlayıcı ve model seç",
-      subtitle: "OpenCode kataloğu · görüntü ve metin/OCR modelleri",
-      section: "EYLEMLER",
+      title: lx("Sağlayıcı ve model seç"),
+      subtitle: lx("OpenCode kataloğu · görüntü ve metin/OCR modelleri"),
+      section: lx("EYLEMLER"),
       run: () => {
         closePalette();
         openSettings("provider");
@@ -7514,9 +8011,9 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     },
     {
       icon: "status",
-      title: "Durum panosunu aç",
-      subtitle: "Sağlayıcı, yakalama, güvenlik ve ses özeti",
-      section: "EYLEMLER",
+      title: lx("Durum panosunu aç"),
+      subtitle: lx("Sağlayıcı, yakalama, güvenlik ve ses özeti"),
+      section: lx("EYLEMLER"),
       run: () => {
         closePalette();
         openStatusSheet();
@@ -7524,9 +8021,9 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     },
     {
       icon: "mic",
-      title: state?.voice.listening ? "Mikrofonu durdur" : "Sesli komut başlat",
-      subtitle: "Push-to-talk ve ses girişi",
-      section: "EYLEMLER",
+      title: (state?.voice.listening ? lx("Mikrofonu durdur") : lx("Sesli komut başlat")),
+      subtitle: lx("Push-to-talk ve ses girişi"),
+      section: lx("EYLEMLER"),
       run: () => {
         closePalette();
         micButton.click();
@@ -7536,9 +8033,9 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
   if (state && !state.killSwitch.armed) {
     actions.push({
       icon: "shield",
-      title: "Acil durdurmayı yeniden kur",
-      subtitle: `Esc ×${state.config.safety.killSwitch.presses} kemerini tekrar etkinleştir`,
-      section: "EYLEMLER",
+      title: lx("Acil durdurmayı yeniden kur"),
+      subtitle: lxT("Esc ×{{0}} kemerini tekrar etkinleştir", [state.config.safety.killSwitch.presses]),
+      section: lx("EYLEMLER"),
       run: () => {
         closePalette();
         rearmButton.click();
@@ -7550,16 +8047,16 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     const active = state?.config.agent.mode === mode;
     const item: PaletteItem = {
       icon: mode === "live" ? "cursor" : mode === "dry_run" || mode === "guide" ? "eye" : "shield",
-      title: `Mod: ${MODE_INFO[mode].label}`,
-      subtitle: MODE_INFO[mode].desc,
-      section: "MODLAR",
+      title: lxT("Mod: {{0}}", [modeLabel(mode)]),
+      subtitle: modeDescription(mode),
+      section: lx("MODLAR"),
       run: () => {
         closePalette();
         requestMode(mode);
       },
     };
     if (active) {
-      item.side = "ETKİN";
+      item.side = lx("ETKİN");
       item.sideTone = "info";
     }
     return item;
@@ -7571,16 +8068,16 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
         const isCurrent = activeProvPalette.reasoningEffort === effort;
         const item: PaletteItem = {
           icon: "eye",
-          title: `Thinking: ${reasoningLabel(activeLang(), effort)}`,
+          title: lxT("Thinking: {{0}}", [reasoningLabel(activeLang(), effort)]),
           subtitle: `${activeProvPalette.name} · ${activeProvPalette.model}`,
-          section: "THINKING",
+          section: lx("THINKING"),
           run: () => {
             closePalette();
             void saveReasoningEffort(activeProvPalette.id, effort);
           },
         };
         if (isCurrent) {
-          item.side = "ETKİN";
+          item.side = lx("ETKİN");
           item.sideTone = "info";
         }
         return item;
@@ -7591,7 +8088,7 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     icon: action.icon,
     title: action.title,
     subtitle: action.detail || "—",
-    section: "SON ADIMLAR",
+    section: lx("SON ADIMLAR"),
   }));
 
   const items: PaletteItem[] = [];
@@ -7705,9 +8202,7 @@ function renderPalette(): void {
       h(
         "p",
         "palette-empty",
-        filtering
-          ? "Eşleşen komut yok. Yazdığın metni görev olarak çalıştırmak için listedeki “Görevi çalıştır” satırını seç."
-          : "Henüz komut yok. Yukarıdaki alana bir görev yaz veya listeden bir eylem seç.",
+        (filtering ? lx("Eşleşen komut yok. Yazdığın metni görev olarak çalıştırmak için listedeki “Görevi çalıştır” satırını seç.") : lx("Henüz komut yok. Yukarıdaki alana bir görev yaz veya listeden bir eylem seç.")),
       ),
     );
   }
@@ -7716,8 +8211,8 @@ function renderPalette(): void {
   paletteRunButton.replaceChildren(svgIcon(busy ? "stop" : "run"));
   paletteRunButton.classList.toggle("is-stop", busy);
   paletteRunButton.disabled = !canRun;
-  paletteRunButton.title = busy ? "Çalışmayı durdur" : "Komutu çalıştır";
-  paletteRunButton.setAttribute("aria-label", busy ? "Çalışmayı durdur" : "Komutu çalıştır");
+  paletteRunButton.title = (busy ? lx("Çalışmayı durdur") : lx("Komutu çalıştır"));
+  paletteRunButton.setAttribute("aria-label", (busy ? lx("Çalışmayı durdur") : lx("Komutu çalıştır")));
   syncPaletteSelection();
 }
 
@@ -7848,7 +8343,7 @@ function wireEvents(): void {
   pinButton.addEventListener("click", () => {
     alwaysOnTop = !alwaysOnTop;
     pinButton.setAttribute("aria-pressed", String(alwaysOnTop));
-    pinButton.title = alwaysOnTop ? "Her zaman üstte: açık" : "Her zaman üstte";
+    pinButton.title = (alwaysOnTop ? lx("Her zaman üstte: açık") : lx("Her zaman üstte"));
     void skyfall.setAlwaysOnTop(alwaysOnTop);
   });
   panelButton.addEventListener("click", () => {
@@ -7860,18 +8355,16 @@ function wireEvents(): void {
         if (result.ok) {
           applyState(result.state);
           setSaveStatus(
-            result.state.config.general.floatingPanel
-              ? "Yüzen panel açık."
-              : "Yüzen panel gizlendi.",
+            (result.state.config.general.floatingPanel ? lx("Yüzen panel açık.") : lx("Yüzen panel gizlendi.")),
             "ok",
           );
         } else {
-          setSaveStatus(result.errors[0] ?? "Panel durumu kaydedilemedi.", "error");
+          setSaveStatus((result.errors[0] ?? lx("Panel durumu kaydedilemedi.")), "error");
         }
       })
       .catch((error: unknown) => {
         setSaveStatus(
-          error instanceof Error ? error.message : "Panel durumu değiştirilemedi.",
+          (error instanceof Error ? error.message : lx("Panel durumu değiştirilemedi.")),
           "error",
         );
       });
@@ -7896,13 +8389,13 @@ function wireEvents(): void {
         .then((result) => {
           if (!result.ok) {
             showComposerError(result.message);
-            appendActivity("warn", "Mikrofon değiştirilemedi.", `${result.code}: ${result.message}`);
+            appendActivity("warn", lx("Mikrofon değiştirilemedi."), `${result.code}: ${result.message}`);
           }
         })
         .catch((error: unknown) => {
           appendActivity(
             "warn",
-            "Mikrofon değiştirilemedi.",
+            lx("Mikrofon değiştirilemedi."),
             error instanceof Error ? error.message : String(error),
           );
         });
@@ -7918,13 +8411,13 @@ function wireEvents(): void {
       .then((result) => {
         if (!result.ok) {
           showComposerError(result.message);
-          appendActivity("warn", "Sesli komut başlatılamadı.", `${result.code}: ${result.message}`);
+          appendActivity("warn", lx("Sesli komut başlatılamadı."), `${result.code}: ${result.message}`);
         }
       })
       .catch((error: unknown) => {
         appendActivity(
           "warn",
-          "Sesli komut başlatılamadı.",
+          lx("Sesli komut başlatılamadı."),
           error instanceof Error ? error.message : String(error),
         );
       });
@@ -7981,16 +8474,16 @@ function wireEvents(): void {
         rearmButton.disabled = false;
         if (result.ok) {
           applyState(result.state);
-          appendActivity("success", "Acil durdurma yeniden kuruldu.", "Esc ×2 tekrar etkin.");
+          appendActivity("success", lx("Acil durdurma yeniden kuruldu."), lx("Esc ×2 tekrar etkin."));
         } else {
-          appendActivity("danger", "Yardımcı yeniden kurulamadı.", result.errors.join(" · "));
+          appendActivity("danger", lx("Yardımcı yeniden kurulamadı."), result.errors.join(" · "));
         }
       })
       .catch((error: unknown) => {
         rearmButton.disabled = false;
         appendActivity(
           "danger",
-          "Yardımcı yeniden kurulamadı.",
+          lx("Yardımcı yeniden kurulamadı."),
           error instanceof Error ? error.message : String(error),
         );
       });
@@ -8112,6 +8605,6 @@ async function init(): Promise<void> {
 }
 
 void init().catch((error: unknown) => {
-  console.error("Skyfall arayüzü başlatılamadı:", error);
-  appendActivity("danger", "Arayüz başlatılamadı.", error instanceof Error ? error.message : String(error));
+  console.error(lx("Skyfall arayüzü başlatılamadı:"), error);
+  appendActivity("danger", lx("Arayüz başlatılamadı."), error instanceof Error ? error.message : String(error));
 });

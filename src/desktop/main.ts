@@ -1,4 +1,4 @@
-import {
+﻿import {
   app,
   BrowserWindow,
   clipboard,
@@ -315,7 +315,7 @@ function applyVoiceHotkey(state: HostState): void {
   const rawHotkey = voice.hotkey.trim();
   if (rawHotkey.length > 0) {
     desired = validateAccelerator(rawHotkey);
-    if (!desired) error = "Geçersiz kısayol biçimi (örn. Ctrl+Shift+Space).";
+    if (!desired) error = "GeÃ§ersiz kÄ±sayol biÃ§imi (Ã¶rn. Ctrl+Shift+Space).";
   }
   if (registeredVoiceHotkey !== null && registeredVoiceHotkey !== desired) {
     try {
@@ -331,9 +331,9 @@ function applyVoiceHotkey(state: HostState): void {
         summonSkyfallFromHotkey();
       });
       if (registered) registeredVoiceHotkey = desired;
-      else error = "Kısayol kaydedilemedi; başka bir uygulama kullanıyor olabilir.";
+      else error = "KÄ±sayol kaydedilemedi; baÅŸka bir uygulama kullanÄ±yor olabilir.";
     } catch {
-      error = "Kısayol kaydedilemedi; geçersiz veya kullanımda.";
+      error = "KÄ±sayol kaydedilemedi; geÃ§ersiz veya kullanÄ±mda.";
     }
   }
   const registered = registeredVoiceHotkey !== null;
@@ -1318,7 +1318,7 @@ function registerIpc(): void {
     if (!host || !mainWindow) return { ok: false, errors: ["Host not ready."] };
     try {
       const picked = await dialog.showSaveDialog(mainWindow, {
-        title: "Skyfall yapılandırmasını dışa aktar",
+        title: "Skyfall yapÄ±landÄ±rmasÄ±nÄ± dÄ±ÅŸa aktar",
         defaultPath: "skyfall-config.json",
         filters: [{ name: "JSON", extensions: ["json"] }],
         properties: ["createDirectory", "showOverwriteConfirmation"],
@@ -1338,7 +1338,7 @@ function registerIpc(): void {
     if (!host || !mainWindow) return { ok: false, errors: ["Host not ready."] };
     try {
       const picked = await dialog.showOpenDialog(mainWindow, {
-        title: "Skyfall yapılandırmasını içe aktar",
+        title: "Skyfall yapÄ±landÄ±rmasÄ±nÄ± iÃ§e aktar",
         properties: ["openFile"],
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
@@ -1464,7 +1464,7 @@ function computeMainViewportAndHwnd(win: BrowserWindow): {
     return {
       ok: false,
       code: "not_primary_display",
-      message: "Kalibrasyon için ana pencereyi birincil ekrana getirin.",
+      message: "Kalibrasyon iÃ§in ana pencereyi birincil ekrana getirin.",
     };
   }
   const scale = display.scaleFactor > 0 ? display.scaleFactor : 1;
@@ -1504,7 +1504,7 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
   try {
     await sleep(550);
     const win = mainWindow;
-    if (!win || win.isDestroyed()) throw new Error("Ana pencere hazır değil.");
+    if (!win || win.isDestroyed()) throw new Error("Ana pencere hazÄ±r deÄŸil.");
     if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
@@ -1514,7 +1514,7 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
         const ob = document.getElementById("onboarding-overlay");
         if (ob) ob.hidden = true;
         if (typeof window.__skyfallRunCalibrationSuite !== "function") {
-          throw new Error("__skyfallRunCalibrationSuite tanımlı değil");
+          throw new Error("__skyfallRunCalibrationSuite tanÄ±mlÄ± deÄŸil");
         }
         return window.__skyfallRunCalibrationSuite("full");
       })()`,
@@ -1547,7 +1547,7 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
 
   ipcMain.handle("skyfall:calibration-lock", async (event, active: unknown) => {
     assertSender(event);
-    if (!host) return { ok: false, locked: false, message: "Host hazır değil." };
+    if (!host) return { ok: false, locked: false, message: "Host hazÄ±r deÄŸil." };
     const want = active === true;
     if (want) {
       calibrationActive = true;
@@ -1567,9 +1567,9 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
   ipcMain.handle("skyfall:calibration-probe", async (event, request: unknown) => {
     assertSender(event);
     const failure = (code: string, message: string) => ({ ok: false as const, code, message });
-    if (!host) return failure("host_not_ready", "Host hazır değil.");
+    if (!host) return failure("host_not_ready", "Host hazÄ±r deÄŸil.");
     const win = mainWindow;
-    if (!win || win.isDestroyed()) return failure("window_missing", "Ana pencere bulunamadı.");
+    if (!win || win.isDestroyed()) return failure("window_missing", "Ana pencere bulunamadÄ±.");
     const op =
       request && typeof request === "object" && typeof (request as { op?: unknown }).op === "string"
         ? (request as { op: string }).op
@@ -1580,7 +1580,7 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
         await new Promise<void>((r) => setTimeout(r, 220));
         return { ok: true as const, data: { enabled: app.isAccessibilitySupportEnabled() } };
       } catch (err) {
-        return failure("a11y_failed", err instanceof Error ? err.message : "Erişilebilirlik açılamadı.");
+        return failure("a11y_failed", err instanceof Error ? err.message : "EriÅŸilebilirlik aÃ§Ä±lamadÄ±.");
       }
     }
     const mainGeom = computeMainViewportAndHwnd(win);
@@ -1659,20 +1659,20 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
   ipcMain.handle("skyfall:calibration-click", async (event, point: unknown) => {
     assertSender(event);
     const failure = (code: string, message: string) => ({ ok: false as const, code, message });
-    if (!host) return failure("host_not_ready", "Host hazır değil.");
+    if (!host) return failure("host_not_ready", "Host hazÄ±r deÄŸil.");
     const win = mainWindow;
-    if (!win || win.isDestroyed()) return failure("window_missing", "Ana pencere bulunamadı.");
+    if (!win || win.isDestroyed()) return failure("window_missing", "Ana pencere bulunamadÄ±.");
     if (
       !point ||
       typeof point !== "object" ||
       typeof (point as { x?: unknown }).x !== "number" ||
       typeof (point as { y?: unknown }).y !== "number"
     ) {
-      return failure("invalid_point", "Kalibrasyon noktası geçersiz.");
+      return failure("invalid_point", "Kalibrasyon noktasÄ± geÃ§ersiz.");
     }
     const { x, y } = point as { x: number; y: number };
     if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) {
-      return failure("invalid_point", "Kalibrasyon noktası pencere dışında.");
+      return failure("invalid_point", "Kalibrasyon noktasÄ± pencere dÄ±ÅŸÄ±nda.");
     }
     const geom = computeMainViewportAndHwnd(win);
     if (!geom.ok) return failure(geom.code, geom.message);
@@ -1717,7 +1717,7 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
     assertAnySender(event);
     if (!host) return { ok: false, code: "host_not_ready", message: "Host not ready." };
     if (typeof text !== "string" || text.length > 4000) {
-      return { ok: false, code: "invalid_speech", message: "Seslendirilecek metin geçersiz." };
+      return { ok: false, code: "invalid_speech", message: "Seslendirilecek metin geÃ§ersiz." };
     }
     return await host.speak(text);
   });
@@ -2049,6 +2049,32 @@ async function captureSmokeScreenshot(name: string): Promise<void> {
   if (!dir || !win) return;
   try {
     await mkdir(dir, { recursive: true });
+    // README screenshots must never expose the local Windows account name.
+    await win.webContents
+      .executeJavaScript(
+        `(() => {
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          const pattern = /[A-Za-z]:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Local\\\\Temp\\\\skyfall-smoke\\\\[^\\\\]+\\\\config\\.json/g;
+          const nodes = [];
+          while (walker.nextNode()) nodes.push(walker.currentNode);
+          let changed = false;
+          for (const node of nodes) {
+            if (node.nodeValue && node.nodeValue.indexOf("skyfall-smoke") >= 0) {
+              pattern.lastIndex = 0;
+              node.nodeValue = node.nodeValue.replace(pattern, "%APPDATA%\\\\Skyfall\\\\config.json");
+              changed = true;
+            }
+          }
+          return changed;
+        })()`,
+      )
+      .catch(() => {});
+    // Hidden/occluded windows can hand back a stale compositor frame; force a
+    // repaint and take a throwaway capture so the saved PNG shows current DOM.
+    win.webContents.invalidate();
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    await win.webContents.capturePage().catch(() => null);
+    await new Promise((resolve) => setTimeout(resolve, 90));
     let image = await win.webContents.capturePage().catch(() => null);
     if (!image || image.isEmpty()) {
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -2067,6 +2093,162 @@ async function captureSettingsShots(): Promise<void> {
   if (!process.env.SKYFALL_SMOKE_SCREENSHOT || !mainWindow) return;
   await new Promise((resolve) => setTimeout(resolve, 450));
   await captureSmokeScreenshot("settings-general.png");
+  const scrollSettingsTo = async (selector: string, bias = 16): Promise<boolean> => {
+    const scrolled = (await mainWindow!.webContents.executeJavaScript(
+      `(() => {
+        const node = document.querySelector(${JSON.stringify(selector)});
+        const panel = document.getElementById('settings-panel');
+        if (!node || !panel) return false;
+        const top = node.getBoundingClientRect().top - panel.getBoundingClientRect().top + panel.scrollTop - ${bias};
+        panel.scrollTop = Math.max(0, top);
+        return true;
+      })()`,
+    )) as boolean;
+    if (scrolled) await new Promise((resolve) => setTimeout(resolve, 220));
+    return scrolled;
+  };
+  const pickTheme = async (themeId: string): Promise<void> => {
+    await mainWindow!.webContents.executeJavaScript(
+      `document.querySelector('.theme-card[data-theme-id="${themeId}"]')?.click()`,
+    );
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const applied = (await mainWindow!.webContents.executeJavaScript(
+        `document.documentElement.dataset.theme === ${JSON.stringify(themeId)} && document.querySelector('.theme-card[data-theme-id=${JSON.stringify(themeId)}]')?.getAttribute('aria-pressed') === 'true'`,
+      )) as boolean;
+      if (applied) break;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await scrollSettingsTo(".theme-grid");
+  };
+  if (await scrollSettingsTo(".theme-grid")) {
+    await captureSmokeScreenshot("settings-themes.png");
+  }
+  for (const themeId of ["midnight", "ember", "synthwave", "sakura", "nord", "terminal", "paper"]) {
+    await pickTheme(themeId);
+    await captureSmokeScreenshot(`theme-${themeId}.png`);
+  }
+  await pickTheme("custom");
+  await mainWindow.webContents.executeJavaScript(
+    `(async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 400;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return false;
+      const sky = ctx.createLinearGradient(0, 0, 0, 400);
+      sky.addColorStop(0, '#040714');
+      sky.addColorStop(0.5, '#122048');
+      sky.addColorStop(0.82, '#3c2c6d');
+      sky.addColorStop(1, '#6b3f7a');
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, 640, 400);
+      for (let i = 0; i < 130; i++) {
+        const x = (i * 197.3 + 13) % 640;
+        const y = (i * 83.7 + (i % 7) * 11) % 285;
+        const r = 0.45 + (i % 5) * 0.32;
+        ctx.fillStyle = 'rgba(255, 255, 255, ' + (0.3 + (i % 6) * 0.11) + ')';
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Aurora ribbons.
+      for (const [offset, hue, alpha] of [[0, 'rgba(110, 231, 255, ', 0.3], [70, 'rgba(167, 139, 250, ', 0.26], [140, 'rgba(52, 211, 153, ', 0.16]]) {
+        const ribbon = ctx.createLinearGradient(0, 40 + offset, 640, 180 + offset);
+        ribbon.addColorStop(0, hue + '0)');
+        ribbon.addColorStop(0.45, hue + alpha + ')');
+        ribbon.addColorStop(1, hue + '0)');
+        ctx.fillStyle = ribbon;
+        ctx.beginPath();
+        ctx.moveTo(0, 150 + offset);
+        ctx.bezierCurveTo(180, 40 + offset, 380, 210 + offset, 640, 80 + offset);
+        ctx.lineTo(640, 120 + offset);
+        ctx.bezierCurveTo(380, 250 + offset, 180, 80 + offset, 0, 190 + offset);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // Horizon glow and layered mountain silhouettes.
+      const glow = ctx.createRadialGradient(320, 400, 10, 320, 400, 320);
+      glow.addColorStop(0, 'rgba(140, 210, 255, 0.5)');
+      glow.addColorStop(1, 'rgba(140, 210, 255, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 150, 640, 250);
+      ctx.fillStyle = '#0b1230';
+      ctx.beginPath();
+      ctx.moveTo(0, 400);
+      ctx.lineTo(0, 322);
+      ctx.lineTo(90, 268);
+      ctx.lineTo(170, 312);
+      ctx.lineTo(270, 238);
+      ctx.lineTo(360, 306);
+      ctx.lineTo(450, 256);
+      ctx.lineTo(540, 318);
+      ctx.lineTo(640, 262);
+      ctx.lineTo(640, 400);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#050916';
+      ctx.beginPath();
+      ctx.moveTo(0, 400);
+      ctx.lineTo(0, 356);
+      ctx.lineTo(120, 320);
+      ctx.lineTo(230, 356);
+      ctx.lineTo(350, 312);
+      ctx.lineTo(470, 358);
+      ctx.lineTo(590, 326);
+      ctx.lineTo(640, 348);
+      ctx.lineTo(640, 400);
+      ctx.closePath();
+      ctx.fill();
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
+      if (!blob) return false;
+      const file = new File([blob], 'sky.jpg', { type: 'image/jpeg' });
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      const input = document.getElementById('theme-image-file');
+      if (!(input instanceof HTMLInputElement)) return false;
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`,
+  );
+  {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const ready = (await mainWindow.webContents.executeJavaScript(
+        "!!document.querySelector('.theme-editor .theme-image-preview')",
+      )) as boolean;
+      if (ready) break;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  if (await scrollSettingsTo(".theme-image-row", 150)) {
+    await captureSmokeScreenshot("theme-custom.png");
+  }
+  await mainWindow.webContents.executeJavaScript(
+    "document.getElementById('settings-close')?.click()",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  await captureSmokeScreenshot("theme-custom-app.png");
+  await mainWindow.webContents.executeJavaScript(
+    "document.getElementById('settings-button')?.click()",
+  );
+  {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const ready = (await mainWindow.webContents.executeJavaScript(
+        "!!document.querySelector('.theme-card[data-theme-id=\"dark\"]')",
+      )) as boolean;
+      if (ready) break;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+  }
+  await pickTheme("dark");
+  await mainWindow.webContents.executeJavaScript(
+    "(() => { const panel = document.getElementById('settings-panel'); if (panel) panel.scrollTop = 0; })()",
+  );
   const tabs = (await mainWindow.webContents.executeJavaScript(
     "[...document.querySelectorAll('[data-settings-tab]')].map((el) => el.dataset.settingsTab)",
   )) as string[];
@@ -2077,6 +2259,38 @@ async function captureSettingsShots(): Promise<void> {
     );
     await new Promise((resolve) => setTimeout(resolve, 160));
     await captureSmokeScreenshot(`settings-${tab}.png`);
+    if (tab === "agent") {
+      await mainWindow.webContents.executeJavaScript(
+        `(() => {
+          const group = document.querySelector('.preset-group');
+          if (!group || group.querySelector('.preset-card')) return false;
+          group.querySelector('.preset-toolbar button')?.click();
+          const name = group.querySelector('.preset-input');
+          const instructions = group.querySelector('.preset-textarea');
+          if (!(name instanceof HTMLInputElement) || !(instructions instanceof HTMLTextAreaElement)) return false;
+          name.value = 'Concise Engineer';
+          name.dispatchEvent(new Event('input', { bubbles: true }));
+          instructions.value = 'Answer in short, direct sentences. Read the relevant file before changing code and state what changed in one line at every step.';
+          instructions.dispatchEvent(new Event('input', { bubbles: true }));
+          group.querySelector('.preset-editor-actions .btn-primary')?.click();
+          return true;
+        })()`,
+      );
+      {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const ready = (await mainWindow.webContents.executeJavaScript(
+            "!!document.querySelector('.preset-group .preset-card')",
+          )) as boolean;
+          if (ready) break;
+          await new Promise((resolve) => setTimeout(resolve, 70));
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      if (await scrollSettingsTo(".preset-group")) {
+        await captureSmokeScreenshot("settings-presets.png");
+      }
+    }
     if (tab === "integrations") {
       await mainWindow.webContents.executeJavaScript(
         "(() => { const body = document.querySelector('.drawer-body'); if (body) body.scrollTop = body.scrollHeight; })()",
@@ -2230,7 +2444,7 @@ async function finishSmoke(): Promise<void> {
       );
       await new Promise((resolve) => setTimeout(resolve, 120));
       const paletteInfo = (await win.webContents.executeJavaScript(
-        "(() => { const task = document.getElementById('task-input'); if (task) task.value = 'Mail app — Open'; document.getElementById('palette-button')?.click(); const p = document.getElementById('command-palette'); const list = document.getElementById('palette-list'); const input = document.getElementById('palette-command'); return { open: !!p && !p.hidden, layer: document.getElementById('palette-layer')?.hidden === false, rows: list ? list.querySelectorAll('.palette-row').length : 0, command: input ? input.value : '', settingsClosed: document.getElementById('settings-drawer')?.hidden === true }; })()",
+        "(() => { const task = document.getElementById('task-input'); if (task) task.value = 'Mail app â€” Open'; document.getElementById('palette-button')?.click(); const p = document.getElementById('command-palette'); const list = document.getElementById('palette-list'); const input = document.getElementById('palette-command'); return { open: !!p && !p.hidden, layer: document.getElementById('palette-layer')?.hidden === false, rows: list ? list.querySelectorAll('.palette-row').length : 0, command: input ? input.value : '', settingsClosed: document.getElementById('settings-drawer')?.hidden === true }; })()",
       )) as {
         open: boolean;
         layer: boolean;
@@ -2249,7 +2463,7 @@ async function finishSmoke(): Promise<void> {
         paletteInfo.layer &&
         paletteInfo.rows > 0 &&
         paletteInfo.settingsClosed &&
-        paletteInfo.command === "Mail app — Open" &&
+        paletteInfo.command === "Mail app â€” Open" &&
         paletteClosed;
 
       // Verify mode switching via sidebar buttons (direct + confirmed) and return to dry_run.

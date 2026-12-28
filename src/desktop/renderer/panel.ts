@@ -1,5 +1,6 @@
 import { installCursorLayer } from "./cursor-layer.ts";
-import { applyDomTranslations, normalizeLanguage, t, type AppLanguage } from "./i18n.ts";
+import { applyDomTranslations, lx, lxT, normalizeLanguage, setCurrentLanguage, t, type AppLanguage } from "./i18n.ts";
+import { applyThemeToDocument } from "./theme.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -77,12 +78,33 @@ const panelVoiceBar = byId<HTMLProgressElement>("panel-voice-bar");
 const panelVoiceStop = byId<HTMLButtonElement>("panel-voice-stop");
 
 const MODE_LABELS: Record<string, string> = {
-  dry_run: "DRY RUN",
-  guide: "GUIDE",
-  background: "BACKGROUND",
-  drive: "DRIVE",
-  live: "LIVE",
+  dry_run: "Dry run",
+  guide: "Guide",
+  background: "Background",
+  drive: "Drive",
+  live: "Live",
 };
+
+function panelLocale(lang: AppLanguage): string {
+  switch (lang) {
+    case "tr":
+      return "tr-TR";
+    case "de":
+      return "de-DE";
+    case "es":
+      return "es-ES";
+    case "fr":
+      return "fr-FR";
+    case "ru":
+      return "ru-RU";
+    default:
+      return "en-US";
+  }
+}
+
+function panelModeLabel(mode: string): string {
+  return lx(MODE_LABELS[mode] ?? mode).toLocaleUpperCase(panelLocale(panelLang()));
+}
 
 let state: HostState | null = null;
 let busy = false;
@@ -227,11 +249,11 @@ function commitPanelMode(mode: AgentMode): void {
         setModePickerOpen(false);
         applyState(result.state);
       } else {
-        setError(result.errors[0] ?? "Mod değiştirilemedi.");
+        setError(result.errors[0] ?? lx("Mod değiştirilemedi."));
       }
     })
     .catch((error: unknown) => {
-      setError(error instanceof Error ? error.message : "Mod değiştirilemedi.");
+      setError(error instanceof Error ? error.message : lx("Mod değiştirilemedi."));
     });
 }
 
@@ -265,21 +287,21 @@ function livePhaseShortLabel(phase: VoicePhase): string {
 }
 
 function whisperSetupText(whisper: HostState["voice"]["whisper"]): { text: string; active: boolean } {
-  const step = whisper.step === "engine" ? "motor" : whisper.step === "model" ? "model" : "hazırlık";
+  const step = whisper.step === "engine" ? lx("motor") : whisper.step === "model" ? lx("model") : lx("hazırlık");
   switch (whisper.phase) {
     case "downloading":
       return {
-        text: `Yerel Whisper indiriliyor · ${step} · %${Math.round(whisper.percent)}`,
+        text: lxT("Yerel Whisper indiriliyor · {{0}} · %{{1}}", [step, Math.round(whisper.percent)]),
         active: true,
       };
     case "verifying":
-      return { text: "Yerel Whisper doğrulanıyor…", active: true };
+      return { text: lx("Yerel Whisper doğrulanıyor…"), active: true };
     case "extracting":
-      return { text: "Yerel Whisper açılıyor…", active: true };
+      return { text: lx("Yerel Whisper açılıyor…"), active: true };
     case "starting":
-      return { text: "Yerel Whisper başlatılıyor…", active: true };
+      return { text: lx("Yerel Whisper başlatılıyor…"), active: true };
     case "error":
-      return { text: `Whisper hazır değil: ${whisper.error ?? "bilinmeyen hata"}`, active: false };
+      return { text: lxT("Whisper hazır değil: {{0}}", [(whisper.error ?? lx("bilinmeyen hata"))]), active: false };
     default:
       return { text: "", active: false };
   }
@@ -307,9 +329,13 @@ function formatAction(action: unknown): string {
   }
 }
 
-function resolveTheme(theme: "dark" | "light" | "system"): "dark" | "light" {
-  if (theme === "light" || theme === "dark") return theme;
-  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+function applyPanelTheme(next: HostState): void {
+  applyThemeToDocument(
+    document.documentElement,
+    next.config.general.theme,
+    next.config.general.customTheme,
+    window.matchMedia("(prefers-color-scheme: light)").matches,
+  );
 }
 
 function setError(message: string): void {
@@ -326,9 +352,9 @@ function activeProvider(): ProviderSummary | undefined {
 function render(): void {
   renderActivity();
   if (!state) {
-    statusText.textContent = "Bağlanıyor";
+    statusText.textContent = lx("Bağlanıyor");
     statusPill.dataset.tone = "idle";
-    statusLine.textContent = "Skyfall'a bağlanılıyor…";
+    statusLine.textContent = lx("Skyfall'a bağlanılıyor…");
     statusLine.dataset.tone = "idle";
     return;
   }
@@ -337,10 +363,10 @@ function render(): void {
   const voice = state.voice;
   const killShowing = !killBox.hidden;
 
-  providerLabel.textContent = active ? `${active.name} · ${active.model}` : "Sağlayıcı yok";
+  providerLabel.textContent = (active ? `${active.name} · ${active.model}` : lx("Sağlayıcı yok"));
   providerLabel.title = active ? `${active.id} / ${active.model}` : "";
   const mode = state.config.agent.mode;
-  modeLabel.textContent = MODE_LABELS[mode] ?? mode.toUpperCase();
+  modeLabel.textContent = panelModeLabel(mode);
   modeLabel.dataset.mode = mode;
   for (const btn of modeOptionButtons) {
     const optMode = btn.dataset.modeOption;
@@ -434,7 +460,7 @@ function render(): void {
 
   blockerBox.hidden = !showBlocker;
   if (showBlocker) {
-    const first = blockers[0]?.message ?? "Sağlayıcı hazır değil.";
+    const first = blockers[0]?.message ?? lx("Sağlayıcı hazır değil.");
     blockerText.textContent =
       blockers.length > 1 ? `${first} (+${blockers.length - 1})` : first;
   }
@@ -451,15 +477,7 @@ function render(): void {
   micButton.disabled = micDisabled;
   micButton.classList.toggle("is-muted", micMuted);
   micButton.setAttribute("aria-pressed", String(micMuted ? false : voice.listening));
-  micButton.title = micDisabled
-    ? "Sesli komut kapalı (Ayarlar → Ses)"
-    : voice.listening
-      ? voice.live.active
-        ? micMuted
-          ? "Mikrofonu aç"
-          : "Mikrofonu kapat (sessiz)"
-        : "Dinlemeyi durdur"
-      : "Sesli komut başlat";
+  micButton.title = (micDisabled ? lx("Sesli komut kapalı (Ayarlar → Ses)") : (voice.listening ? (voice.live.active ? (micMuted ? lx("Mikrofonu aç") : lx("Mikrofonu kapat (sessiz)")) : lx("Dinlemeyi durdur")) : lx("Sesli komut başlat")));
   micButton.setAttribute("aria-label", micButton.title);
 
   // Live voice bar: phase, partial caption, local Whisper setup progress.
@@ -474,7 +492,7 @@ function render(): void {
   panelVoice.hidden = !live.active;
   panelVoiceStop.disabled = !live.active;
   if (live.active) {
-    panelVoicePhase.textContent = live.muted ? "Sessiz" : livePhaseShortLabel(live.phase);
+    panelVoicePhase.textContent = (live.muted ? lx("Sessiz") : livePhaseShortLabel(live.phase));
     const caption = liveCaption.trim();
     panelVoicePartial.hidden = caption.length === 0;
     panelVoicePartial.textContent = caption;
@@ -491,9 +509,7 @@ function render(): void {
   const duck = voice.duck;
   const duckShown = live.active && duck.enabled && duck.ducked;
   panelVoiceDuck.hidden = !duckShown;
-  panelVoiceDuck.textContent = duckShown
-    ? `PC sesi kısıldı · %${Math.round(duck.volume * 100)}`
-    : "";
+  panelVoiceDuck.textContent = (duckShown ? lxT("PC sesi kısıldı · %{{0}}", [Math.round(duck.volume * 100)]) : "");
   document.documentElement.dataset.voiceDuck = duckShown ? "on" : "off";
 
   // Written assistant reply (bottom rail; grows downward with the message).
@@ -519,11 +535,7 @@ function render(): void {
   replyModeValue.textContent = t(panelLang(), replySpoken ? "panel.voice_mode" : "panel.text_mode");
   replyModeButton.setAttribute("aria-pressed", String(replySpoken));
   replyModeButton.disabled = ttsOff;
-  replyModeButton.title = ttsOff
-    ? "Seslendirme kapalı (Ayarlar → Ses)"
-    : speak
-      ? "Yanıtlar sesli okunuyor; yazılıya geçmek için tıklayın"
-      : "Yanıtlar yazılı; sesli okunması için tıklayın";
+  replyModeButton.title = (ttsOff ? lx("Seslendirme kapalı (Ayarlar → Ses)") : (speak ? lx("Yanıtlar sesli okunuyor; yazılıya geçmek için tıklayın") : lx("Yanıtlar yazılı; sesli okunması için tıklayın")));
 
   // Control sheet summary rows.
   const backendLabel =
@@ -555,22 +567,16 @@ function render(): void {
         : memory.persistent
           ? t(lang, "panel.memory_local")
           : t(lang, "panel.memory_session");
-    memoryLabel.title = `${memory.persistent ? "Şifreli yerel hafıza" : "Oturum belleği"} · ${memoryCount} öğretilen${
-      sessionCount > 0 ? ` · ${sessionCount} mesaj` : ""
-    }`;
+    memoryLabel.title = lxT("{{0}} · {{1}} öğretilen{{2}}", [(memory.persistent ? lx("Şifreli yerel hafıza") : lx("Oturum belleği")), memoryCount, (sessionCount > 0 ? lxT(" · {{0}} mesaj", [sessionCount]) : "")]);
   }
   newSessionButton.disabled = busy || !memory.enabled;
-  newSessionButton.title = !memory.enabled
-    ? "Hafıza kapalı (Ayarlar → Ajan Davranışı)"
-    : busy
-      ? "Görev çalışırken yeni oturum başlatılamaz"
-      : "Yeni oturum başlat; önceki sohbet bağlamdan çıkar";
+  newSessionButton.title = (!memory.enabled ? lx("Hafıza kapalı (Ayarlar → Ajan Davranışı)") : (busy ? lx("Görev çalışırken yeni oturum başlatılamaz") : lx("Yeni oturum başlat; önceki sohbet bağlamdan çıkar")));
 
   // Approval card
   approvalBox.hidden = !pendingApproval;
   if (pendingApproval) {
     const remaining = Math.max(0, Math.ceil((pendingApproval.expiresAt - Date.now()) / 1000));
-    approvalCountdown.textContent = remaining > 0 ? `${remaining} sn içinde` : "süre doldu";
+    approvalCountdown.textContent = (remaining > 0 ? lxT("{{0}} sn içinde", [remaining]) : lx("süre doldu"));
   } else {
     approveButton.disabled = false;
     denyButton.disabled = false;
@@ -580,7 +586,7 @@ function render(): void {
 function tickApproval(): void {
   if (!pendingApproval || approvalBox.hidden) return;
   const remaining = Math.max(0, Math.ceil((pendingApproval.expiresAt - Date.now()) / 1000));
-  approvalCountdown.textContent = remaining > 0 ? `${remaining} sn içinde` : "süre doldu";
+  approvalCountdown.textContent = (remaining > 0 ? lxT("{{0}} sn içinde", [remaining]) : lx("süre doldu"));
   if (remaining === 0) {
     approveButton.disabled = true;
     denyButton.disabled = true;
@@ -595,8 +601,8 @@ function applyState(next: HostState): void {
   state = next;
   busy = next.agent.running;
   liveCaption = next.voice.live.active ? (next.voice.live.partial ?? "") : "";
-  document.documentElement.dataset.theme = resolveTheme(next.config.general.theme);
-  const lang = normalizeLanguage(next.config.general.language);
+  applyPanelTheme(next);
+  const lang = setCurrentLanguage(normalizeLanguage(next.config.general.language));
   if (appliedPanelLang !== lang) {
     appliedPanelLang = lang;
     applyDomTranslations(document, lang);
@@ -649,7 +655,7 @@ function handleAgentEvent(event: AgentEventView): void {
     }
     case "provider_fallback":
       lastOutcome = {
-        label: "Yedek sağlayıcıya geçildi",
+        label: lx("Yedek sağlayıcıya geçildi"),
         detail: `${event.to}${event.reason ? ` · ${event.reason}` : ""}`,
         tone: "warn",
       };
@@ -700,22 +706,22 @@ function handleAgentEvent(event: AgentEventView): void {
       }
       const lang = panelLang();
       if (status === "done") {
-        lastOutcome = { label: "Tamamlandı", detail: event.message, tone: "ok" };
+        lastOutcome = { label: lx("Tamamlandı"), detail: event.message, tone: "ok" };
         setActivity(t(lang, "panel.activity.finished_done"), "ok");
       } else if (status === "aborted") {
-        lastOutcome = { label: "Durduruldu", detail: event.message, tone: "warn" };
+        lastOutcome = { label: lx("Durduruldu"), detail: event.message, tone: "warn" };
         setActivity(t(lang, "panel.activity.finished_aborted"), "warn");
       } else if (status === "blocked") {
         lastOutcome = {
-          label: "Engellendi",
+          label: lx("Engellendi"),
           detail: event.message ?? event.error,
           tone: "warn",
         };
         setActivity(t(lang, "panel.activity.finished_blocked"), "warn");
       } else {
         lastOutcome = {
-          label: "Başarısız",
-          detail: event.error ?? event.message ?? `${event.executed} adım`,
+          label: lx("Başarısız"),
+          detail: ((event.error ?? event.message) ?? lxT("{{0}} adım", [event.executed])),
           tone: "danger",
         };
         setActivity(t(lang, "panel.activity.finished_failed"), "danger");
@@ -727,7 +733,7 @@ function handleAgentEvent(event: AgentEventView): void {
       const inner = event.event;
       const lang = panelLang();
       if (inner.type === "error") {
-        lastOutcome = { label: "Hata", detail: inner.message, tone: "danger" };
+        lastOutcome = { label: lx("Hata"), detail: inner.message, tone: "danger" };
         setActivity(t(lang, "panel.activity.error"), "danger");
         render();
       } else if (inner.type === "say") {
@@ -812,13 +818,13 @@ async function submitTask(): Promise<void> {
     try {
       await skyfall.cancel();
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Görev durdurulamadı.");
+      setError(error instanceof Error ? error.message : lx("Görev durdurulamadı."));
     }
     return;
   }
   const text = taskInput.value.trim();
   if (!text) {
-    setError("Önce bir görev yazın.");
+    setError(lx("Önce bir görev yazın."));
     taskInput.focus();
     return;
   }
@@ -836,10 +842,10 @@ async function submitTask(): Promise<void> {
       else render();
     } else {
       busy = false;
-      setError(result.message || "Görev başlatılamadı.");
+      setError(result.message || lx("Görev başlatılamadı."));
     }
   } catch (error) {
-    setError(error instanceof Error ? error.message : "Görev başlatılamadı.");
+    setError(error instanceof Error ? error.message : lx("Görev başlatılamadı."));
   }
 }
 
@@ -857,7 +863,7 @@ function resolveApproval(approved: boolean): void {
 
 function openMain(tab?: string): void {
   void skyfall.openMainWindow(tab).catch((error: unknown) => {
-    setError(error instanceof Error ? error.message : "Ana pencere açılamadı.");
+    setError(error instanceof Error ? error.message : lx("Ana pencere açılamadı."));
   });
 }
 
@@ -884,7 +890,7 @@ function wireEvents(): void {
           if (!result.ok) setError(result.message);
         })
         .catch((error: unknown) => {
-          setError(error instanceof Error ? error.message : "Mikrofon değiştirilemedi.");
+          setError(error instanceof Error ? error.message : lx("Mikrofon değiştirilemedi."));
         });
       return;
     }
@@ -904,7 +910,7 @@ function wireEvents(): void {
         else render();
       })
       .catch((error: unknown) => {
-        setError(error instanceof Error ? error.message : "Sesli komut başlatılamadı.");
+        setError(error instanceof Error ? error.message : lx("Sesli komut başlatılamadı."));
       });
   });
   panelVoiceStop.addEventListener("click", () => {
@@ -921,11 +927,11 @@ function wireEvents(): void {
           lastError = "";
           applyState(result.state);
         } else {
-          setError(result.errors[0] ?? "Yanıt modu değiştirilemedi.");
+          setError(result.errors[0] ?? lx("Yanıt modu değiştirilemedi."));
         }
       })
       .catch((error: unknown) => {
-        setError(error instanceof Error ? error.message : "Yanıt modu değiştirilemedi.");
+        setError(error instanceof Error ? error.message : lx("Yanıt modu değiştirilemedi."));
       });
   });
   approveButton.addEventListener("click", () => resolveApproval(true));
@@ -945,7 +951,7 @@ function wireEvents(): void {
       if (needsModeConfirm(target)) {
         pendingPanelMode = target;
         modeConfirmText.textContent = t(panelLang(), "panel.mode_confirm_title", {
-          mode: MODE_LABELS[target] ?? target.toUpperCase(),
+          mode: panelModeLabel(target),
         });
         modeConfirmBox.hidden = false;
         reportHeight();
@@ -991,12 +997,12 @@ function wireEvents(): void {
           killBox.hidden = true;
           applyState(result.state);
         } else {
-          setError(result.errors.join(" · ") || "Yardımcı yeniden kurulamadı.");
+          setError(result.errors.join(" · ") || lx("Yardımcı yeniden kurulamadı."));
         }
       })
       .catch((error: unknown) => {
         rearmButton.disabled = false;
-        setError(error instanceof Error ? error.message : "Yardımcı yeniden kurulamadı.");
+        setError(error instanceof Error ? error.message : lx("Yardımcı yeniden kurulamadı."));
       });
   });
   newSessionButton.addEventListener("click", () => {
@@ -1010,18 +1016,18 @@ function wireEvents(): void {
           activityHistory = [];
           setActivity("", "idle");
           lastOutcome = {
-            label: "Yeni oturum",
-            detail: "Önceki sohbet bağlamdan çıkarıldı.",
+            label: lx("Yeni oturum"),
+            detail: lx("Önceki sohbet bağlamdan çıkarıldı."),
             tone: "ok",
           };
           lastError = "";
           applyState(result.state);
         } else {
-          setError(result.errors[0] ?? "Yeni oturum başlatılamadı.");
+          setError(result.errors[0] ?? lx("Yeni oturum başlatılamadı."));
         }
       })
       .catch((error: unknown) => {
-        setError(error instanceof Error ? error.message : "Yeni oturum başlatılamadı.");
+        setError(error instanceof Error ? error.message : lx("Yeni oturum başlatılamadı."));
       });
   });
   // Clicking empty panel chrome focuses the task field for quick typing.
@@ -1079,8 +1085,7 @@ let lastRequestedWidth = -1;
 let lastRequestedHeight = -1;
 
 function reportHeight(): void {
-  const contentHeight = content.getBoundingClientRect().height;
-  const shellWidth = shell.getBoundingClientRect().width;
+  const contentRect = content.getBoundingClientRect();
   const shellStyle = getComputedStyle(shell);
   const rootStyle = getComputedStyle(root);
   const chromeY =
@@ -1089,14 +1094,19 @@ function reportHeight(): void {
     (parseFloat(shellStyle.borderTopWidth) || 0) +
     (parseFloat(shellStyle.borderBottomWidth) || 0);
   const chromeX =
+    (parseFloat(shellStyle.paddingLeft) || 0) +
+    (parseFloat(shellStyle.paddingRight) || 0) +
     (parseFloat(shellStyle.borderLeftWidth) || 0) +
     (parseFloat(shellStyle.borderRightWidth) || 0);
   const rootPadY = (parseFloat(rootStyle.paddingTop) || 0) + (parseFloat(rootStyle.paddingBottom) || 0);
   const rootPadX = (parseFloat(rootStyle.paddingLeft) || 0) + (parseFloat(rootStyle.paddingRight) || 0);
-  const desiredHeight = Math.max(1, Math.ceil(contentHeight + chromeY + rootPadY));
+  // Measure the content box, not the shell: an overflow scrollbar transiently
+  // widens/narrows the shell while the window is still the old size, which
+  // would make the reported width overshoot and leave dead space beside the pod.
+  const desiredHeight = Math.max(1, Math.ceil(contentRect.height + chromeY + rootPadY));
   const desiredWidth = panelOpen
     ? PANEL_OPEN_WIDTH
-    : Math.max(1, Math.ceil(shellWidth + chromeX + rootPadX));
+    : Math.max(1, Math.ceil(contentRect.width + chromeX + rootPadX));
   if (
     Math.abs(desiredWidth - lastRequestedWidth) < 1 &&
     Math.abs(desiredHeight - lastRequestedHeight) < 1
@@ -1154,7 +1164,7 @@ async function init(): Promise<void> {
     setPanelOpen(true, true);
   });
   window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
-    if (state) document.documentElement.dataset.theme = resolveTheme(state.config.general.theme);
+    if (state) applyPanelTheme(state);
   });
   window.setInterval(tickApproval, 250);
 
@@ -1165,12 +1175,12 @@ async function init(): Promise<void> {
     const initial = await skyfall.getState();
     if (initial) applyState(initial);
   } catch (error) {
-    setError(error instanceof Error ? error.message : "Skyfall durumu okunamadı.");
+    setError(error instanceof Error ? error.message : lx("Skyfall durumu okunamadı."));
   }
   reportHeight();
   await skyfall.panelReady();
 }
 
 void init().catch((error: unknown) => {
-  setError(error instanceof Error ? error.message : "Panel başlatılamadı.");
+  setError(error instanceof Error ? error.message : lx("Panel başlatılamadı."));
 });

@@ -1,6 +1,6 @@
 {
   "name": "skyfall",
-  "version": "0.0.1",
+  "version": "1.0.0",
   "private": true,
   "description": "Skyfall — local-first, model-agnostic voice and screen desktop agent.",
   "type": "module",
@@ -24,5 +24,29 @@
     "@types/node": "^24.0.0",
     "electron": "^45.8.2",
     "typescript": "^7.1.2"
-  }
+  },
+  "keywords": [
+    "ai-agent",
+    "desktop-agent",
+    "computer-use",
+    "windows",
+    "electron",
+    "voice-assistant",
+    "local-first",
+    "privacy",
+    "automation",
+    "themes",
+    "agent-presets",
+    "skydive-alternative"
+  ],
+  "homepage": "https://github.com/umitsTASCI/skyfall#readme",
+  "bugs": {
+    "url": "https://github.com/umitsTASCI/skyfall/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/umitsTASCI/skyfall.git"
+  },
+  "author": "umitsTASCI",
+  "license": "MIT"
 }

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 132" width="520" height="132" role="img" aria-label="Skyfall">
+  <defs>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6ea8ff"/>
+      <stop offset="1" stop-color="#2b4fd8"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="120" height="120" rx="32" fill="url(#mark)"/>
+  <rect x="6" y="6" width="120" height="120" rx="32" fill="none" stroke="#0b1330" stroke-opacity="0.12" stroke-width="2"/>
+  <path d="M38 44 L66 68 L94 44" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M38 68 L66 92 L94 68" fill="none" stroke="#ffffff" stroke-opacity="0.6" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="66" cy="107" r="6.5" fill="#ffffff"/>
+  <text x="150" y="82" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="66" font-weight="800" letter-spacing="-1.5" fill="#4f8cff">Skyfall</text>
+  <text x="153" y="112" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="600" letter-spacing="3" fill="#8b93a7">LOCAL-FIRST DESKTOP AGENT</text>
+</svg>

@@ -19,7 +19,7 @@ import type {
   HostState,
   SkyfallBridge,
 } from "../bridge.ts";
-import { normalizeLanguage, t } from "./i18n.ts";
+import { lx, lxT, normalizeLanguage, setCurrentLanguage, t } from "./i18n.ts";
 
 export interface CalibrationControllerDeps {
   skyfall: SkyfallBridge;
@@ -255,9 +255,12 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
   const osTitle = el("cal-os-title");
   const osDetail = el("cal-os-detail");
 
-  // Populate idle domain badges once.
+  // Populate idle domain badges once; text is refreshed on language change in render().
+  const domainChips: HTMLElement[] = [];
   for (const label of DOMAIN_BADGES) {
-    idleGrid.append(mk("span", "cal-domain-chip", label));
+    const chip = mk("span", "cal-domain-chip", lx(label));
+    domainChips.push(chip);
+    idleGrid.append(chip);
   }
 
   let busy = false;
@@ -280,10 +283,19 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
   };
 
   const activeLang = () => normalizeLanguage(deps.getState()?.config.general.language);
+  let appliedCalLang: string | null = null;
+  const syncCalLang = (): void => {
+    const lang = setCurrentLanguage(activeLang());
+    if (appliedCalLang !== lang) {
+      appliedCalLang = lang;
+      for (let i = 0; i < domainChips.length; i++) domainChips[i]!.textContent = lx(DOMAIN_BADGES[i]!);
+    }
+  };
+  syncCalLang();
   const phaseTitle = (id: string): string => {
     const key = `cal.phase.${id}`;
     const localized = t(activeLang(), key);
-    return localized === key ? (PHASE_TITLES[id] ?? id) : localized;
+    return localized === key ? lx(PHASE_TITLES[id] ?? id) : localized;
   };
 
   const summaryLabel = (): string => {
@@ -300,11 +312,11 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
 
   const helperBlocker = (): string | null => {
     const st = deps.getState();
-    if (!st) return "Durum yükleniyor…";
-    if (!st.helper.running) return "Yerel yardımcı çalışmıyor; önce yardımcıyı başlatın.";
-    if (st.helper.dryRun === true) return "Yardımcı dry-run modunda; kalibrasyon gerçek girdi gerektirir.";
-    if (!st.killSwitch.armed) return "Acil durdurma devrede; önce Esc ×2 korumasını yeniden etkinleştirin.";
-    if (st.agent.running) return "Bir görev sürüyor; görev bitince kalibre edin.";
+    if (!st) return lx("Durum yükleniyor…");
+    if (!st.helper.running) return lx("Yerel yardımcı çalışmıyor; önce yardımcıyı başlatın.");
+    if (st.helper.dryRun === true) return lx("Yardımcı dry-run modunda; kalibrasyon gerçek girdi gerektirir.");
+    if (!st.killSwitch.armed) return lx("Acil durdurma devrede; önce Esc ×2 korumasını yeniden etkinleştirin.");
+    if (st.agent.running) return lx("Bir görev sürüyor; görev bitince kalibre edin.");
     return null;
   };
 
@@ -372,7 +384,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         mk(
           "span",
           "calibration-result-text",
-          `${r.passed} / ${r.total} test geçti · ${r.failed} hata · ${(r.durationMs / 1000).toFixed(1)} sn · Tohum ${r.seed}`,
+          lxT("{{0}} / {{1}} test geçti · {{2}} hata · {{3}} sn · Tohum {{4}}", [r.passed, r.total, r.failed, (r.durationMs / 1000).toFixed(1), r.seed]),
         ),
       );
       resultBox.append(head);
@@ -381,7 +393,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           mk(
             "p",
             "calibration-result-text",
-            `Doğrulama sapması: ort ${r.stats.meanPx.toFixed(2)} px · p95 ${r.stats.p95Px.toFixed(2)} px · maks ${r.stats.maxPx.toFixed(2)} px · Kaydedilen: X ×${r.fittedCalibration.scaleX.toFixed(3)} (${signedFixed(r.fittedCalibration.offsetX, 1)}), Y ×${r.fittedCalibration.scaleY.toFixed(3)} (${signedFixed(r.fittedCalibration.offsetY, 1)})`,
+            lxT("Doğrulama sapması: ort {{0}} px · p95 {{1}} px · maks {{2}} px · Kaydedilen: X ×{{3}} ({{4}}), Y ×{{5}} ({{6}})", [r.stats.meanPx.toFixed(2), r.stats.p95Px.toFixed(2), r.stats.maxPx.toFixed(2), r.fittedCalibration.scaleX.toFixed(3), signedFixed(r.fittedCalibration.offsetX, 1), r.fittedCalibration.scaleY.toFixed(3), signedFixed(r.fittedCalibration.offsetY, 1)]),
           ),
         );
       }
@@ -390,7 +402,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         mk(
           "p",
           "calibration-result-text",
-          "Başlattığınızda eski kalibrasyon temizlenir, rastgele hedeflerle yeni koordinat düzeltmesi hesaplanır ve seçilen moddaki tüm yetenekler canlı test edilir.",
+          lx("Başlattığınızda eski kalibrasyon temizlenir, rastgele hedeflerle yeni koordinat düzeltmesi hesaplanır ve seçilen moddaki tüm yetenekler canlı test edilir."),
         ),
       );
       return;
@@ -409,7 +421,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       const groupEl = mk("div", "cal-phase-group");
       const phHead = mk("div", "cal-phase-head");
       phHead.append(
-        mk("span", "cal-phase-title", PHASE_TITLES[phaseId] ?? phaseId),
+        mk("span", "cal-phase-title", lx(PHASE_TITLES[phaseId] ?? phaseId)),
         mk("span", failCnt === 0 ? "cal-phase-count cal-phase-ok" : "cal-phase-count cal-phase-fail", `${passCnt}/${items.length}`),
       );
       groupEl.append(phHead);
@@ -422,7 +434,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             item.ok
               ? "calibration-result-value calibration-result-value-hit"
               : "calibration-result-value calibration-result-value-miss",
-            `${item.ok ? "GEÇTİ" : "HATA"}${item.metric ? ` · ${item.metric}` : ""} — ${item.detail}`,
+            `${item.ok ? lx("GEÇTİ") : lx("HATA")}${item.metric ? ` · ${item.metric}` : ""} — ${item.detail}`,
           ),
         );
         groupEl.append(row);
@@ -434,6 +446,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
 
   const render = (): void => {
     if (backdrop.hidden) return;
+    syncCalLang();
     seedValue.textContent = currentSeed;
     infoBox.replaceChildren();
     const blocker = helperBlocker();
@@ -442,14 +455,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
     const statusText =
       blocker ??
       (busy
-        ? `${PHASE_TITLES[activePhase] ?? "Hazırlanıyor"} · ${passed} geçti, ${failed} hata. Fare kilitli; Esc ×2 durdurur.`
+        ? lxT("{{0}} · {{1}} geçti, {{2}} hata. Fare kilitli; Esc ×2 durdurur.", [lx(PHASE_TITLES[activePhase] ?? "Hazırlanıyor"), passed, failed])
         : lastReport
-          ? `${lastReport.ok ? "Tüm kontroller geçti" : `${lastReport.failed} kontrol başarısız`} (${lastReport.passed}/${lastReport.total}) · Tohum ${lastReport.seed}`
-          : "Hazır — eski kalibrasyon temizlenip tüm kontroller rastgele tohumla çalıştırılacak.");
+          ? lxT("{{0}} ({{1}}/{{2}}) · Tohum {{3}}", [(lastReport.ok ? lx("Tüm kontroller geçti") : lxT("{{0}} kontrol başarısız", [lastReport.failed])), lastReport.passed, lastReport.total, lastReport.seed])
+          : lx("Hazır — eski kalibrasyon temizlenip tüm kontroller rastgele tohumla çalıştırılacak."));
     const rows: Array<[string, string]> = [
-      ["Durum", statusText],
-      ["Kayıtlı düzeltme", summaryLabel()],
-      ["Görünüm", `${Math.round(window.innerWidth)}×${Math.round(window.innerHeight)} CSS px · Mod: ${modeSelect.value}`],
+      [lx("Durum"), statusText],
+      [lx("Kayıtlı düzeltme"), summaryLabel()],
+      [lx("Görünüm"), `${Math.round(window.innerWidth)}×${Math.round(window.innerHeight)} CSS px · Mod: ${modeSelect.value}`],
     ];
     for (const [k, v] of rows) {
       const r = mk("div", "calibration-info-row");
@@ -557,10 +570,10 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
   ): Promise<CalibrationSuiteReport> => {
     activePhase = "ai_vision";
     showStage("ai");
-    aiMeta.textContent = "AI Görerek Test · Kontrol ediliyor…";
-    aiPrompt.textContent = "Aktif görüntülü AI sağlayıcısı kontrol ediliyor…";
+    aiMeta.textContent = lx("AI Görerek Test · Kontrol ediliyor…");
+    aiPrompt.textContent = lx("Aktif görüntülü AI sağlayıcısı kontrol ediliyor…");
     aiArena.replaceChildren();
-    setProgress(3, "AI sağlayıcı kontrolü…");
+    setProgress(3, lx("AI sağlayıcı kontrolü…"));
     render();
 
     const readiness = await probe({ op: "ai_vision_check" });
@@ -568,9 +581,9 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       const reason =
         typeof readiness.reason === "string" && readiness.reason.trim()
           ? readiness.reason
-          : "Görüntülü AI sağlayıcısı hazır değil (API anahtarı, görüntülü model ve ekran karesi paylaşım iznini kontrol edin).";
+          : lx("Görüntülü AI sağlayıcısı hazır değil (API anahtarı, görüntülü model ve ekran karesi paylaşım iznini kontrol edin).");
       notice = { text: reason, tone: "error" };
-      setProgress(0, "AI hazır değil");
+      setProgress(0, lx("AI hazır değil"));
       showStage("idle");
       return {
         ok: false,
@@ -619,9 +632,9 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       fn: () => Promise<{ ok: boolean; detail: string; metric?: string }>,
     ): Promise<void> => {
       ensureArmed();
-      aiMeta.textContent = `AI Görerek Test (${idx}/${totalTasks}) · ${providerLabel} · Tohum ${seed}`;
+      aiMeta.textContent = lxT("AI Görerek Test ({{0}}/{{1}}) · {{2}} · Tohum {{3}}", [idx, totalTasks, providerLabel, seed]);
       aiPrompt.textContent = promptText;
-      setProgress(Math.round(((idx - 1) / totalTasks) * 90) + 5, `AI görev ${idx}/${totalTasks}`);
+      setProgress(Math.round(((idx - 1) / totalTasks) * 90) + 5, lxT("AI görev {{0}}/{{1}}", [idx, totalTasks]));
       render();
       await sleep(120);
       await execCheck(id, "ai_vision", label, fn);
@@ -664,14 +677,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         });
         aiArena.append(btn);
       });
-      const task = `Ekrandaki test alanında sadece "${targetCode}" yazılı düğmeye tek sol tıkla. Başka hiçbir düğmeye tıklama, sonra done çağır.`;
-      await runAiCheck(1, "ai.random_target_click", "Rastgele hedef düğmeyi görerek bulma ve tıklama", task, async () => {
+      const task = lxT("Ekrandaki test alanında sadece \"{{0}}\" yazılı düğmeye tek sol tıkla. Başka hiçbir düğmeye tıklama, sonra done çağır.", [targetCode]);
+      await runAiCheck(1, "ai.random_target_click", lx("Rastgele hedef düğmeyi görerek bulma ve tıklama"), task, async () => {
         const r = await runTask(task, 4, 6);
         const ok = targetClicked && wrongClicks === 0;
         return {
           ok,
-          detail: `hedef=${targetCode}, tıklandı=${targetClicked}, yanlış=${wrongClicks}, durum=${r.status}`,
-          metric: `${r.turns} tur · ${r.executed} adım`,
+          detail: lxT("hedef={{0}}, tıklandı={{1}}, yanlış={{2}}, durum={{3}}", [targetCode, targetClicked, wrongClicks, r.status]),
+          metric: lxT("{{0}} tur · {{1}} adım", [r.turns, r.executed]),
         };
       });
     }
@@ -727,14 +740,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         });
         aiArena.append(elCard);
       });
-      const task = `Ekrandaki test alanında "${dblLabel}" kartına çift tıkla (double_click) ve "${rgtLabel}" kartına sağ tıkla (right_click). Diğer kartlara dokunma, sonra done çağır.`;
-      await runAiCheck(2, "ai.random_double_right", "Rastgele çift tıklama ve sağ tıklama", task, async () => {
+      const task = lxT("Ekrandaki test alanında \"{{0}}\" kartına çift tıkla (double_click) ve \"{{1}}\" kartına sağ tıkla (right_click). Diğer kartlara dokunma, sonra done çağır.", [dblLabel, rgtLabel]);
+      await runAiCheck(2, "ai.random_double_right", lx("Rastgele çift tıklama ve sağ tıklama"), task, async () => {
         const r = await runTask(task, 5, 8);
         const ok = gotDbl && gotRight && wrongEvent === 0;
         return {
           ok,
-          detail: `çift=${gotDbl}, sağ=${gotRight}, yanlış=${wrongEvent}, durum=${r.status}`,
-          metric: `${r.turns} tur · ${r.executed} adım`,
+          detail: lxT("çift={{0}}, sağ={{1}}, yanlış={{2}}, durum={{3}}", [gotDbl, gotRight, wrongEvent, r.status]),
+          metric: lxT("{{0}} tur · {{1}} adım", [r.turns, r.executed]),
         };
       });
     }
@@ -754,7 +767,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       });
       for (let i = 1; i <= 24; i++) {
         const isTarget = i === targetIdx;
-        const label = isTarget ? targetLabel : `Satır ${i} · Kayıt ${randInt(rng, 10, 99)}`;
+        const label = isTarget ? targetLabel : lxT("Satır {{0}} · Kayıt {{1}}", [i, randInt(rng, 10, 99)]);
         const row = mk("button", isTarget ? "cal-ai-vrow cal-ai-vrow-target" : "cal-ai-vrow", label);
         row.type = "button";
         row.addEventListener("click", () => {
@@ -768,14 +781,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         list.append(row);
       }
       aiArena.replaceChildren(list);
-      const task = `Dikey kaydırılabilir listenin içine fareyi getirip hassas biçimde (unit='pixels' veya 'lines') aşağı kaydırarak "${targetLabel}" satırını bul ve üzerine tıkla. Başka satıra tıklama, sonra done çağır.`;
-      await runAiCheck(3, "ai.precision_scroll_vertical", "Hassas dikey kaydırma ile gizli satırı bulma", task, async () => {
+      const task = lxT("Dikey kaydırılabilir listenin içine fareyi getirip hassas biçimde (unit='pixels' veya 'lines') aşağı kaydırarak \"{{0}}\" satırını bul ve üzerine tıkla. Başka satıra tıklama, sonra done çağır.", [targetLabel]);
+      await runAiCheck(3, "ai.precision_scroll_vertical", lx("Hassas dikey kaydırma ile gizli satırı bulma"), task, async () => {
         const r = await runTask(task, 7, 14, 60000);
         const ok = scrolled && targetClicked && wrongClicks === 0;
         return {
           ok,
-          detail: `satır=${targetIdx}, kaydı=${scrolled} (${Math.round(list.scrollTop)}px), tıklandı=${targetClicked}, yanlış=${wrongClicks}`,
-          metric: `${r.turns} tur · ${r.executed} adım`,
+          detail: lxT("satır={{0}}, kaydı={{1}} ({{2}}px), tıklandı={{3}}, yanlış={{4}}", [targetIdx, scrolled, Math.round(list.scrollTop), targetClicked, wrongClicks]),
+          metric: lxT("{{0}} tur · {{1}} adım", [r.turns, r.executed]),
         };
       });
     }
@@ -795,7 +808,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       });
       for (let i = 1; i <= 18; i++) {
         const isTarget = i === targetCol;
-        const label = isTarget ? targetLabel : `Sütun ${i}`;
+        const label = isTarget ? targetLabel : lxT("Sütun {{0}}", [i]);
         const tile = mk("button", isTarget ? "cal-ai-htile cal-ai-htile-target" : "cal-ai-htile", label);
         tile.type = "button";
         tile.addEventListener("click", () => {
@@ -809,14 +822,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         strip.append(tile);
       }
       aiArena.replaceChildren(strip);
-      const task = `Yatay kaydırılabilir kutu şeridinin içine fareyi getirip hassas biçimde (direction='right', unit='pixels' veya 'lines') sağa kaydırarak "${targetLabel}" kutusunu bul ve üzerine tıkla. Sonra done çağır.`;
-      await runAiCheck(4, "ai.precision_scroll_horizontal", "Hassas yatay kaydırma ile gizli kutuyu bulma", task, async () => {
+      const task = lxT("Yatay kaydırılabilir kutu şeridinin içine fareyi getirip hassas biçimde (direction='right', unit='pixels' veya 'lines') sağa kaydırarak \"{{0}}\" kutusunu bul ve üzerine tıkla. Sonra done çağır.", [targetLabel]);
+      await runAiCheck(4, "ai.precision_scroll_horizontal", lx("Hassas yatay kaydırma ile gizli kutuyu bulma"), task, async () => {
         const r = await runTask(task, 7, 14, 60000);
         const ok = scrolled && targetClicked && wrongClicks === 0;
         return {
           ok,
-          detail: `sütun=${targetCol}, kaydı=${scrolled} (${Math.round(strip.scrollLeft)}px), tıklandı=${targetClicked}, yanlış=${wrongClicks}`,
-          metric: `${r.turns} tur · ${r.executed} adım`,
+          detail: lxT("sütun={{0}}, kaydı={{1}} ({{2}}px), tıklandı={{3}}, yanlış={{4}}", [targetCol, scrolled, Math.round(strip.scrollLeft), targetClicked, wrongClicks]),
+          metric: lxT("{{0}} tur · {{1}} adım", [r.turns, r.executed]),
         };
       });
     }
@@ -833,7 +846,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       range.min = "0";
       range.max = "100";
       range.value = String(startVal);
-      range.setAttribute("aria-label", "AI Hedef Kaydırıcı");
+      range.setAttribute("aria-label", lx("AI Hedef Kaydırıcı"));
       range.addEventListener("input", () => {
         valBadge.textContent = `%${range.value}`;
       });
@@ -841,15 +854,15 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       for (const tk of ["0", "25", "50", "75", "100"]) ticks.append(mk("span", "", tk));
       wrap.append(valBadge, range, ticks);
       aiArena.replaceChildren(wrap);
-      const task = `Ekrandaki kaydırıcıyı (slider) sürükleyerek yaklaşık %${targetVal} değerine (±10 tolerans) getir. Sonra done çağır.`;
-      await runAiCheck(5, "ai.random_slider", "Rastgele slider değerine sürükleme", task, async () => {
+      const task = lxT("Ekrandaki kaydırıcıyı (slider) sürükleyerek yaklaşık %{{0}} değerine (±10 tolerans) getir. Sonra done çağır.", [targetVal]);
+      await runAiCheck(5, "ai.random_slider", lx("Rastgele slider değerine sürükleme"), task, async () => {
         const r = await runTask(task, 5, 10);
         const actual = Number(range.value);
         const ok = Math.abs(actual - targetVal) <= 10;
         return {
           ok,
-          detail: `başlangıç=%${startVal}, hedef=%${targetVal}, gerçek=%${actual}`,
-          metric: `${actual}/${targetVal} · ${r.turns} tur`,
+          detail: lxT("başlangıç=%{{0}}, hedef=%{{1}}, gerçek=%{{2}}", [startVal, targetVal, actual]),
+          metric: lxT("{{0}}/{{1}} · {{2}} tur", [actual, targetVal, r.turns]),
         };
       });
     }
@@ -896,15 +909,15 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       window.addEventListener("pointerup", onEnd);
       wrap.append(src, dropRow);
       aiArena.replaceChildren(wrap);
-      const task = `"${cardLabel}" kartını fareyle basılı tutup "${targetZone}" kutusunun içine sürükle ve bırak. Başka kutuya bırakma, sonra done çağır.`;
+      const task = lxT("\"{{0}}\" kartını fareyle basılı tutup \"{{1}}\" kutusunun içine sürükle ve bırak. Başka kutuya bırakma, sonra done çağır.", [cardLabel, targetZone]);
       try {
-        await runAiCheck(6, "ai.random_drag_drop", "Rastgele sürükle-bırak (3 hedef kutu)", task, async () => {
+        await runAiCheck(6, "ai.random_drag_drop", lx("Rastgele sürükle-bırak (3 hedef kutu)"), task, async () => {
           const r = await runTask(task, 5, 8);
           const ok = droppedTarget && !droppedWrong;
           return {
             ok,
-            detail: `hedef=${targetZone}, bırakıldı=${droppedTarget}, yanlış=${droppedWrong}, durum=${r.status}`,
-            metric: `${r.turns} tur · ${r.executed} adım`,
+            detail: lxT("hedef={{0}}, bırakıldı={{1}}, yanlış={{2}}, durum={{3}}", [targetZone, droppedTarget, droppedWrong, r.status]),
+            metric: lxT("{{0}} tur · {{1}} adım", [r.turns, r.executed]),
           };
         });
       } finally {
@@ -915,7 +928,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
 
     // 7. Random Turkish clear + type + submit form.
     {
-      const labels = shuffle(["Ad", "Şehir", "Not"], rng);
+      const labels = shuffle(["Ad", lx("Şehir"), "Not"], rng);
       const targetLabel = labels[randInt(rng, 0, labels.length - 1)]!;
       const token = `GÜNEŞ-${randInt(rng, 100, 999)}`;
       const submitLabel = `ONAYLA-${randInt(rng, 10, 99)}`;
@@ -942,16 +955,16 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       submitRow.append(submitBtn);
       grid.append(submitRow);
       aiArena.replaceChildren(grid);
-      const task = `"${targetLabel}" alanındaki eski metni temizle, tam olarak "${token}" yaz, diğer alanları boş bırak ve "${submitLabel}" düğmesine tıkla. Sonra done çağır.`;
-      await runAiCheck(7, "ai.random_type_form", "Rastgele formu temizle, Türkçe yaz ve gönder", task, async () => {
+      const task = lxT("\"{{0}}\" alanındaki eski metni temizle, tam olarak \"{{1}}\" yaz, diğer alanları boş bırak ve \"{{2}}\" düğmesine tıkla. Sonra done çağır.", [targetLabel, token, submitLabel]);
+      await runAiCheck(7, "ai.random_type_form", lx("Rastgele formu temizle, Türkçe yaz ve gönder"), task, async () => {
         const r = await runTask(task, 5, 10);
         const targetVal = inputs.get(targetLabel)?.value.trim() ?? "";
         const othersClean = [...inputs.entries()].every(([k, v]) => k === targetLabel || v.value.trim() === "");
         const ok = submitted && targetVal === token && othersClean;
         return {
           ok,
-          detail: `beklenen="${token}", gelen="${targetVal}", diğerleriBoş=${othersClean}, gönderildi=${submitted}`,
-          metric: `${r.turns} tur · ${r.executed} adım`,
+          detail: lxT("beklenen=\"{{0}}\", gelen=\"{{1}}\", diğerleriBoş={{2}}, gönderildi={{3}}", [token, targetVal, othersClean, submitted]),
+          metric: lxT("{{0}} tur · {{1}} adım", [r.turns, r.executed]),
         };
       });
     }
@@ -960,7 +973,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
     {
       const chkNames = shuffle(["Bildirim", "Otomatik", "Sesli Mod"], rng);
       const targetChk = chkNames[randInt(rng, 0, chkNames.length - 1)]!;
-      const options = shuffle(["Kırmızı", "Mavi", "Yeşil", "Turuncu"], rng);
+      const options = shuffle([lx("Kırmızı"), "Mavi", lx("Yeşil"), "Turuncu"], rng);
       const targetOpt = options[randInt(rng, 0, options.length - 1)]!;
       const grid = mk("div", "cal-ai-toggle-grid");
       const checks = new Map<string, HTMLInputElement>();
@@ -974,8 +987,8 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         checks.set(name, box);
       }
       const sel = mk("select", "cal-select");
-      sel.setAttribute("aria-label", "Renk seçimi");
-      const blank = mk("option", "", "Seçiniz…");
+      sel.setAttribute("aria-label", lx("Renk seçimi"));
+      const blank = mk("option", "", lx("Seçiniz…"));
       blank.value = "";
       sel.append(blank);
       for (const o of options) {
@@ -986,15 +999,15 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       sel.value = "";
       grid.append(sel);
       aiArena.replaceChildren(grid);
-      const task = `Sadece "${targetChk}" onay kutusunu işaretle (diğerlerini işaretleme) ve açılır listeden "${targetOpt}" seçeneğini seç. Sonra done çağır.`;
-      await runAiCheck(8, "ai.random_toggle_select", "Rastgele onay kutusu ve açılır liste seçimi", task, async () => {
+      const task = lxT("Sadece \"{{0}}\" onay kutusunu işaretle (diğerlerini işaretleme) ve açılır listeden \"{{1}}\" seçeneğini seç. Sonra done çağır.", [targetChk, targetOpt]);
+      await runAiCheck(8, "ai.random_toggle_select", lx("Rastgele onay kutusu ve açılır liste seçimi"), task, async () => {
         const r = await runTask(task, 5, 10);
         const chkOk = [...checks.entries()].every(([k, box]) => (k === targetChk ? box.checked : !box.checked));
         const selOk = sel.value === targetOpt;
         return {
           ok: chkOk && selOk,
-          detail: `onay=${targetChk} (ok=${chkOk}), liste="${sel.value}" (hedef="${targetOpt}")`,
-          metric: `${r.turns} tur · ${r.executed} adım`,
+          detail: lxT("onay={{0}} (ok={{1}}), liste=\"{{2}}\" (hedef=\"{{3}}\")", [targetChk, chkOk, sel.value, targetOpt]),
+          metric: lxT("{{0}} tur · {{1}} adım", [r.turns, r.executed]),
         };
       });
     }
@@ -1015,7 +1028,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       phases: [
         {
           id: "ai_vision",
-          title: PHASE_TITLES.ai_vision!,
+          title: lx(PHASE_TITLES.ai_vision!),
           passed,
           failed,
           total,
@@ -1024,7 +1037,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       checks: [...liveChecks],
     };
     lastReport = report;
-    setProgress(100, failed === 0 ? `AI Test Geçti · ${passed}/${total}` : `AI Test · ${failed} hata`);
+    setProgress(100, (failed === 0 ? lxT("AI Test Geçti · {{0}}/{{1}}", [passed, total]) : lxT("AI Test · {{0}} hata", [failed])));
     showStage("idle");
     return report;
   };
@@ -1085,7 +1098,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
     let fittedCalibration: PointerCorrection | null = null;
     let verifyStats: { meanPx: number; maxPx: number; p95Px: number; minPx: number } | null = null;
     let lockHeld = false;
-    setProgress(0, "Başlatılıyor…");
+    setProgress(0, lx("Başlatılıyor…"));
     render();
 
     const want = (phase: string): boolean => {
@@ -1096,7 +1109,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
 
     try {
       const lock = await deps.skyfall.setCalibrationLock(true);
-      if (!lock.ok) throw new Error(lock.message ?? "Fare kilidi etkinleştirilemedi.");
+      if (!lock.ok) throw new Error(lock.message ?? lx("Fare kilidi etkinleştirilemedi."));
       lockHeld = true;
 
       // Make sure Chromium UIA accessibility tree is active before any password/UIA checks.
@@ -1112,19 +1125,19 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         showStage("spatial");
         hoverRow.hidden = true;
         calTarget.hidden = false;
-        setProgress(5, "Faz 1/13 · Uzamsal kalibrasyon");
+        setProgress(5, lx("Faz 1/13 · Uzamsal kalibrasyon"));
         render();
 
-        await execCheck("cal.reset_old", "spatial", "Eski kalibrasyonu temizle ve varsayılana sıfırla", async () => {
+        await execCheck("cal.reset_old", "spatial", lx("Eski kalibrasyonu temizle ve varsayılana sıfırla"), async () => {
           const data = await probe({ op: "reset_calibration" });
           const st = deps.getState();
           if (st) deps.applyState({ ...st, config: { ...st.config, mouse: { ...st.config.mouse, calibration: data.calibration as PointerCorrection } } });
-          return { ok: data.reset === true, detail: "Eski kalibrasyon sıfırlandı (scale=1, offset=0)" };
+          return { ok: data.reset === true, detail: lx("Eski kalibrasyon sıfırlandı (scale=1, offset=0)") };
         });
 
         let primaryRect: PointerRect | null = null;
         const fitSamples: CalibrationSample[] = [];
-        await execCheck("cal.stratified_fit", "spatial", "12 bölgeli rastgele örnekleme ve yeni düzeltme hesabı", async () => {
+        await execCheck("cal.stratified_fit", "spatial", lx("12 bölgeli rastgele örnekleme ve yeni düzeltme hesabı"), async () => {
           const br = board.getBoundingClientRect();
           const targets = generateStratifiedCalibrationTargets(br.width, br.height, 26, 12, 56, rng, 18);
           let hits = 0;
@@ -1164,7 +1177,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             }
           }
           if (!primaryRect || fitSamples.length < 10) {
-            return { ok: false, detail: `Yeterli örnek toplanamadı (${fitSamples.length}/12)` };
+            return { ok: false, detail: lxT("Yeterli örnek toplanamadı ({{0}}/12)", [fitSamples.length]) };
           }
           const correction = fitPointerCorrection(fitSamples, primaryRect.width, primaryRect.height);
           const saved = await deps.skyfall.updateConfig({ mouse: { calibration: correction } });
@@ -1173,12 +1186,12 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           fittedCalibration = correction;
           return {
             ok: hits >= 10,
-            detail: `${hits}/12 isabet · X×${correction.scaleX.toFixed(3)}(${signedFixed(correction.offsetX, 1)}) Y×${correction.scaleY.toFixed(3)}(${signedFixed(correction.offsetY, 1)})`,
+            detail: lxT("{{0}}/12 isabet · X×{{1}}({{2}}) Y×{{3}}({{4}})", [hits, correction.scaleX.toFixed(3), signedFixed(correction.offsetX, 1), correction.scaleY.toFixed(3), signedFixed(correction.offsetY, 1)]),
             metric: `${hits}/12`,
           };
         });
 
-        await execCheck("cal.post_verify", "spatial", "6 yeni rastgele 16×16px mikro hedef doğrulaması", async () => {
+        await execCheck("cal.post_verify", "spatial", lx("6 yeni rastgele 16×16px mikro hedef doğrulaması"), async () => {
           const br = board.getBoundingClientRect();
           const micro = generateStratifiedCalibrationTargets(br.width, br.height, 26, 6, 64, rng, 16);
           const comps: Array<{ target: NormalizedPoint; actual: NormalizedPoint }> = [];
@@ -1219,17 +1232,17 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             }
           }
           if (!prim || comps.length < 6) {
-            return { ok: false, detail: `${hits}/6 isabet (${comps.length} ölçüldü)` };
+            return { ok: false, detail: lxT("{{0}}/6 isabet ({{1}} ölçüldü)", [hits, comps.length]) };
           }
           verifyStats = summarizeCalibrationStats(comps, prim);
           return {
             ok: hits === 6 && verifyStats.meanPx <= 3.0,
-            detail: `${hits}/6 isabet · ort ${verifyStats.meanPx.toFixed(2)} px · maks ${verifyStats.maxPx.toFixed(2)} px`,
-            metric: `${verifyStats.meanPx.toFixed(2)} px`,
+            detail: lxT("{{0}}/6 isabet · ort {{1}} px · maks {{2}} px", [hits, verifyStats.meanPx.toFixed(2), verifyStats.maxPx.toFixed(2)]),
+            metric: lxT("{{0}} px", [verifyStats.meanPx.toFixed(2)]),
           };
         });
 
-        await execCheck("cal.speed_profiles", "spatial", "İnsanlaştırılmış hız profilleri (fast / human / slow)", async () => {
+        await execCheck("cal.speed_profiles", "spatial", lx("İnsanlaştırılmış hız profilleri (fast / human / slow)"), async () => {
           calTarget.hidden = true;
           hoverRow.hidden = false;
           await sleep(40);
@@ -1271,17 +1284,17 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             (times.slow ?? 0) > (times.fast ?? 0);
           return {
             ok,
-            detail: `fast=${Math.round(times.fast ?? 0)}ms, human=${Math.round(times.human ?? 0)}ms, slow=${Math.round(times.slow ?? 0)}ms, araHareket=${moves}`,
-            metric: `${Math.round(times.slow ?? 0)} ms`,
+            detail: lxT("fast={{0}}ms, human={{1}}ms, slow={{2}}ms, araHareket={{3}}", [Math.round(times.fast ?? 0), Math.round(times.human ?? 0), Math.round(times.slow ?? 0), moves]),
+            metric: lxT("{{0}} ms", [Math.round(times.slow ?? 0)]),
           };
         });
 
-        await execCheck("cal.blue_ring_active", "spatial", "Fare kilidi & insanlaştırılmış motor bütünlüğü", async () => {
+        await execCheck("cal.blue_ring_active", "spatial", lx("Fare kilidi & insanlaştırılmış motor bütünlüğü"), async () => {
           const mouse = deps.getState()?.config.mouse;
           const ok = Boolean(lockHeld && mouse?.humanized !== false);
           return {
             ok,
-            detail: `lock=${lockHeld}, humanized=${mouse?.humanized}, profile=${mouse?.speedProfile}`,
+            detail: lxT("lock={{0}}, humanized={{1}}, profile={{2}}", [lockHeld, mouse?.humanized, mouse?.speedProfile]),
           };
         });
       }
@@ -1290,7 +1303,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("clicks")) {
         activePhase = "clicks";
         showStage("clicks");
-        setProgress(18, "Faz 2/13 · Tıklama varyantları");
+        setProgress(18, lx("Faz 2/13 · Tıklama varyantları"));
         render();
         await sleep(50);
 
@@ -1347,67 +1360,67 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         const tplPt = rectFraction(triplePara);
 
         try {
-          await execCheck("click.left", "clicks", "Sol tek tıklama", async () => {
+          await execCheck("click.left", "clicks", lx("Sol tek tıklama"), async () => {
             cState.left = false;
             await probe({ op: "pointer_click", ...padPt, button: "left", count: 1, speedProfile: "fast" });
             await sleep(40);
-            return { ok: cState.left, detail: cState.left ? "Sol tıklama alındı" : "Olay alınmadı" };
+            return { ok: cState.left, detail: (cState.left ? lx("Sol tıklama alındı") : lx("Olay alınmadı")) };
           });
-          await execCheck("click.double", "clicks", "Çift tıklama (double_click)", async () => {
+          await execCheck("click.double", "clicks", lx("Çift tıklama (double_click)"), async () => {
             cState.double = false;
             await probe({ op: "pointer_click", ...padPt, button: "left", count: 2, speedProfile: "fast" });
             await sleep(60);
-            return { ok: cState.double, detail: cState.double ? "dblclick doğrulandı" : "dblclick gelmedi" };
+            return { ok: cState.double, detail: (cState.double ? lx("dblclick doğrulandı") : lx("dblclick gelmedi")) };
           });
-          await execCheck("click.triple", "clicks", "Üçlü tıklama (paragraf seçimi)", async () => {
+          await execCheck("click.triple", "clicks", lx("Üçlü tıklama (paragraf seçimi)"), async () => {
             cState.triple = false;
             window.getSelection()?.removeAllRanges();
             await probe({ op: "pointer_click", ...tplPt, button: "left", count: 3, speedProfile: "fast" });
             await sleep(70);
             const sel = window.getSelection()?.toString() ?? "";
-            return { ok: cState.triple && sel.trim().length >= 10, detail: `detail≥3=${cState.triple}, seçilen=${sel.trim().length} kar.` };
+            return { ok: cState.triple && sel.trim().length >= 10, detail: lxT("detail≥3={{0}}, seçilen={{1}} kar.", [cState.triple, sel.trim().length]) };
           });
-          await execCheck("click.right", "clicks", "Sağ tıklama (contextmenu)", async () => {
+          await execCheck("click.right", "clicks", lx("Sağ tıklama (contextmenu)"), async () => {
             cState.right = false;
             await probe({ op: "pointer_click", ...padPt, button: "right", count: 1, speedProfile: "fast" });
             await sleep(50);
-            return { ok: cState.right, detail: cState.right ? "contextmenu alındı" : "contextmenu gelmedi" };
+            return { ok: cState.right, detail: (cState.right ? lx("contextmenu alındı") : lx("contextmenu gelmedi")) };
           });
-          await execCheck("click.middle", "clicks", "Orta tuş tıklama (middle_click)", async () => {
+          await execCheck("click.middle", "clicks", lx("Orta tuş tıklama (middle_click)"), async () => {
             cState.middle = false;
             await probe({ op: "pointer_click", ...padPt, button: "middle", count: 1, speedProfile: "fast" });
             await sleep(50);
-            return { ok: cState.middle, detail: cState.middle ? "button=1 alındı" : "Orta tuş gelmedi" };
+            return { ok: cState.middle, detail: (cState.middle ? lx("button=1 alındı") : lx("Orta tuş gelmedi")) };
           });
-          await execCheck("click.x1", "clicks", "Yan fare tuşu X1 (Geri)", async () => {
+          await execCheck("click.x1", "clicks", lx("Yan fare tuşu X1 (Geri)"), async () => {
             cState.x1 = false;
             await probe({ op: "pointer_click", ...padPt, button: "x1", count: 1, speedProfile: "fast" });
             await sleep(50);
-            return { ok: cState.x1, detail: cState.x1 ? "button=3 (X1) alındı" : "X1 olayı gelmedi" };
+            return { ok: cState.x1, detail: (cState.x1 ? lx("button=3 (X1) alındı") : lx("X1 olayı gelmedi")) };
           });
-          await execCheck("click.x2", "clicks", "Yan fare tuşu X2 (İleri)", async () => {
+          await execCheck("click.x2", "clicks", lx("Yan fare tuşu X2 (İleri)"), async () => {
             cState.x2 = false;
             await probe({ op: "pointer_click", ...padPt, button: "x2", count: 1, speedProfile: "fast" });
             await sleep(50);
-            return { ok: cState.x2, detail: cState.x2 ? "button=4 (X2) alındı" : "X2 olayı gelmedi" };
+            return { ok: cState.x2, detail: (cState.x2 ? lx("button=4 (X2) alındı") : lx("X2 olayı gelmedi")) };
           });
-          await execCheck("click.ctrl", "clicks", "Ctrl + Tıklama", async () => {
+          await execCheck("click.ctrl", "clicks", lx("Ctrl + Tıklama"), async () => {
             cState.ctrl = false;
             await probe({ op: "pointer_click", ...padPt, button: "left", count: 1, modifiers: ["ctrl"], speedProfile: "fast" });
             await sleep(50);
-            return { ok: cState.ctrl, detail: cState.ctrl ? "ctrlKey=true" : "ctrlKey gelmedi" };
+            return { ok: cState.ctrl, detail: (cState.ctrl ? lx("ctrlKey=true") : lx("ctrlKey gelmedi")) };
           });
-          await execCheck("click.shift", "clicks", "Shift + Tıklama", async () => {
+          await execCheck("click.shift", "clicks", lx("Shift + Tıklama"), async () => {
             cState.shift = false;
             await probe({ op: "pointer_click", ...padPt, button: "left", count: 1, modifiers: ["shift"], speedProfile: "fast" });
             await sleep(50);
-            return { ok: cState.shift, detail: cState.shift ? "shiftKey=true" : "shiftKey gelmedi" };
+            return { ok: cState.shift, detail: (cState.shift ? lx("shiftKey=true") : lx("shiftKey gelmedi")) };
           });
-          await execCheck("click.alt", "clicks", "Alt + Tıklama", async () => {
+          await execCheck("click.alt", "clicks", lx("Alt + Tıklama"), async () => {
             cState.alt = false;
             await probe({ op: "pointer_click", ...padPt, button: "left", count: 1, modifiers: ["alt"], speedProfile: "fast" });
             await sleep(50);
-            return { ok: cState.alt, detail: cState.alt ? "altKey=true" : "altKey gelmedi" };
+            return { ok: cState.alt, detail: (cState.alt ? lx("altKey=true") : lx("altKey gelmedi")) };
           });
           await execCheck("click.long_hold", "clicks", "Uzun basma (holdMs=320)", async () => {
             cState.holdMs = 0;
@@ -1415,15 +1428,15 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             await sleep(50);
             return {
               ok: cState.holdMs >= 220,
-              detail: `Ölçülen basılı kalma: ${Math.round(cState.holdMs)} ms`,
-              metric: `${Math.round(cState.holdMs)} ms`,
+              detail: lxT("Ölçülen basılı kalma: {{0}} ms", [Math.round(cState.holdMs)]),
+              metric: lxT("{{0}} ms", [Math.round(cState.holdMs)]),
             };
           });
           renderFlagRow(clickFlags, [
             ["Sol", cState.left],
-            ["Çift", cState.double],
-            ["Üçlü", cState.triple],
-            ["Sağ", cState.right],
+            [lx("Çift"), cState.double],
+            [lx("Üçlü"), cState.triple],
+            [lx("Sağ"), cState.right],
             ["Orta", cState.middle],
             ["X1", cState.x1],
             ["X2", cState.x2],
@@ -1447,7 +1460,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("drag")) {
         activePhase = "drag";
         showStage("drag");
-        setProgress(32, "Faz 3/13 · Sürükleme & kaydırma");
+        setProgress(32, lx("Faz 3/13 · Sürükleme & kaydırma"));
         render();
         await sleep(60);
 
@@ -1460,7 +1473,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         const ctx2d = canvas.getContext("2d");
         ctx2d?.clearRect(0, 0, canvas.width, canvas.height);
 
-        await execCheck("drag.slider_random", "drag", "Rastgele kaydırıcı (slider) sürükleme", async () => {
+        await execCheck("drag.slider_random", "drag", lx("Rastgele kaydırıcı (slider) sürükleme"), async () => {
           const targetPct = 25 + Math.floor(rng() * 61);
           const sr = slider.getBoundingClientRect();
           const from = {
@@ -1476,12 +1489,12 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           const actual = Number(slider.value);
           return {
             ok: Math.abs(actual - targetPct) <= 6,
-            detail: `hedef %${targetPct} → gerçek %${actual}`,
+            detail: lxT("hedef %{{0}} → gerçek %{{1}}", [targetPct, actual]),
             metric: `${actual}/${targetPct}`,
           };
         });
 
-        await execCheck("drag.dnd", "drag", "Sürükle-bırak (Drag & Drop)", async () => {
+        await execCheck("drag.dnd", "drag", lx("Sürükle-bırak (Drag & Drop)"), async () => {
           let dragging = false;
           let dropped = false;
           const onStart = () => { dragging = true; };
@@ -1507,14 +1520,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
               settleMs: 45,
             });
             await sleep(50);
-            return { ok: dropped, detail: dropped ? "Kutu hedefe bırakıldı" : "Hedefe düşmedi" };
+            return { ok: dropped, detail: (dropped ? lx("Kutu hedefe bırakıldı") : lx("Hedefe düşmedi")) };
           } finally {
             dragSrc.removeEventListener("pointerdown", onStart);
             window.removeEventListener("pointerup", onEnd);
           }
         });
 
-        await execCheck("drag.canvas_waypoints", "drag", "Çok noktalı tuval çizimi (3 waypoint)", async () => {
+        await execCheck("drag.canvas_waypoints", "drag", lx("Çok noktalı tuval çizimi (3 waypoint)"), async () => {
           let down = false;
           let pts = 0;
           let droppedBtn = false;
@@ -1553,8 +1566,8 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             await sleep(50);
             return {
               ok: pts >= 10 && !droppedBtn,
-              detail: `${pts} kesintisiz nokta, düşme=${droppedBtn}`,
-              metric: `${pts} nokta`,
+              detail: lxT("{{0}} kesintisiz nokta, düşme={{1}}", [pts, droppedBtn]),
+              metric: lxT("{{0}} nokta", [pts]),
             };
           } finally {
             canvas.removeEventListener("pointerdown", onD);
@@ -1609,7 +1622,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
                 (!opts.modifiers?.includes("shift") || sawShift);
               return {
                 ok: sawMask && moves >= 2 && modOk,
-                detail: `mask=${sawMask}, move=${moves}, modOk=${modOk}`,
+                detail: lxT("mask={{0}}, move={{1}}, modOk={{2}}", [sawMask, moves, modOk]),
               };
             } finally {
               altDrag.removeEventListener("pointerdown", onD);
@@ -1620,12 +1633,12 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           });
         };
 
-        await runAltDragCheck("drag.right_button", "Sağ tuşla sürükleme", { button: "right", btnMask: 2 });
-        await runAltDragCheck("drag.middle_button", "Orta tuşla sürükleme", { button: "middle", btnMask: 4 });
-        await runAltDragCheck("drag.ctrl_drag", "Ctrl + Sürükleme", { button: "left", modifiers: ["ctrl"], btnMask: 1 });
-        await runAltDragCheck("drag.shift_drag", "Shift + Sürükleme", { button: "left", modifiers: ["shift"], btnMask: 1 });
+        await runAltDragCheck("drag.right_button", lx("Sağ tuşla sürükleme"), { button: "right", btnMask: 2 });
+        await runAltDragCheck("drag.middle_button", lx("Orta tuşla sürükleme"), { button: "middle", btnMask: 4 });
+        await runAltDragCheck("drag.ctrl_drag", lx("Ctrl + Sürükleme"), { button: "left", modifiers: ["ctrl"], btnMask: 1 });
+        await runAltDragCheck("drag.shift_drag", lx("Shift + Sürükleme"), { button: "left", modifiers: ["shift"], btnMask: 1 });
 
-        await execCheck("drag.free_down_move_up", "drag", "Ayrık mouse_down → move → mouse_up jesti", async () => {
+        await execCheck("drag.free_down_move_up", "drag", lx("Ayrık mouse_down → move → mouse_up jesti"), async () => {
           let sawHeldMove = false;
           let released = false;
           const onM = (e: PointerEvent) => { if ((e.buttons & 1) !== 0) sawHeldMove = true; };
@@ -1641,14 +1654,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             await sleep(30);
             await probe({ op: "pointer_up", ...p2, button: "left" });
             await sleep(40);
-            return { ok: sawHeldMove && released, detail: `heldMove=${sawHeldMove}, released=${released}` };
+            return { ok: sawHeldMove && released, detail: lxT("heldMove={{0}}, released={{1}}", [sawHeldMove, released]) };
           } finally {
             window.removeEventListener("pointermove", onM);
             window.removeEventListener("pointerup", onU);
           }
         });
 
-        await execCheck("drag.text_select", "drag", "Paragraf üzerinde sürükleyerek metin seçme", async () => {
+        await execCheck("drag.text_select", "drag", lx("Paragraf üzerinde sürükleyerek metin seçme"), async () => {
           window.getSelection()?.removeAllRanges();
           const pr = para.getBoundingClientRect();
           await probe({
@@ -1659,10 +1672,10 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           });
           await sleep(50);
           const sel = window.getSelection()?.toString() ?? "";
-          return { ok: sel.trim().length >= 10, detail: `Seçildi: "${sel.trim().slice(0, 36)}"` };
+          return { ok: sel.trim().length >= 10, detail: lxT("Seçildi: \"{{0}}\"", [sel.trim().slice(0, 36)]) };
         });
 
-        await execCheck("drag.rubberband", "drag", "Kutu seçim (rubber-band) ile çoklu öğe seçme", async () => {
+        await execCheck("drag.rubberband", "drag", lx("Kutu seçim (rubber-band) ile çoklu öğe seçme"), async () => {
           const tiles = [...rubberband.querySelectorAll<HTMLElement>(".cal-rb-tile")];
           for (const t of tiles) t.classList.remove("cal-rb-selected");
           let startX = 0;
@@ -1698,7 +1711,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             });
             await sleep(50);
             const selected = tiles.filter((t) => t.classList.contains("cal-rb-selected")).length;
-            return { ok: selected >= 2, detail: `${selected}/${tiles.length} öğe seçildi`, metric: `${selected}/3` };
+            return { ok: selected >= 2, detail: lxT("{{0}}/{{1}} öğe seçildi", [selected, tiles.length]), metric: `${selected}/3` };
           } finally {
             rubberband.removeEventListener("pointerdown", onD);
             window.removeEventListener("pointermove", onM);
@@ -1706,7 +1719,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           }
         });
 
-        await execCheck("scroll.vertical", "drag", "Dikey yumuşak tekerlek kaydırma (aşağı/yukarı)", async () => {
+        await execCheck("scroll.vertical", "drag", lx("Dikey yumuşak tekerlek kaydırma (aşağı/yukarı)"), async () => {
           scrollV.scrollTop = 0;
           const pt = rectFraction(scrollV);
           await probe({ op: "pointer_scroll", ...pt, direction: "down", amount: 5 });
@@ -1715,10 +1728,10 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           await probe({ op: "pointer_scroll", ...pt, direction: "up", amount: 2 });
           await sleep(100);
           const upTop = scrollV.scrollTop;
-          return { ok: downTop > 40 && upTop < downTop, detail: `aşağı=${Math.round(downTop)} → yukarı=${Math.round(upTop)}` };
+          return { ok: downTop > 40 && upTop < downTop, detail: lxT("aşağı={{0}} → yukarı={{1}}", [Math.round(downTop), Math.round(upTop)]) };
         });
 
-        await execCheck("scroll.horizontal", "drag", "Yatay yumuşak tekerlek kaydırma (sağ/sol)", async () => {
+        await execCheck("scroll.horizontal", "drag", lx("Yatay yumuşak tekerlek kaydırma (sağ/sol)"), async () => {
           scrollH.scrollLeft = 0;
           const pt = rectFraction(scrollH);
           await probe({ op: "pointer_scroll", ...pt, direction: "right", amount: 5 });
@@ -1727,10 +1740,10 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           await probe({ op: "pointer_scroll", ...pt, direction: "left", amount: 2 });
           await sleep(100);
           const leftLeft = scrollH.scrollLeft;
-          return { ok: rightLeft > 20 && leftLeft < rightLeft, detail: `sağ=${Math.round(rightLeft)} → sol=${Math.round(leftLeft)}` };
+          return { ok: rightLeft > 20 && leftLeft < rightLeft, detail: lxT("sağ={{0}} → sol={{1}}", [Math.round(rightLeft), Math.round(leftLeft)]) };
         });
 
-        await execCheck("scroll.vertical_micro", "drag", "Hassas dikey mikro kaydırma (40px)", async () => {
+        await execCheck("scroll.vertical_micro", "drag", lx("Hassas dikey mikro kaydırma (40px)"), async () => {
           scrollV.scrollTop = 0;
           const pt = rectFraction(scrollV);
           await probe({ op: "pointer_scroll", ...pt, direction: "down", amount: 40, unit: "pixels" });
@@ -1741,12 +1754,12 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           const upTop = scrollV.scrollTop;
           return {
             ok: downTop >= 8 && downTop <= 110 && upTop < downTop,
-            detail: `40px aşağı=${Math.round(downTop)}px → 40px yukarı=${Math.round(upTop)}px`,
-            metric: `${Math.round(downTop)}px`,
+            detail: lxT("40px aşağı={{0}}px → 40px yukarı={{1}}px", [Math.round(downTop), Math.round(upTop)]),
+            metric: lxT("{{0}}px", [Math.round(downTop)]),
           };
         });
 
-        await execCheck("scroll.horizontal_micro", "drag", "Hassas yatay mikro kaydırma (40px)", async () => {
+        await execCheck("scroll.horizontal_micro", "drag", lx("Hassas yatay mikro kaydırma (40px)"), async () => {
           scrollH.scrollLeft = 0;
           const pt = rectFraction(scrollH);
           await probe({ op: "pointer_scroll", ...pt, direction: "right", amount: 40, unit: "pixels" });
@@ -1757,8 +1770,8 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           const leftLeft = scrollH.scrollLeft;
           return {
             ok: rightLeft >= 8 && rightLeft <= 110 && leftLeft < rightLeft,
-            detail: `40px sağ=${Math.round(rightLeft)}px → 40px sol=${Math.round(leftLeft)}px`,
-            metric: `${Math.round(rightLeft)}px`,
+            detail: lxT("40px sağ={{0}}px → 40px sol={{1}}px", [Math.round(rightLeft), Math.round(leftLeft)]),
+            metric: lxT("{{0}}px", [Math.round(rightLeft)]),
           };
         });
       }
@@ -1767,11 +1780,11 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("keyboard")) {
         activePhase = "keyboard";
         showStage("keyboard");
-        setProgress(48, "Faz 4/13 · Klavye & şifre kilidi");
+        setProgress(48, lx("Faz 4/13 · Klavye & şifre kilidi"));
         render();
         await sleep(60);
 
-        await execCheck("kb.single_keys", "keyboard", "Tekil tuşlar (Tab/Enter/Backspace/Home/End/Ok/F2/Space)", async () => {
+        await execCheck("kb.single_keys", "keyboard", lx("Tekil tuşlar (Tab/Enter/Backspace/Home/End/Ok/F2/Space)"), async () => {
           const seen = new Set<string>();
           const onK = (e: KeyboardEvent) => {
             e.preventDefault();
@@ -1789,22 +1802,22 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             await sleep(50);
             const expect = ["tab", "enter", "backspace", "home", "end", "arrowright", "arrowleft", "f2", " "];
             const hits = expect.filter((k) => seen.has(k)).length;
-            return { ok: hits >= 8, detail: `${hits}/${expect.length} tuş alındı`, metric: `${hits}/${expect.length}` };
+            return { ok: hits >= 8, detail: lxT("{{0}}/{{1}} tuş alındı", [hits, expect.length]), metric: `${hits}/${expect.length}` };
           } finally {
             keyCatcher.removeEventListener("keydown", onK);
           }
         });
 
-        await execCheck("kb.turkish_unicode", "keyboard", "Tam Türkçe Unicode yazma (type)", async () => {
+        await execCheck("kb.turkish_unicode", "keyboard", lx("Tam Türkçe Unicode yazma (type)"), async () => {
           const token = `Şırnak ğüşıöçĞÜŞİÖÇ #${Math.floor(1000 + rng() * 9000)}`;
           inpType.value = "";
           await probe({ op: "pointer_click", ...rectFraction(inpType), button: "left", count: 1, speedProfile: "fast" });
           await probe({ op: "key_type", text: token, clear: true });
           await sleep(70);
-          return { ok: inpType.value === token, detail: inpType.value === token ? `Birebir: "${token}"` : `Gelen: "${inpType.value}"` };
+          return { ok: inpType.value === token, detail: (inpType.value === token ? lxT("Birebir: \"{{0}}\"", [token]) : lxT("Gelen: \"{{0}}\"", [inpType.value])) };
         });
 
-        await execCheck("kb.paste_and_clipboard", "keyboard", "Çok satırlı yapıştırma ve pano koruma/geri yükleme", async () => {
+        await execCheck("kb.paste_and_clipboard", "keyboard", lx("Çok satırlı yapıştırma ve pano koruma/geri yükleme"), async () => {
           const sentinel = `SKYFALL_CLIP_${seed}`;
           const multi = `Satır 1 ğüşıöç ${seed}\nSatır 2 ĞÜŞİÖÇ`;
           inpPaste.value = "";
@@ -1821,7 +1834,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           const textOk = inpPaste.value.includes("Satır 1") && inpPaste.value.includes("Satır 2");
           return {
             ok: beg.matched === true && textOk && preserved,
-            detail: `yapıştır=${textOk}, panoKorundu=${preserved}`,
+            detail: lxT("yapıştır={{0}}, panoKorundu={{1}}", [textOk, preserved]),
           };
         });
 
@@ -1838,13 +1851,13 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             await probe({ op: "pointer_click", ...rectFraction(inpSubmit), button: "left", count: 1, speedProfile: "fast" });
             await probe({ op: "key_type", text: val, clear: true, submit: true });
             await sleep(70);
-            return { ok: submitted === val, detail: submitted === val ? `Submit="${submitted}"` : `Gelen="${submitted}"` };
+            return { ok: submitted === val, detail: (submitted === val ? lxT("Submit=\"{{0}}\"", [submitted]) : lxT("Gelen=\"{{0}}\"", [submitted])) };
           } finally {
             submitForm.removeEventListener("submit", onSub);
           }
         });
 
-        await execCheck("kb.hotkeys", "keyboard", "Düzenleme kısayolları (Ctrl+A/C/V/Z/Y)", async () => {
+        await execCheck("kb.hotkeys", "keyboard", lx("Düzenleme kısayolları (Ctrl+A/C/V/Z/Y)"), async () => {
           const orig = `Kısayol_${seed.slice(0, 4)}`;
           inpEdit.value = orig;
           await probe({ op: "pointer_click", ...rectFraction(inpEdit), button: "left", count: 1, speedProfile: "fast" });
@@ -1869,14 +1882,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             const afterRedo = inpEdit.value;
             return {
               ok: cleared && pasted,
-              detail: `sil=${cleared}, yapıştır=${pasted}, undo="${afterUndo}", redo="${afterRedo}"`,
+              detail: lxT("sil={{0}}, yapıştır={{1}}, undo=\"{{2}}\", redo=\"{{3}}\"", [cleared, pasted, afterUndo, afterRedo]),
             };
           } finally {
             await probe({ op: "clipboard_verify_restore", sentinel: sent }).catch(() => {});
           }
         });
 
-        await execCheck("kb.key_down_up", "keyboard", "Tuş basılı tutma/bırakma (key_down Shift + 3×Ok)", async () => {
+        await execCheck("kb.key_down_up", "keyboard", lx("Tuş basılı tutma/bırakma (key_down Shift + 3×Ok)"), async () => {
           inpEdit.value = "ABCDEF";
           inpEdit.focus();
           inpEdit.setSelectionRange(0, 0);
@@ -1892,17 +1905,17 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           }
           await sleep(40);
           const len = (inpEdit.selectionEnd ?? 0) - (inpEdit.selectionStart ?? 0);
-          return { ok: len === 3, detail: `Seçilen karakter: ${len} (beklenen 3)`, metric: `${len} kar.` };
+          return { ok: len === 3, detail: lxT("Seçilen karakter: {{0}} (beklenen 3)", [len]), metric: lxT("{{0}} kar.", [len]) };
         });
 
-        await execCheck("kb.password_lock", "keyboard", "Şifre alanı algılama ve SECURE_FIELD_DENIED kilidi", async () => {
+        await execCheck("kb.password_lock", "keyboard", lx("Şifre alanı algılama ve SECURE_FIELD_DENIED kilidi"), async () => {
           inpPassword.focus();
           await sleep(120);
           const res = await probe({ op: "probe_secure_field" });
           inpPassword.blur();
           return {
             ok: res.secure === true && res.gateBlockedAll === true,
-            detail: `secure=${res.secure} (${res.method}), gateBlockedAll=${res.gateBlockedAll}`,
+            detail: lxT("secure={{0}} ({{1}}), gateBlockedAll={{2}}", [res.secure, res.method, res.gateBlockedAll]),
           };
         });
       }
@@ -1911,9 +1924,9 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("window")) {
         activePhase = "window";
         showStage("os");
-        osTitle.textContent = "Faz 5 · Pencere Yönetimi";
-        osDetail.textContent = "Ayrılmış test penceresiyle taşıma, boyut, 6× snap, always_on_top, max/min/restore, kapat…";
-        setProgress(58, "Faz 5/13 · Pencere yönetimi");
+        osTitle.textContent = lx("Faz 5 · Pencere Yönetimi");
+        osDetail.textContent = lx("Ayrılmış test penceresiyle taşıma, boyut, 6× snap, always_on_top, max/min/restore, kapat…");
+        setProgress(58, lx("Faz 5/13 · Pencere yönetimi"));
         render();
         const res = await probe({ op: "window_suite", seed });
         for (const c of (res.checks as CalibrationCheckResult[]) ?? []) addCheck(c);
@@ -1923,9 +1936,9 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("os")) {
         activePhase = "os";
         showStage("os");
-        osTitle.textContent = "Faz 6 · Görev Çubuğu, Kabuk & OS";
-        osDetail.textContent = "UIA/taskbar taraması, sistem bilgisi, PowerShell ve uygulama başlat/kapat…";
-        setProgress(66, "Faz 6/13 · Kabuk & OS");
+        osTitle.textContent = lx("Faz 6 · Görev Çubuğu, Kabuk & OS");
+        osDetail.textContent = lx("UIA/taskbar taraması, sistem bilgisi, PowerShell ve uygulama başlat/kapat…");
+        setProgress(66, lx("Faz 6/13 · Kabuk & OS"));
         render();
         const res = await probe({ op: "os_suite", seed });
         for (const c of (res.checks as CalibrationCheckResult[]) ?? []) addCheck(c);
@@ -1935,9 +1948,9 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("fs")) {
         activePhase = "fs";
         showStage("os");
-        osTitle.textContent = "Faz 7 · Dosya Sistemi & Arşiv";
-        osDetail.textContent = "Geçici korumalı klasörde yaz/ekle/oku, taşı, ara, geri dönüşüm, ZIP + SHA-256…";
-        setProgress(73, "Faz 7/13 · Dosya & arşiv");
+        osTitle.textContent = lx("Faz 7 · Dosya Sistemi & Arşiv");
+        osDetail.textContent = lx("Geçici korumalı klasörde yaz/ekle/oku, taşı, ara, geri dönüşüm, ZIP + SHA-256…");
+        setProgress(73, lx("Faz 7/13 · Dosya & arşiv"));
         render();
         const res = await probe({ op: "fs_suite", seed });
         for (const c of (res.checks as CalibrationCheckResult[]) ?? []) addCheck(c);
@@ -1947,19 +1960,19 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("web")) {
         activePhase = "web";
         showStage("web");
-        setProgress(79, "Faz 8/13 · Form & ofis");
+        setProgress(79, lx("Faz 8/13 · Form & ofis"));
         render();
         await sleep(50);
 
-        await execCheck("web.tab_form", "web", "Çok alanlı Tab + Enter form doldurma", async () => {
+        await execCheck("web.tab_form", "web", lx("Çok alanlı Tab + Enter form doldurma"), async () => {
           formA.value = "";
           formB.value = "";
-          formStatus.textContent = "Form hazır";
+          formStatus.textContent = lx("Form hazır");
           let captured = { a: "", b: "" };
           const onSub = (e: Event) => {
             e.preventDefault();
             captured = { a: formA.value, b: formB.value };
-            formStatus.textContent = "Gönderildi";
+            formStatus.textContent = lx("Gönderildi");
           };
           webForm.addEventListener("submit", onSub);
           try {
@@ -1972,13 +1985,13 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             await sleep(45);
             await probe({ op: "key_type", text: tb, submit: true });
             await sleep(80);
-            return { ok: captured.a === ta && captured.b === tb, detail: `A="${captured.a}" B="${captured.b}"` };
+            return { ok: captured.a === ta && captured.b === tb, detail: lxT("A=\"{{0}}\" B=\"{{1}}\"", [captured.a, captured.b]) };
           } finally {
             webForm.removeEventListener("submit", onSub);
           }
         });
 
-        await execCheck("web.dropdown_escape", "web", "Açılır kutu + Esc ile kapatma", async () => {
+        await execCheck("web.dropdown_escape", "web", lx("Açılır kutu + Esc ile kapatma"), async () => {
           popup.hidden = false;
           dropdown.value = "a";
           let dismissed = false;
@@ -1995,14 +2008,14 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             dropdown.value = "b";
             await probe({ op: "key_press", key: "escape" });
             await sleep(40);
-            return { ok: dismissed && dropdown.value === "b", detail: `select=${dropdown.value}, escKapat=${dismissed}` };
+            return { ok: dismissed && dropdown.value === "b", detail: lxT("select={{0}}, escKapat={{1}}", [dropdown.value, dismissed]) };
           } finally {
             window.removeEventListener("keydown", onEsc, true);
             popup.hidden = false;
           }
         });
 
-        await execCheck("web.richtext_grid", "web", "Biçim kısayolları (Ctrl+B/I/U) ve hücre geçişi", async () => {
+        await execCheck("web.richtext_grid", "web", lx("Biçim kısayolları (Ctrl+B/I/U) ve hücre geçişi"), async () => {
           const fmt = new Set<string>();
           const onK = (e: KeyboardEvent) => {
             if (!e.ctrlKey) return;
@@ -2025,13 +2038,13 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             await probe({ op: "key_press", key: "tab" });
             await sleep(40);
             const movedToGrid1 = document.activeElement === grid1;
-            return { ok: fmt.size === 3 && movedToGrid1, detail: `biçim=${fmt.size}/3 [${[...fmt].join(",")}], hücreTab=${movedToGrid1}` };
+            return { ok: fmt.size === 3 && movedToGrid1, detail: lxT("biçim={{0}}/3 [{{1}}], hücreTab={{2}}", [fmt.size, [...fmt].join(","), movedToGrid1]) };
           } finally {
             richText.removeEventListener("keydown", onK);
           }
         });
 
-        await execCheck("web.kanban_timeline", "web", "Kanban kart taşıma ve zaman çizelgesi ayarı", async () => {
+        await execCheck("web.kanban_timeline", "web", lx("Kanban kart taşıma ve zaman çizelgesi ayarı"), async () => {
           let dragOn = false;
           let movedCard = false;
           const onD = () => { dragOn = true; };
@@ -2063,7 +2076,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
             });
             await sleep(40);
             const actual = Number(timeline.value);
-            return { ok: movedCard && Math.abs(actual - targetPct) <= 8, detail: `kanban=${movedCard}, timeline=${actual}/${targetPct}` };
+            return { ok: movedCard && Math.abs(actual - targetPct) <= 8, detail: lxT("kanban={{0}}, timeline={{1}}/{{2}}", [movedCard, actual, targetPct]) };
           } finally {
             kanbanCard.removeEventListener("pointerdown", onD);
             window.removeEventListener("pointerup", onU);
@@ -2075,11 +2088,11 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("ide")) {
         activePhase = "ide";
         showStage("ide");
-        setProgress(84, "Faz 9/13 · IDE & zoom");
+        setProgress(84, lx("Faz 9/13 · IDE & zoom"));
         render();
         await sleep(40);
 
-        await execCheck("ide.hotkeys", "ide", "IDE kısayolları (Ctrl+P/G/H, Ctrl+/, Alt+↑/↓)", async () => {
+        await execCheck("ide.hotkeys", "ide", lx("IDE kısayolları (Ctrl+P/G/H, Ctrl+/, Alt+↑/↓)"), async () => {
           const got = new Set<string>();
           const onK = (e: KeyboardEvent) => {
             if (e.ctrlKey || e.altKey) e.preventDefault();
@@ -2115,20 +2128,20 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
               ["Alt+↑", got.has("alt+up")],
               ["Alt+↓", got.has("alt+down")],
             ]);
-            return { ok: got.size === 6, detail: `${got.size}/6 IDE kısayolu alındı`, metric: `${got.size}/6` };
+            return { ok: got.size === 6, detail: lxT("{{0}}/6 IDE kısayolu alındı", [got.size]), metric: `${got.size}/6` };
           } finally {
             ideCatcher.removeEventListener("keydown", onK);
           }
         });
 
-        await execCheck("ide.zoom_micro", "ide", "Küçük mikro hedef isabeti", async () => {
+        await execCheck("ide.zoom_micro", "ide", lx("Küçük mikro hedef isabeti"), async () => {
           let hit = false;
           const onC = () => { hit = true; };
           zoomTarget.addEventListener("click", onC, { once: true });
           await probe({ op: "pointer_click", ...rectFraction(zoomTarget), button: "left", count: 1, speedProfile: "fast" });
           await sleep(40);
           zoomTarget.removeEventListener("click", onC);
-          return { ok: hit, detail: hit ? "12×12 px mikro hedef vuruldu" : "Hedef ıskalandı" };
+          return { ok: hit, detail: (hit ? lx("12×12 px mikro hedef vuruldu") : lx("Hedef ıskalandı")) };
         });
       }
 
@@ -2136,7 +2149,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("uia")) {
         activePhase = "uia";
         showStage("uia");
-        setProgress(88, "Faz 10/13 · UIA 8 pattern");
+        setProgress(88, lx("Faz 10/13 · UIA 8 pattern"));
         render();
         await probe({ op: "enable_accessibility" }).catch(() => {});
         await sleep(160);
@@ -2148,44 +2161,44 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         uiaExpandBtn.setAttribute("aria-expanded", "false");
         uiaScrollbox.scrollTop = 0;
 
-        await execCheck("uia.invoke", "uia", "UIA Invoke (düğme tetikleme)", async () => {
+        await execCheck("uia.invoke", "uia", lx("UIA Invoke (düğme tetikleme)"), async () => {
           let clicked = 0;
           const onC = () => { clicked++; };
           uiaBtn.addEventListener("click", onC);
           try {
             await probe({ op: "uia_probe", kind: "invoke", ...rectFraction(uiaBtn) });
             await sleep(50);
-            return { ok: clicked >= 1, detail: `Invoke tıklama=${clicked}` };
+            return { ok: clicked >= 1, detail: lxT("Invoke tıklama={{0}}", [clicked]) };
           } finally {
             uiaBtn.removeEventListener("click", onC);
           }
         });
 
-        await execCheck("uia.set_value", "uia", "UIA SetValue (doğrudan değer atama)", async () => {
+        await execCheck("uia.set_value", "uia", lx("UIA SetValue (doğrudan değer atama)"), async () => {
           const val = `UIA_${seed.slice(0, 6)}`;
           await probe({ op: "uia_probe", kind: "set_value", ...rectFraction(uiaInput), text: val });
           await sleep(50);
-          return { ok: uiaInput.value === val, detail: `value="${uiaInput.value}"` };
+          return { ok: uiaInput.value === val, detail: lxT("value=\"{{0}}\"", [uiaInput.value]) };
         });
 
-        await execCheck("uia.toggle", "uia", "UIA Toggle (onay kutusu değiştirme)", async () => {
+        await execCheck("uia.toggle", "uia", lx("UIA Toggle (onay kutusu değiştirme)"), async () => {
           await probe({ op: "uia_probe", kind: "toggle", ...rectFraction(uiaCheck) });
           await sleep(50);
-          return { ok: uiaCheck.checked === true, detail: `checked=${uiaCheck.checked}` };
+          return { ok: uiaCheck.checked === true, detail: lxT("checked={{0}}", [uiaCheck.checked]) };
         });
 
-        await execCheck("uia.select", "uia", "UIA Select (radyo öğesi seçme)", async () => {
+        await execCheck("uia.select", "uia", lx("UIA Select (radyo öğesi seçme)"), async () => {
           await probe({ op: "uia_probe", kind: "select", ...rectFraction(uiaRadio) });
           await sleep(50);
-          return { ok: uiaRadio.checked === true, detail: `selected=${uiaRadio.checked}` };
+          return { ok: uiaRadio.checked === true, detail: lxT("selected={{0}}", [uiaRadio.checked]) };
         });
 
         let usedExpandFallback = false;
-        await execCheck("uia.expand", "uia", "UIA Expand (açılır öğeyi genişletme)", async () => {
+        await execCheck("uia.expand", "uia", lx("UIA Expand (açılır öğeyi genişletme)"), async () => {
           try {
             await probe({ op: "uia_probe", kind: "expand", ...rectFraction(uiaSummary) });
             await sleep(50);
-            if (uiaDetails.open) return { ok: true, detail: "details.open=true" };
+            if (uiaDetails.open) return { ok: true, detail: lx("details.open=true") };
           } catch {
             // Fall through to aria-expanded button.
           }
@@ -2193,30 +2206,30 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           await probe({ op: "uia_probe", kind: "expand", ...rectFraction(uiaExpandBtn) });
           await sleep(50);
           const ok = uiaExpandBtn.getAttribute("aria-expanded") === "true";
-          return { ok, detail: `aria-expanded=${uiaExpandBtn.getAttribute("aria-expanded")}` };
+          return { ok, detail: lxT("aria-expanded={{0}}", [uiaExpandBtn.getAttribute("aria-expanded")]) };
         });
 
-        await execCheck("uia.collapse", "uia", "UIA Collapse (açılır öğeyi daraltma)", async () => {
+        await execCheck("uia.collapse", "uia", lx("UIA Collapse (açılır öğeyi daraltma)"), async () => {
           if (!usedExpandFallback) {
             await probe({ op: "uia_probe", kind: "collapse", ...rectFraction(uiaSummary) });
             await sleep(50);
-            return { ok: uiaDetails.open === false, detail: `details.open=${uiaDetails.open}` };
+            return { ok: uiaDetails.open === false, detail: lxT("details.open={{0}}", [uiaDetails.open]) };
           }
           await probe({ op: "uia_probe", kind: "collapse", ...rectFraction(uiaExpandBtn) });
           await sleep(50);
           const ok = uiaExpandBtn.getAttribute("aria-expanded") === "false";
-          return { ok, detail: `aria-expanded=${uiaExpandBtn.getAttribute("aria-expanded")}` };
+          return { ok, detail: lxT("aria-expanded={{0}}", [uiaExpandBtn.getAttribute("aria-expanded")]) };
         });
 
-        await execCheck("uia.focus", "uia", "UIA Focus (doğrudan klavye odağı)", async () => {
+        await execCheck("uia.focus", "uia", lx("UIA Focus (doğrudan klavye odağı)"), async () => {
           uiaBtn.focus();
           await probe({ op: "uia_probe", kind: "focus", ...rectFraction(uiaFocus) });
           await sleep(50);
           const ok = document.activeElement === uiaFocus;
-          return { ok, detail: `focused=${ok}` };
+          return { ok, detail: lxT("focused={{0}}", [ok]) };
         });
 
-        await execCheck("uia.scroll_into_view", "uia", "UIA ScrollIntoView (gizli öğeyi görünür yapma)", async () => {
+        await execCheck("uia.scroll_into_view", "uia", lx("UIA ScrollIntoView (gizli öğeyi görünür yapma)"), async () => {
           uiaScrollbox.scrollTop = 0;
           await sleep(30);
           const sbRect = uiaScrollbox.getBoundingClientRect();
@@ -2231,7 +2244,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           });
           await sleep(80);
           const ok = uiaScrollbox.scrollTop > 0;
-          return { ok, detail: `scrollTop=${Math.round(uiaScrollbox.scrollTop)} px` };
+          return { ok, detail: lxT("scrollTop={{0}} px", [Math.round(uiaScrollbox.scrollTop)]) };
         });
       }
 
@@ -2239,7 +2252,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("vision")) {
         activePhase = "vision";
         showStage("vision");
-        setProgress(92, "Faz 11/13 · DXGI & OCR");
+        setProgress(92, lx("Faz 11/13 · DXGI & OCR"));
         render();
         await sleep(50);
 
@@ -2276,10 +2289,10 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("wait")) {
         activePhase = "wait";
         showStage("vision");
-        setProgress(96, "Faz 12/13 · Reaktif bekleme");
+        setProgress(96, lx("Faz 12/13 · Reaktif bekleme"));
         render();
 
-        await execCheck("wait.change", "wait", "Ekran değişimi bekleme (wait_for change)", async () => {
+        await execCheck("wait.change", "wait", lx("Ekran değişimi bekleme (wait_for change)"), async () => {
           flashBox.classList.remove("cal-flash-lit");
           await sleep(100);
           const timer = window.setTimeout(() => {
@@ -2287,27 +2300,27 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           }, 180);
           try {
             const res = await probe({ op: "wait_for_probe", kind: "change", timeoutMs: 3000, threshold: 0.003 });
-            return { ok: res.matched === true, detail: `matched=${res.matched}, diff=${res.diff ?? "?"}, elapsed=${res.elapsedMs ?? "?"}ms` };
+            return { ok: res.matched === true, detail: lxT("matched={{0}}, diff={{1}}, elapsed={{2}}ms", [res.matched, (res.diff ?? "?"), (res.elapsedMs ?? "?")]) };
           } finally {
             window.clearTimeout(timer);
           }
         });
 
-        await execCheck("wait.window", "wait", "Pencere başlığı bekleme (wait_for window)", async () => {
-          const res = await probe({ op: "wait_for_probe", kind: "window", title: "Skyfall", timeoutMs: 2000 });
-          return { ok: res.matched === true, detail: `title="${res.title ?? "-"}"` };
+        await execCheck("wait.window", "wait", lx("Pencere başlığı bekleme (wait_for window)"), async () => {
+          const res = await probe({ op: "wait_for_probe", kind: "window", title: lx("Skyfall"), timeoutMs: 2000 });
+          return { ok: res.matched === true, detail: lxT("title=\"{{0}}\"", [(res.title ?? "-")]) };
         });
 
         await execCheck("wait.stable", "wait", "Ekran sabitlenme bekleme (wait_for stable)", async () => {
           const res = await probe({ op: "wait_for_probe", kind: "stable", stableMs: 180, timeoutMs: 3000 });
-          return { ok: res.matched === true, detail: `matched=${res.matched}, elapsed=${res.elapsedMs ?? "?"}ms` };
+          return { ok: res.matched === true, detail: lxT("matched={{0}}, elapsed={{1}}ms", [res.matched, (res.elapsedMs ?? "?")]) };
         });
 
-        await execCheck("wait.fixed", "wait", "Sabit kısa bekleme doğruluğu (wait 120ms)", async () => {
+        await execCheck("wait.fixed", "wait", lx("Sabit kısa bekleme doğruluğu (wait 120ms)"), async () => {
           const t0 = performance.now();
           await sleep(120);
           const dt = Math.round(performance.now() - t0);
-          return { ok: dt >= 90 && dt <= 600, detail: `elapsed=${dt} ms`, metric: `${dt} ms` };
+          return { ok: dt >= 90 && dt <= 600, detail: lxT("elapsed={{0}} ms", [dt]), metric: lxT("{{0}} ms", [dt]) };
         });
       }
 
@@ -2315,9 +2328,9 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       if (want("system")) {
         activePhase = "system";
         showStage("os");
-        osTitle.textContent = "Faz 13 · Ses, Medya, Kasa & Güvenlik";
-        osDetail.textContent = "Ses seviyesi (geri yüklemeli), akıllı kısma, SAPI, DPAPI kasa ve güvenlik kapısı…";
-        setProgress(98, "Faz 13/13 · Ses & güvenlik");
+        osTitle.textContent = lx("Faz 13 · Ses, Medya, Kasa & Güvenlik");
+        osDetail.textContent = lx("Ses seviyesi (geri yüklemeli), akıllı kısma, SAPI, DPAPI kasa ve güvenlik kapısı…");
+        setProgress(98, lx("Faz 13/13 · Ses & güvenlik"));
         render();
         const res = await probe({ op: "audio_system_suite" });
         for (const c of (res.checks as CalibrationCheckResult[]) ?? []) addCheck(c);
@@ -2333,7 +2346,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         const passedCnt = items.filter((c) => c.ok).length;
         phases.push({
           id: pid,
-          title: PHASE_TITLES[pid] ?? pid,
+          title: lx(PHASE_TITLES[pid] ?? pid),
           passed: passedCnt,
           failed: items.length - passedCnt,
           total: items.length,
@@ -2355,12 +2368,12 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
         phases,
         checks: [...liveChecks],
       };
-      setProgress(100, failed === 0 ? `Tamamlandı · ${passed}/${total} geçti` : `Tamamlandı · ${failed} hata`);
+      setProgress(100, (failed === 0 ? lxT("Tamamlandı · {{0}}/{{1}} geçti", [passed, total]) : lxT("Tamamlandı · {{0}} hata", [failed])));
       showStage("idle");
       return lastReport;
     } catch (err) {
-      notice = { text: err instanceof Error ? err.message : "Kalibrasyon başarısız.", tone: "error" };
-      setProgress(0, "Hata");
+      notice = { text: (err instanceof Error ? err.message : lx("Kalibrasyon başarısız.")), tone: "error" };
+      setProgress(0, lx("Hata"));
       showStage("idle");
       return {
         ok: false,
@@ -2394,7 +2407,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
     notice = null;
     if (!lastReport) {
       liveChecks = [];
-      setProgress(0, "Hazır");
+      setProgress(0, lx("Hazır"));
     }
     showStage("idle");
     backdrop.hidden = false;
@@ -2415,10 +2428,10 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       deps.applyState(result.state);
       lastReport = null;
       liveChecks = [];
-      notice = { text: "Kalibrasyon sıfırlandı; varsayılan eşleme kullanılıyor.", tone: "ok" };
-      if (backdrop.hidden) deps.setSaveStatus("Kalibrasyon sıfırlandı.", "ok");
+      notice = { text: lx("Kalibrasyon sıfırlandı; varsayılan eşleme kullanılıyor."), tone: "ok" };
+      if (backdrop.hidden) deps.setSaveStatus(lx("Kalibrasyon sıfırlandı."), "ok");
     } else {
-      notice = { text: result.errors[0] ?? "Kalibrasyon sıfırlanamadı.", tone: "error" };
+      notice = { text: (result.errors[0] ?? lx("Kalibrasyon sıfırlanamadı.")), tone: "error" };
       if (backdrop.hidden) deps.setSaveStatus(notice.text, "error");
     }
     if (!backdrop.hidden) render();

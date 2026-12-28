@@ -1,4 +1,5 @@
 import type { AgentMode } from "../config/schema.ts";
+import { appendAgentPreset, type AgentPresetPrompt } from "../agents/presets.ts";
 import {
   ActionParseError,
   ActionStreamParser,
@@ -82,6 +83,8 @@ export interface SessionOptions {
     options?: CaptureFrameRequest,
   ) => Promise<ProviderImage | null> | ProviderImage | null;
   mode?: AgentMode;
+  /** Active user-authored agent preset injected into every planner prompt. */
+  agentPreset?: AgentPresetPrompt | null;
   maxSteps?: number;
   maxTurns?: number;
   /** Character budget before older tool-loop turns are compacted (default 32000). */
@@ -496,6 +499,10 @@ export class AgentSession {
         promptContext = null;
       }
     }
+    const agentPreset = this.options.agentPreset ?? null;
+    if (agentPreset) {
+      promptContext = { ...(promptContext ?? {}), agentPreset };
+    }
 
     // 2. Native multi-turn tool-calling path (OpenAI-compatible & Anthropic).
     if (typeof this.options.provider.turn === "function") {
@@ -546,7 +553,9 @@ export class AgentSession {
   ): Promise<SessionResult> {
     const signal = this.options.signal;
     const turnFn = this.options.provider.turn!.bind(this.options.provider);
-    const messages: ProviderMessage[] = [{ role: "system", content: TOOL_SYSTEM_PROMPT }];
+    const messages: ProviderMessage[] = [
+      { role: "system", content: appendAgentPreset(TOOL_SYSTEM_PROMPT, this.options.agentPreset) },
+    ];
     let attachFrames = true;
     let screenshotRejected = false;
     let activeZoom: ZoomRegion | null = null;

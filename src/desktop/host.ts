@@ -20,6 +20,7 @@ import {
   saveConfig,
 } from "../config/store.ts";
 import { VaultDecryptError, type SecretVault } from "../config/vault.ts";
+import { activeAgentPreset, appendAgentPreset } from "../agents/presets.ts";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { SafetyGate, type SafetyDecision } from "../core/safety.ts";
@@ -2478,6 +2479,7 @@ export class AgentHost {
       executor,
       safetyGate: new SafetyGate(config.safety.rules),
       mode,
+      agentPreset: activeAgentPreset(config.agent),
       maxTurns: config.agent.maxTurns,
       maxSteps: config.agent.maxStepsPerTask,
       signal: controller.signal,
@@ -4567,12 +4569,13 @@ export class AgentHost {
         // Memory context is best effort; voice must still work without it.
       }
     }
-    return buildGeminiLiveSystemInstruction({
+    const base = buildGeminiLiveSystemInstruction({
       platform: process.platform,
       ...(facts === undefined ? {} : { facts }),
       ...(preferences === undefined ? {} : { preferences }),
       ...(session === undefined ? {} : { session }),
     });
+    return appendAgentPreset(base, activeAgentPreset(this.config.agent));
   }
 
   private createGeminiClient(

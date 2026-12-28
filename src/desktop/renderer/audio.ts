@@ -1,3 +1,5 @@
+import { lx } from "./i18n.ts";
+
 // Renderer-side microphone capture, voice activity detection and WAV
 // encoding for Skyfall's continuous live voice loop. Audio stays in memory:
 // float samples are turned into 16 kHz mono PCM16 WAV and handed to the main
@@ -252,7 +254,7 @@ export class VoiceAudioEngine {
 
   private async startInternal(token: number): Promise<void> {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-      throw Object.assign(new Error("Mikrofon API'si kullanılamıyor."), { code: "mic_unavailable" });
+      throw Object.assign(new Error(lx("Mikrofon API'si kullanılamıyor.")), { code: "mic_unavailable" });
     }
     let stream: MediaStream;
     try {
@@ -271,15 +273,15 @@ export class VoiceAudioEngine {
         throw Object.assign(new Error("Mikrofon izni reddedildi."), { code: "mic_denied" });
       }
       if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-        throw Object.assign(new Error("Mikrofon bulunamadı."), { code: "mic_not_found" });
+        throw Object.assign(new Error(lx("Mikrofon bulunamadı.")), { code: "mic_not_found" });
       }
       if (name === "NotReadableError" || name === "TrackStartError") {
-        throw Object.assign(new Error("Mikrofon başka bir uygulama tarafından kullanılıyor."), {
+        throw Object.assign(new Error(lx("Mikrofon başka bir uygulama tarafından kullanılıyor.")), {
           code: "mic_busy",
         });
       }
       throw Object.assign(
-        new Error(error instanceof Error ? error.message : "Mikrofon açılamadı."),
+        new Error(error instanceof Error ? error.message : lx("Mikrofon açılamadı.")),
         { code: "mic_failed" },
       );
     }
@@ -287,14 +289,14 @@ export class VoiceAudioEngine {
     // permission prompt / device acquisition was in flight.
     if (token !== this.startToken) {
       stopTracks(stream);
-      throw Object.assign(new Error("Mikrofon başlatma iptal edildi."), { code: "mic_stopped" });
+      throw Object.assign(new Error(lx("Mikrofon başlatma iptal edildi.")), { code: "mic_stopped" });
     }
     let ctx: AudioContext | null = null;
     try {
       const Ctor =
         window.AudioContext ??
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctor) throw new Error("Web Audio kullanılamıyor.");
+      if (!Ctor) throw new Error(lx("Web Audio kullanılamıyor."));
       ctx = new Ctor({ latencyHint: "interactive" });
       if (ctx.state === "suspended") {
         await ctx.resume().catch(() => {});
@@ -339,7 +341,7 @@ export class VoiceAudioEngine {
       }
       if ((error as { code?: unknown } | null)?.code === "mic_stopped") throw error;
       throw Object.assign(
-        new Error(error instanceof Error ? error.message : "Mikrofon hattı kurulamadı."),
+        new Error(error instanceof Error ? error.message : lx("Mikrofon hattı kurulamadı.")),
         { code: "mic_failed" },
       );
     }

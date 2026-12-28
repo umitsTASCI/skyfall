@@ -7,6 +7,96 @@ export const AGENT_MODES = ["dry_run", "guide", "background", "drive", "live"] a
 export type AgentMode = (typeof AGENT_MODES)[number];
 export const CONFIG_LEVELS = ["basic", "advanced", "expert"] as const;
 export type ConfigLevel = (typeof CONFIG_LEVELS)[number];
+export const THEME_IDS = [
+  "dark",
+  "light",
+  "system",
+  "midnight",
+  "ember",
+  "paper",
+  "forest",
+  "synthwave",
+  "terminal",
+  "nord",
+  "sakura",
+  "ocean",
+  "sunset",
+  "sepia",
+  "mono",
+  "aurora",
+  "frost",
+  "crimson",
+  "mint",
+  "custom",
+] as const;
+export type ThemeId = (typeof THEME_IDS)[number];
+export const CUSTOM_THEME_PATTERNS = [
+  "none",
+  "grid",
+  "dots",
+  "noise",
+  "waves",
+  "scanlines",
+  "aurora",
+] as const;
+export type CustomThemePattern = (typeof CUSTOM_THEME_PATTERNS)[number];
+export const CUSTOM_THEME_FONTS = ["system", "rounded", "serif", "mono", "condensed"] as const;
+export type CustomThemeFont = (typeof CUSTOM_THEME_FONTS)[number];
+export const CUSTOM_THEME_FITS = ["cover", "contain", "tile"] as const;
+export type CustomThemeFit = (typeof CUSTOM_THEME_FITS)[number];
+
+export interface CustomThemeConfig {
+  name: string;
+  base: "dark" | "light";
+  accent: string;
+  background: string;
+  backgroundAccent: string;
+  gradientStrength: number;
+  pattern: CustomThemePattern;
+  patternOpacity: number;
+  backgroundImage: string;
+  backgroundFit: CustomThemeFit;
+  backgroundBlur: number;
+  backgroundDim: number;
+  surfaceOpacity: number;
+  radius: number;
+  font: CustomThemeFont;
+  glow: number;
+  shadow: number;
+}
+
+export interface AgentPreset {
+  id: string;
+  name: string;
+  instructions: string;
+}
+
+export const AGENT_PRESET_LIMIT = 40;
+export const CUSTOM_THEME_IMAGE_MAX_CHARS = 2_500_000;
+const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const CUSTOM_THEME_IMAGE_PATTERN = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/;
+const AGENT_PRESET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+export const DEFAULT_CUSTOM_THEME: CustomThemeConfig = {
+  name: "My Theme",
+  base: "dark",
+  accent: "#6ea8ff",
+  background: "#0e1420",
+  backgroundAccent: "#3a2a6b",
+  gradientStrength: 70,
+  pattern: "aurora",
+  patternOpacity: 26,
+  backgroundImage: "",
+  backgroundFit: "cover",
+  backgroundBlur: 0,
+  backgroundDim: 42,
+  surfaceOpacity: 82,
+  radius: 14,
+  font: "system",
+  glow: 45,
+  shadow: 55,
+};
+
 export type ProviderPreset = string;
 export type ProviderTransport = "direct" | "auto" | "gateway";
 export type CaptureBackend = "auto" | "gdi" | "dxgi" | "desktop_capturer";
@@ -38,7 +128,8 @@ export interface SkyfallConfig {
   version: 1;
   general: {
     language: AppLanguage;
-    theme: "dark" | "light" | "system";
+    theme: ThemeId;
+    customTheme: CustomThemeConfig;
     configLevel: ConfigLevel;
     startOnLogin: boolean;
     startMinimized: boolean;
@@ -165,6 +256,8 @@ export interface SkyfallConfig {
     stepTimeoutMs: number;
     verifyAfterAction: boolean;
     confirmIrreversible: boolean;
+    activePreset: string;
+    presets: AgentPreset[];
   };
   safety: {
     killSwitch: {
@@ -359,6 +452,7 @@ export function createDefaultConfig(): SkyfallConfig {
     general: {
       language: "en",
       theme: "dark",
+      customTheme: { ...DEFAULT_CUSTOM_THEME },
       configLevel: "basic",
       startOnLogin: false,
       startMinimized: false,
@@ -476,6 +570,8 @@ export function createDefaultConfig(): SkyfallConfig {
       stepTimeoutMs: 90000,
       verifyAfterAction: true,
       confirmIrreversible: true,
+      activePreset: "",
+      presets: [],
     },
     safety: {
       killSwitch: { key: "Escape", presses: 2, windowMs: 600 },
@@ -575,11 +671,38 @@ const providerProfileSpec = obj({
   reasoningEffort: str(REASONING_EFFORTS),
 });
 
+const customThemeSpec = obj({
+  name: str(),
+  base: str(["dark", "light"]),
+  accent: str(),
+  background: str(),
+  backgroundAccent: str(),
+  gradientStrength: num(0, 100),
+  pattern: str(CUSTOM_THEME_PATTERNS),
+  patternOpacity: num(0, 60),
+  backgroundImage: str(),
+  backgroundFit: str(CUSTOM_THEME_FITS),
+  backgroundBlur: num(0, 24),
+  backgroundDim: num(0, 90),
+  surfaceOpacity: num(40, 100),
+  radius: num(0, 28),
+  font: str(CUSTOM_THEME_FONTS),
+  glow: num(0, 100),
+  shadow: num(0, 100),
+});
+
+const agentPresetSpec = obj({
+  id: str(),
+  name: str(),
+  instructions: str(),
+});
+
 const CONFIG_SPEC = obj({
   version: num(1, 1, true),
   general: obj({
     language: str(SUPPORTED_LANGUAGES),
-    theme: str(["dark", "light", "system"]),
+    theme: str(THEME_IDS),
+    customTheme: customThemeSpec,
     configLevel: str(CONFIG_LEVELS),
     startOnLogin: bool(),
     startMinimized: bool(),
@@ -691,6 +814,8 @@ const CONFIG_SPEC = obj({
     stepTimeoutMs: num(100, 300000, true),
     verifyAfterAction: bool(),
     confirmIrreversible: bool(),
+    activePreset: str(),
+    presets: arr(agentPresetSpec),
   }),
   safety: obj({
     killSwitch: obj({
@@ -864,6 +989,69 @@ export function validateConfig(value: unknown): ValidationResult {
   if (isPlainObject(value) && isPlainObject(value.safety)) {
     if (value.safety.blockSecureFields !== true) {
       errors.push("config.safety.blockSecureFields: must be true (password fields are never writable)");
+    }
+  }
+  if (isPlainObject(value) && isPlainObject(value.general) && isPlainObject(value.general.customTheme)) {
+    const custom = value.general.customTheme;
+    if (typeof custom.name === "string") {
+      const trimmed = custom.name.trim();
+      if (trimmed.length < 1) errors.push("config.general.customTheme.name: must not be empty");
+      else if (trimmed.length > 60) errors.push("config.general.customTheme.name: must be at most 60 characters");
+    }
+    for (const key of ["accent", "background", "backgroundAccent"] as const) {
+      const color = custom[key];
+      if (typeof color === "string" && !HEX_COLOR_PATTERN.test(color)) {
+        errors.push(`config.general.customTheme.${key}: expected #rrggbb color`);
+      }
+    }
+    if (typeof custom.backgroundImage === "string" && custom.backgroundImage.length > 0) {
+      if (custom.backgroundImage.length > CUSTOM_THEME_IMAGE_MAX_CHARS) {
+        errors.push(
+          `config.general.customTheme.backgroundImage: image is too large (max ${CUSTOM_THEME_IMAGE_MAX_CHARS} characters)`,
+        );
+      } else if (!CUSTOM_THEME_IMAGE_PATTERN.test(custom.backgroundImage)) {
+        errors.push(
+          "config.general.customTheme.backgroundImage: expected a base64 data:image/(png|jpeg|webp|gif) URI",
+        );
+      }
+    }
+  }
+  if (isPlainObject(value) && isPlainObject(value.agent) && Array.isArray(value.agent.presets)) {
+    const presets = value.agent.presets;
+    if (presets.length > AGENT_PRESET_LIMIT) {
+      errors.push(`config.agent.presets: at most ${AGENT_PRESET_LIMIT} presets are allowed`);
+    }
+    const seen = new Set<string>();
+    presets.forEach((entry, index) => {
+      if (!isPlainObject(entry)) return;
+      const id = entry.id;
+      const name = entry.name;
+      const instructions = entry.instructions;
+      if (typeof id === "string") {
+        if (!AGENT_PRESET_ID_PATTERN.test(id)) {
+          errors.push(`config.agent.presets[${index}].id: expected 1-64 letters, digits, "_" or "-"`);
+        } else if (seen.has(id)) {
+          errors.push(`config.agent.presets[${index}].id: duplicate preset id "${id}"`);
+        } else {
+          seen.add(id);
+        }
+      }
+      if (typeof name === "string") {
+        const trimmed = name.trim();
+        if (trimmed.length < 1) errors.push(`config.agent.presets[${index}].name: must not be empty`);
+        else if (trimmed.length > 80) errors.push(`config.agent.presets[${index}].name: must be at most 80 characters`);
+      }
+      if (typeof instructions === "string") {
+        const trimmed = instructions.trim();
+        if (trimmed.length < 1) errors.push(`config.agent.presets[${index}].instructions: must not be empty`);
+        else if (trimmed.length > 4000) {
+          errors.push(`config.agent.presets[${index}].instructions: must be at most 4000 characters`);
+        }
+      }
+    });
+    const activePreset = value.agent.activePreset;
+    if (typeof activePreset === "string" && activePreset.length > 0 && !seen.has(activePreset)) {
+      errors.push(`config.agent.activePreset: unknown preset id "${activePreset}"`);
     }
   }
   return { ok: errors.length === 0, errors };

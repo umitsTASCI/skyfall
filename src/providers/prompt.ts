@@ -1,5 +1,6 @@
 import type { WorldState } from "../core/world.ts";
 import type { ProviderToolSpec } from "./types.ts";
+import { appendAgentPreset, type AgentPresetPrompt } from "../agents/presets.ts";
 
 const coordinate = {
   type: "number",
@@ -354,6 +355,8 @@ export interface PlannerPromptContext {
   session?: string[];
   sessionId?: string;
   pointer?: { enabled: boolean; smooth: boolean; slow?: boolean; restoreCursor: boolean };
+  /** Active user-authored agent preset, appended to the system prompt. */
+  agentPreset?: AgentPresetPrompt;
 }
 
 export interface PlannerPromptOptions {
@@ -420,5 +423,5 @@ export function buildPlannerPrompt(
     null,
     2,
   );
-  return { system: SYSTEM_PROMPT, user };
+  return { system: appendAgentPreset(SYSTEM_PROMPT, context?.agentPreset), user };
 }

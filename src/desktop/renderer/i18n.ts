@@ -1,5 +1,30 @@
+import { PHRASE_CATALOG } from "./i18n-catalog.ts";
+
 export const SUPPORTED_LANGUAGES = ["en", "tr", "de", "es", "fr", "ru"] as const;
 export type AppLanguage = (typeof SUPPORTED_LANGUAGES)[number];
+
+const LANG_COLUMN: Record<AppLanguage, number> = {
+  en: 0,
+  tr: 1,
+  de: 2,
+  es: 3,
+  fr: 4,
+  ru: 5,
+};
+
+let currentLanguage: AppLanguage = "en";
+
+// Renderer, panel and calibration views share this module instance per window.
+// setCurrentLanguage keeps lx()/lxT() in sync with the active UI language
+// without threading a language parameter through every render helper.
+export function setCurrentLanguage(lang: unknown): AppLanguage {
+  currentLanguage = normalizeLanguage(lang);
+  return currentLanguage;
+}
+
+export function getCurrentLanguage(): AppLanguage {
+  return currentLanguage;
+}
 
 // Pure 6-language UI translation module shared by main, renderer, floating panel,
 // calibration suite, and Node unit tests (zero external imports so the Electron
@@ -2008,10 +2033,46 @@ const PHRASE_MAP: Record<string, Record<Exclude<AppLanguage, "tr">, string>> = {
   },
 };
 
-export function trPhrase(lang: AppLanguage, trText: string): string {
-  if (lang === "tr") return trText;
-  const entry = PHRASE_MAP[trText];
-  return entry ? entry[lang] : trText;
+// Source-language phrase lookup. Keys in PHRASE_CATALOG are the original UI
+// text (Turkish or English); values hold all six languages in LANG_COLUMN
+// order. Unknown text is returned unchanged so dynamic/user data passes through.
+export function trPhrase(lang: AppLanguage, source: string): string {
+  const entry = PHRASE_CATALOG[source];
+  if (entry) {
+    const value = entry[LANG_COLUMN[lang]];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  if (lang === "tr") return source;
+  const legacy = PHRASE_MAP[source];
+  return legacy ? legacy[lang] : source;
+}
+
+// Template lookup with {{0}}, {{1}}, … placeholders.
+export function phraseTemplate(
+  lang: AppLanguage,
+  pattern: string,
+  args: readonly unknown[] = [],
+): string {
+  const entry = PHRASE_CATALOG[pattern];
+  let text: string = entry?.[LANG_COLUMN[lang]] ?? pattern;
+  for (let i = 0; i < args.length; i++) {
+    text = text.replaceAll(`{{${i}}}`, String(args[i]));
+  }
+  return text;
+}
+
+// Translate a plain UI text fragment into the current UI language.
+export function lx(text: string): string {
+  if (!text) return text;
+  const entry = PHRASE_CATALOG[text];
+  if (!entry) return text;
+  const value = entry[LANG_COLUMN[currentLanguage]];
+  return typeof value === "string" && value.length > 0 ? value : text;
+}
+
+// Translate an interpolated UI template whose source text uses {{0}}, {{1}}, …
+export function lxT(pattern: string, args: readonly unknown[] = []): string {
+  return phraseTemplate(currentLanguage, pattern, args);
 }
 
 export function applyDomTranslations(root: ParentNode, lang: AppLanguage): void {
