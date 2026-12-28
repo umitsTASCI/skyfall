@@ -6,6 +6,8 @@ export interface FetchedModel {
   id: string;
   name: string;
   free: boolean;
+  /** True when the model is known or likely to accept image input. */
+  vision: boolean;
   /** True when the provider API explicitly declared image input support. */
   visionVerified: boolean;
   /** True for native audio/video live models (Gemini Live / OpenAI Realtime). */
@@ -26,7 +28,7 @@ export interface FetchModelsOptions {
   timeoutMs?: number;
 }
 
-const EXCLUDE_NON_VISION =
+const EXCLUDE_NON_CHAT =
   /(embed|rerank|whisper|tts|dall-?e|imagen|moderation|audio-only|transcribe|babbage|davinci|aqa|text-bison|text-search|text-similarity|code-search|guard|reward|classifier|ocr-only)/i;
 
 const VISION_NAME_MATCH =
@@ -77,6 +79,7 @@ function explicitImageCapability(raw: Record<string, unknown>): boolean | null {
 function sortModels(models: FetchedModel[]): FetchedModel[] {
   return [...models].sort((a, b) => {
     if (a.visionVerified !== b.visionVerified) return a.visionVerified ? -1 : 1;
+    if (a.vision !== b.vision) return a.vision ? -1 : 1;
     if (a.free !== b.free) return a.free ? -1 : 1;
     return a.name.localeCompare(b.name, "tr");
   });
@@ -172,8 +175,9 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
         .slice(0, 24);
       const checked = await Promise.all(
         candidates.map(async (name): Promise<FetchedModel | null> => {
+          if (EXCLUDE_NON_CHAT.test(name)) return null;
           let verified = false;
-          let isVision = VISION_NAME_MATCH.test(name) && !EXCLUDE_NON_VISION.test(name);
+          let isVision = VISION_NAME_MATCH.test(name);
           try {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), Math.min(2500, timeoutMs));
@@ -205,8 +209,7 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
           } catch {
             // Keep heuristic fallback if /api/show is unavailable.
           }
-          if (!isVision) return null;
-          return { id: name, name, free: true, visionVerified: verified };
+          return { id: name, name, free: true, vision: isVision, visionVerified: verified };
         }),
       );
       return { ok: true, models: sortModels(checked.filter((m): m is FetchedModel => m !== null)) };
@@ -236,13 +239,13 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
       for (const item of data) {
         const rawName = typeof item.name === "string" ? item.name : "";
         const id = rawName.replace(/^models\//, "").trim();
-        if (!id || EXCLUDE_NON_VISION.test(id)) continue;
+        if (!id || EXCLUDE_NON_CHAT.test(id)) continue;
         const methods = Array.isArray(item.supportedGenerationMethods)
           ? (item.supportedGenerationMethods as unknown[])
           : [];
         const canGenerate = methods.some((m) => m === "generateContent" || m === "bidiGenerateContent");
         if (!canGenerate) continue;
-        if (!VISION_NAME_MATCH.test(id)) continue;
+        const isVision = VISION_NAME_MATCH.test(id);
         const displayName =
           typeof item.displayName === "string" && item.displayName.trim()
             ? item.displayName.trim()
@@ -252,7 +255,8 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
           id,
           name: displayName,
           free: false,
-          visionVerified: true,
+          vision: isVision,
+          visionVerified: isVision,
           ...(liveAudio ? { liveAudio: true } : {}),
         });
       }
@@ -287,12 +291,12 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
       const models: FetchedModel[] = [];
       for (const item of data) {
         const id = typeof item.id === "string" ? item.id.trim() : "";
-        if (!id || EXCLUDE_NON_VISION.test(id)) continue;
+        if (!id || EXCLUDE_NON_CHAT.test(id)) continue;
         const name =
           typeof item.display_name === "string" && item.display_name.trim()
             ? item.display_name.trim()
             : id;
-        models.push({ id, name, free: false, visionVerified: true });
+        models.push({ id, name, free: false, vision: true, visionVerified: true });
       }
       return { ok: true, models: sortModels(models) };
     }
@@ -317,17 +321,15 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
         ? (res.json as Array<Record<string, unknown>>)
         : [];
     const models: FetchedModel[] = [];
-    const isCustom = profile.preset === "custom" || profile.local === true;
     const seen = new Set<string>();
     for (const item of rawList) {
       if (!item || typeof item !== "object") continue;
       const id = typeof item.id === "string" ? item.id.trim() : "";
-      if (!id || seen.has(id) || EXCLUDE_NON_VISION.test(id)) continue;
+      if (!id || seen.has(id) || EXCLUDE_NON_CHAT.test(id)) continue;
       seen.add(id);
       const declared = explicitImageCapability(item);
-      if (declared === false) continue;
       const heuristic = VISION_NAME_MATCH.test(id);
-      if (declared === null && !heuristic && !isCustom) continue;
+      const vision = declared === true || (declared === null && heuristic);
       const name =
         typeof item.name === "string" && item.name.trim() ? item.name.trim() : id;
       const pricing = item.pricing as Record<string, unknown> | undefined;
@@ -340,6 +342,7 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
         id,
         name,
         free,
+        vision,
         visionVerified: declared === true,
         ...(liveAudio ? { liveAudio: true } : {}),
       });

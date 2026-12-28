@@ -1,3 +1,4 @@
+import { TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "./prompt.ts";
 import {
   ProviderError,
   type PlannerProvider,
@@ -34,11 +35,17 @@ interface StreamToolCallDelta {
   extra_content?: unknown;
 }
 
+interface StreamFunctionCallDelta {
+  name?: unknown;
+  arguments?: unknown;
+}
+
 interface StreamDelta {
   content?: unknown;
   reasoning_content?: unknown;
   reasoning?: unknown;
   tool_calls?: unknown;
+  function_call?: StreamFunctionCallDelta;
 }
 
 interface StreamChoice {
@@ -145,8 +152,83 @@ export function buildUserContent(
   ];
 }
 
+const OPENAI_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i;
+
 const TOOLS_UNSUPPORTED_RE =
-  /(tools?|function.?call|tool_choice|tool.?use).*(not supported|unsupported|unknown field|unrecognized|not allowed|does not support|invalid parameter)|(not supported|unsupported|does not support).*(tools?|function.?call|tool_choice|tool.?use)/i;
+  /(tools?|function.?call|tool_choice|tool.?use).*(not supported|unsupported|unknown field|unrecognized|not allowed|does not support|invalid parameter|minItems|maxItems|minimum|maximum|schema)|(not supported|unsupported|does not support).*(tools?|function.?call|tool_choice|tool.?use)|no endpoints found that support tool|tool_use_failed|failed to call a function|failed_generation|does not support tools/i;
+
+const MAX_TOKENS_PARAM_RE =
+  /(max_tokens|max_completion_tokens).*(not supported|unsupported|use ['"`]?max_completion_tokens|invalid|unknown)/i;
+
+const TEMPERATURE_UNSUPPORTED_RE =
+  /temperature.*(not supported|unsupported|does not support|only the default|must be 1|invalid)/i;
+
+const TOOL_CHOICE_UNSUPPORTED_RE =
+  /tool_choice.*(not supported|unsupported|invalid|unknown)/i;
+
+const SYSTEM_ROLE_UNSUPPORTED_RE =
+  /(system|developer).*(role|message).*(not supported|not allowed|unsupported|invalid|must be)|conversation roles must alternate/i;
+
+const STREAM_UNSUPPORTED_RE =
+  /stream.*(not supported|unsupported|must be false|not allowed)/i;
+
+function splitInlineThinkTags(raw: string): { text: string; reasoning: string } {
+  if (!raw || !/<think>/i.test(raw)) return { text: raw, reasoning: "" };
+  const thoughts: string[] = [];
+  let cleaned = raw.replace(/<think>([\s\S]*?)<\/think>/gi, (_match, inner: string) => {
+    const trimmed = inner.trim();
+    if (trimmed) thoughts.push(trimmed);
+    return "";
+  });
+  cleaned = cleaned.replace(/<think>([\s\S]*)$/i, (_match, inner: string) => {
+    const trimmed = inner.trim();
+    if (trimmed) thoughts.push(trimmed);
+    return "";
+  });
+  return {
+    text: cleaned.trim(),
+    reasoning: thoughts.join("\n\n"),
+  };
+}
+
+function mergeUserContent(
+  prev: unknown,
+  next: unknown,
+): string | Array<Record<string, unknown>> {
+  const prevIsArr = Array.isArray(prev);
+  const nextIsArr = Array.isArray(next);
+  if (!prevIsArr && !nextIsArr) {
+    const a = typeof prev === "string" ? prev : "";
+    const b = typeof next === "string" ? next : "";
+    if (!a) return b;
+    if (!b) return a;
+    return `${a}\n\n${b}`;
+  }
+  const toParts = (value: unknown): Array<Record<string, unknown>> => {
+    if (Array.isArray(value)) return value as Array<Record<string, unknown>>;
+    if (typeof value === "string" && value.length > 0) return [{ type: "text", text: value }];
+    return [];
+  };
+  return [...toParts(prev), ...toParts(next)];
+}
+
+function isOpenRouterUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
+function defaultHeadersFor(baseUrl: string, headers: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (isOpenRouterUrl(baseUrl)) {
+    out["HTTP-Referer"] = "https://github.com/skyfall";
+    out["X-Title"] = "Skyfall";
+  }
+  return { ...out, ...headers };
+}
 
 function serializeImages(images: ProviderImage[] | undefined, supportsVision: boolean): ProviderImage[] {
   if (!supportsVision || !Array.isArray(images)) return [];
@@ -163,19 +245,33 @@ function serializeImages(images: ProviderImage[] | undefined, supportsVision: bo
 function serializeMessages(
   messages: readonly ProviderMessage[],
   supportsVision: boolean,
+  withTools: boolean,
+  injectTextFallback: boolean,
+  mergeSystemIntoUser: boolean,
 ): Array<Record<string, unknown>> {
-  const out: Array<Record<string, unknown>> = [];
+  const raw: Array<Record<string, unknown>> = [];
+  let injectedSystem = false;
+  const pendingSystem: string[] = [];
   for (const msg of messages) {
     if (msg.role === "system") {
-      out.push({ role: "system", content: msg.content ?? "" });
+      let content = msg.content ?? "";
+      if (!withTools && injectTextFallback && !injectedSystem) {
+        content = `${content}${content ? "\n\n" : ""}${TEXT_ACTION_FALLBACK_INSTRUCTIONS}`;
+        injectedSystem = true;
+      }
+      if (mergeSystemIntoUser) {
+        if (content) pendingSystem.push(content);
+      } else {
+        raw.push({ role: "system", content });
+      }
       continue;
     }
     if (msg.role === "user") {
       const usable = serializeImages(msg.images, supportsVision);
       if (usable.length === 0) {
-        out.push({ role: "user", content: msg.content ?? "" });
+        raw.push({ role: "user", content: msg.content ?? "" });
       } else {
-        out.push({
+        raw.push({
           role: "user",
           content: [
             { type: "text", text: msg.content ?? "" },
@@ -189,11 +285,26 @@ function serializeMessages(
       continue;
     }
     if (msg.role === "assistant") {
+      if (!withTools && msg.toolCalls && msg.toolCalls.length > 0) {
+        const callSummary = msg.toolCalls
+          .map((tc) => `${tc.name}(${tc.argumentsJson})`)
+          .join("\n");
+        const content = msg.content ? `${msg.content}\n${callSummary}` : callSummary;
+        const entry: Record<string, unknown> = { role: "assistant", content };
+        if (msg.reasoning && msg.reasoning.length > 0) {
+          entry.reasoning_content = msg.reasoning;
+        }
+        raw.push(entry);
+        continue;
+      }
       const entry: Record<string, unknown> = {
         role: "assistant",
-        content: msg.content ?? (msg.toolCalls && msg.toolCalls.length > 0 ? null : ""),
+        content: msg.content ?? "",
       };
-      if (msg.toolCalls && msg.toolCalls.length > 0) {
+      if (msg.reasoning && msg.reasoning.length > 0) {
+        entry.reasoning_content = msg.reasoning;
+      }
+      if (withTools && msg.toolCalls && msg.toolCalls.length > 0) {
         entry.tool_calls = msg.toolCalls.map((tc) => ({
           id: tc.id,
           type: "function",
@@ -201,15 +312,50 @@ function serializeMessages(
           ...(tc.extraContent !== undefined ? { extra_content: tc.extraContent } : {}),
         }));
       }
-      out.push(entry);
+      raw.push(entry);
       continue;
     }
     if (msg.role === "tool") {
-      out.push({
+      if (!withTools) {
+        raw.push({
+          role: "user",
+          content: `Action result:\n${msg.content ?? ""}`,
+        });
+        continue;
+      }
+      raw.push({
         role: "tool",
         tool_call_id: msg.toolCallId ?? "",
         content: msg.content ?? "",
       });
+    }
+  }
+  if (!withTools && injectTextFallback && !injectedSystem) {
+    if (mergeSystemIntoUser) {
+      pendingSystem.unshift(TEXT_ACTION_FALLBACK_INSTRUCTIONS);
+    } else {
+      raw.unshift({ role: "system", content: TEXT_ACTION_FALLBACK_INSTRUCTIONS });
+    }
+  }
+  if (mergeSystemIntoUser && pendingSystem.length > 0) {
+    const prefix = pendingSystem.join("\n\n");
+    const firstUserIdx = raw.findIndex((m) => m.role === "user");
+    if (firstUserIdx >= 0) {
+      const target = raw[firstUserIdx]!;
+      target.content = mergeUserContent(prefix, target.content);
+    } else {
+      raw.unshift({ role: "user", content: prefix });
+    }
+  }
+  // Coalesce consecutive user messages so strict role-alternating servers
+  // (NVIDIA NIM, vLLM, Mistral, Gemma, DeepSeek, Llama, Qwen) never reject them.
+  const out: Array<Record<string, unknown>> = [];
+  for (const entry of raw) {
+    const prev = out[out.length - 1];
+    if (prev && prev.role === "user" && entry.role === "user") {
+      prev.content = mergeUserContent(prev.content, entry.content);
+    } else {
+      out.push(entry);
     }
   }
   return out;
@@ -258,6 +404,20 @@ function mergeToolCalls(
   }
 }
 
+function mergeLegacyFunctionCall(
+  acc: Map<number, { id: string; name: string; argumentsJson: string; extraContent?: unknown }>,
+  rawCall: StreamFunctionCallDelta | undefined,
+): void {
+  if (!rawCall || typeof rawCall !== "object") return;
+  let slot = acc.get(0);
+  if (!slot) {
+    slot = { id: "call_1", name: "", argumentsJson: "" };
+    acc.set(0, slot);
+  }
+  if (typeof rawCall.name === "string" && rawCall.name) slot.name += rawCall.name;
+  if (typeof rawCall.arguments === "string") slot.argumentsJson += rawCall.arguments;
+}
+
 function finalizeToolCalls(
   acc: Map<number, { id: string; name: string; argumentsJson: string; extraContent?: unknown }>,
 ): ProviderToolCall[] {
@@ -282,6 +442,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   readonly supportsVision: boolean;
   private readonly options: OpenAICompatibleOptions;
   private toolsUnsupported = false;
+  private useMaxCompletionTokens: boolean;
+  private omitTemperature: boolean;
+  private omitToolChoice = false;
+  private mergeSystemIntoUser = false;
+  private disableStream = false;
 
   constructor(options: OpenAICompatibleOptions) {
     if (!options.baseUrl.trim()) throw new ProviderError("Provider baseUrl is required.");
@@ -290,44 +455,81 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     this.id = options.id ?? "openai-compatible";
     this.model = options.model;
     this.supportsVision = options.supportsVision === true;
+    const isReasoningSeries = OPENAI_COMPLETION_TOKENS_MODEL_RE.test(options.model);
+    this.useMaxCompletionTokens = isReasoningSeries;
+    this.omitTemperature = isReasoningSeries;
   }
 
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
-    const useTools = !this.toolsUnsupported && Boolean(request.tools && request.tools.length > 0);
-    try {
-      return await this.executeTurn(request, useTools);
-    } catch (error) {
-      if (
-        useTools &&
-        !request.signal?.aborted &&
-        error instanceof ProviderError &&
-        (error.status === 400 || error.status === 422) &&
-        TOOLS_UNSUPPORTED_RE.test(error.message)
-      ) {
-        this.toolsUnsupported = true;
-        return await this.executeTurn(request, false);
+    const hadTools = Boolean(request.tools && request.tools.length > 0);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const useTools = !this.toolsUnsupported && hadTools;
+      try {
+        return await this.executeTurn(request, useTools, hadTools && !useTools);
+      } catch (error) {
+        if (request.signal?.aborted || !(error instanceof ProviderError)) throw error;
+        const status = error.status;
+        if (useTools && (status === 400 || status === 404 || status === 422)) {
+          if (!this.omitToolChoice && TOOL_CHOICE_UNSUPPORTED_RE.test(error.message)) {
+            this.omitToolChoice = true;
+            continue;
+          }
+          if (TOOLS_UNSUPPORTED_RE.test(error.message)) {
+            this.toolsUnsupported = true;
+            continue;
+          }
+        }
+        if (status === 400 || status === 422) {
+          if (!this.useMaxCompletionTokens && MAX_TOKENS_PARAM_RE.test(error.message)) {
+            this.useMaxCompletionTokens = true;
+            continue;
+          }
+          if (!this.omitTemperature && TEMPERATURE_UNSUPPORTED_RE.test(error.message)) {
+            this.omitTemperature = true;
+            continue;
+          }
+          if (!this.mergeSystemIntoUser && SYSTEM_ROLE_UNSUPPORTED_RE.test(error.message)) {
+            this.mergeSystemIntoUser = true;
+            continue;
+          }
+          if (!this.disableStream && STREAM_UNSUPPORTED_RE.test(error.message)) {
+            this.disableStream = true;
+            continue;
+          }
+        }
+        throw error;
       }
-      throw error;
     }
+    const useTools = !this.toolsUnsupported && hadTools;
+    return await this.executeTurn(request, useTools, hadTools && !useTools);
   }
 
   private async executeTurn(
     request: ProviderTurnRequest,
     withTools: boolean,
+    injectTextFallback: boolean,
   ): Promise<ProviderTurnResult> {
     const { baseUrl, model, apiKey, temperature, maxTokens, headers, timeoutMs } = this.options;
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const url = chatCompletionsUrl(baseUrl);
-    const messages = serializeMessages(request.messages, this.supportsVision);
+    const messages = serializeMessages(
+      request.messages,
+      this.supportsVision,
+      withTools,
+      injectTextFallback,
+      this.mergeSystemIntoUser,
+    );
     const tools = withTools ? serializeTools(request.tools) : undefined;
     const body: Record<string, unknown> = {
       model,
-      stream: true,
+      stream: !this.disableStream,
       messages,
-      ...(tools ? { tools, tool_choice: "auto" } : {}),
+      ...(tools ? (this.omitToolChoice ? { tools } : { tools, tool_choice: "auto" }) : {}),
     };
-    if (temperature !== undefined) body.temperature = temperature;
-    if (maxTokens !== undefined) body.max_tokens = maxTokens;
+    if (temperature !== undefined && !this.omitTemperature) body.temperature = temperature;
+    if (maxTokens !== undefined) {
+      body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
+    }
 
     const requestController = new AbortController();
     const onAbort = () => requestController.abort(request.signal?.reason);
@@ -343,7 +545,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       const requestHeaders: Record<string, string> = {
         "content-type": "application/json",
         accept: "text/event-stream",
-        ...headers,
+        ...defaultHeadersFor(baseUrl, headers),
       };
       if (apiKey) requestHeaders.authorization = `Bearer ${apiKey}`;
 
@@ -411,9 +613,13 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         const choices = (payload as StreamPayload).choices;
         const first = Array.isArray(choices) ? choices[0] : undefined;
         const msg = first?.message ?? first?.delta;
-        const outText = contentText(msg?.content ?? first?.text);
-        const outReasoning = contentText(msg?.reasoning_content ?? msg?.reasoning);
+        const rawText = contentText(msg?.content ?? first?.text);
+        const split = splitInlineThinkTags(rawText);
+        const outText = split.text;
+        const baseReasoning = contentText(msg?.reasoning_content ?? msg?.reasoning);
+        const outReasoning = [baseReasoning, split.reasoning].filter(Boolean).join("\n\n");
         if (msg?.tool_calls) mergeToolCalls(toolAcc, msg.tool_calls);
+        if (msg?.function_call) mergeLegacyFunctionCall(toolAcc, msg.function_call);
         const finish = typeof first?.finish_reason === "string" ? first.finish_reason : null;
         const toolCalls = finalizeToolCalls(toolAcc);
         if (!outText && toolCalls.length === 0 && finish === "length") {
@@ -483,6 +689,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
             const rChunk = contentText(delta.reasoning_content ?? delta.reasoning);
             if (rChunk) reasoning += rChunk;
             if (delta.tool_calls) mergeToolCalls(toolAcc, delta.tool_calls);
+            if (delta.function_call) mergeLegacyFunctionCall(toolAcc, delta.function_call);
           }
           return false;
         };
@@ -533,34 +740,82 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     toolAcc: Map<number, { id: string; name: string; argumentsJson: string; extraContent?: unknown }>,
     finishReason: string | null,
   ): ProviderTurnResult {
+    const split = splitInlineThinkTags(text);
+    const cleanText = split.text;
+    const mergedReasoning = [reasoning, split.reasoning].filter(Boolean).join("\n\n");
     const toolCalls = finalizeToolCalls(toolAcc);
-    if (!text && toolCalls.length === 0 && finishReason === "length") {
+    if (!cleanText && toolCalls.length === 0 && finishReason === "length") {
       throw new ProviderError(
         "Model yanıtı düşünme aşamasında token sınırına (max_tokens) takıldı; Ayarlar → Sağlayıcılar'dan max_tokens değerini artırın.",
       );
     }
     return {
-      text,
-      ...(reasoning ? { reasoning } : {}),
+      text: cleanText,
+      ...(mergedReasoning ? { reasoning: mergedReasoning } : {}),
       toolCalls,
       finishReason,
     };
   }
 
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let yielded = false;
+      try {
+        for await (const chunk of this.executeStream(prompt)) {
+          yielded = true;
+          yield chunk;
+        }
+        return;
+      } catch (error) {
+        if (yielded || prompt.signal?.aborted || !(error instanceof ProviderError)) throw error;
+        if (error.status === 400 || error.status === 422) {
+          if (!this.useMaxCompletionTokens && MAX_TOKENS_PARAM_RE.test(error.message)) {
+            this.useMaxCompletionTokens = true;
+            continue;
+          }
+          if (!this.omitTemperature && TEMPERATURE_UNSUPPORTED_RE.test(error.message)) {
+            this.omitTemperature = true;
+            continue;
+          }
+          if (!this.mergeSystemIntoUser && SYSTEM_ROLE_UNSUPPORTED_RE.test(error.message)) {
+            this.mergeSystemIntoUser = true;
+            continue;
+          }
+          if (!this.disableStream && STREAM_UNSUPPORTED_RE.test(error.message)) {
+            this.disableStream = true;
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
+    yield* this.executeStream(prompt);
+  }
+
+  private async *executeStream(prompt: ProviderPrompt): AsyncIterable<string> {
     const { baseUrl, model, apiKey, temperature, maxTokens, headers, timeoutMs } = this.options;
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const url = chatCompletionsUrl(baseUrl);
+    const messages = this.mergeSystemIntoUser
+      ? [
+          {
+            role: "user",
+            content: mergeUserContent(prompt.system, buildUserContent(prompt, this.supportsVision)),
+          },
+        ]
+      : [
+          { role: "system", content: prompt.system },
+          { role: "user", content: buildUserContent(prompt, this.supportsVision) },
+        ];
     const body: Record<string, unknown> = {
       model,
-      stream: true,
-      messages: [
-        { role: "system", content: prompt.system },
-        { role: "user", content: buildUserContent(prompt, this.supportsVision) },
-      ],
+      stream: !this.disableStream,
+      messages,
     };
-    if (temperature !== undefined) body.temperature = temperature;
-    if (maxTokens !== undefined) body.max_tokens = maxTokens;
+    if (temperature !== undefined && !this.omitTemperature) body.temperature = temperature;
+    if (maxTokens !== undefined) {
+      body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
+    }
 
     const requestController = new AbortController();
     const onAbort = () => requestController.abort(prompt.signal?.reason);
@@ -576,7 +831,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       const requestHeaders: Record<string, string> = {
         "content-type": "application/json",
         accept: "text/event-stream",
-        ...headers,
+        ...defaultHeadersFor(baseUrl, headers),
       };
       if (apiKey) requestHeaders.authorization = `Bearer ${apiKey}`;
 

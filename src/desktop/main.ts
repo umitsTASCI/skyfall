@@ -509,6 +509,9 @@ function placePanelWindow(bounds: PanelBounds): void {
     { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
     false,
   );
+  if (win.isVisible() && !win.isAlwaysOnTop()) {
+    win.setAlwaysOnTop(true, "floating");
+  }
 }
 
 function showPanelWindow(win: BrowserWindow): void {
@@ -517,6 +520,14 @@ function showPanelWindow(win: BrowserWindow): void {
   // Windows can drop WS_EX_TOPMOST when a hidden window is shown inactive;
   // re-apply after showing so the panel stays above other apps.
   win.setAlwaysOnTop(true, "floating");
+  if (!win.isAlwaysOnTop()) {
+    win.setAlwaysOnTop(true, "screen-saver");
+  }
+  setTimeout(() => {
+    if (!win.isDestroyed() && win.isVisible() && !win.isAlwaysOnTop()) {
+      win.setAlwaysOnTop(true, "screen-saver");
+    }
+  }, 60).unref();
 }
 
 function panelShouldStayVisible(): boolean {

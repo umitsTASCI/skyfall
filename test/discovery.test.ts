@@ -150,15 +150,16 @@ const PROVIDERS_PAYLOAD = {
   ],
 };
 
-test("discovery parser keeps only image-input chat models and lists every provider", () => {
+test("discovery parser keeps all enabled chat models (vision first, text included) and excludes non-chat", () => {
   const parsed = parseOpenCodeModels(MODELS_PAYLOAD, PROVIDERS_PAYLOAD);
   assert.ok(parsed);
   const byId = new Map(parsed.providers.map((provider) => [provider.id, provider]));
 
-  // Provider with zero image models is still listed.
+  // Provider with text-only chat models is listed with its models.
   const anthropic = byId.get("anthropic");
   assert.ok(anthropic);
-  assert.equal(anthropic.models.length, 0);
+  assert.equal(anthropic.models.length, 1);
+  assert.equal(anthropic.models[0]!.vision, false);
   // Provider from /api/provider with no models at all is still listed.
   const bonsai = byId.get("bonsai");
   assert.ok(bonsai);
@@ -167,17 +168,20 @@ test("discovery parser keeps only image-input chat models and lists every provid
   assert.equal(bonsai.baseUrl, "http://localhost:8080/v1");
   assert.equal(bonsai.online, null);
 
-  // Image-capable models only; disabled, non-chat and text-only models excluded.
+  // Enabled chat models kept (vision sorted before text); disabled & non-chat excluded.
   const openrouter = byId.get("openrouter");
   assert.ok(openrouter);
   assert.deepEqual(
     openrouter.models.map((model) => model.id),
-    ["free-vision", "paid-vision"],
+    ["free-vision", "paid-vision", "text-only"],
   );
   assert.equal(openrouter.models[0]!.free, true);
+  assert.equal(openrouter.models[0]!.vision, true);
   assert.equal(openrouter.models[0]!.name, "Free Vision");
   assert.equal(openrouter.models[1]!.free, false);
+  assert.equal(openrouter.models[1]!.vision, true);
   assert.equal(openrouter.models[1]!.name, "Paid Vision");
+  assert.equal(openrouter.models[2]!.vision, false);
   assert.equal(openrouter.totalModels, 4);
 
   // Missing `type` counts as chat (pollinations / free-api shape).
@@ -204,7 +208,7 @@ test("discovery parser keeps only image-input chat models and lists every provid
   assert.equal(local.local, true);
   assert.equal(local.baseUrl, "http://127.0.0.1:31415/v1");
 
-  // OpenCode naming and ordering: image-capable first, opencode first, then Turkish alpha.
+  // OpenCode naming and ordering: providers with models first, opencode first, then Turkish alpha.
   const opencode = byId.get("opencode");
   assert.ok(opencode);
   assert.equal(opencode.name, "OpenCode API");

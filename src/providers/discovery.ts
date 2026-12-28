@@ -17,6 +17,8 @@ export interface DiscoveredModel {
   id: string;
   name: string;
   free: boolean;
+  /** True when the catalog explicitly declares image input support. */
+  vision?: boolean;
 }
 
 export interface DiscoveredProvider {
@@ -229,7 +231,7 @@ export function parseOpenCodeModels(
     const rawBase = model.settings?.baseURL;
     const endpoint = endpointFromBase(rawBase, providerId);
     if (!provider.baseUrl && endpoint) provider.baseUrl = endpoint;
-    if (!isImageInput(model.capabilities?.input)) continue;
+    const vision = isImageInput(model.capabilities?.input);
     const modelIdRaw = typeof model.modelID === "string" ? model.modelID : model.id;
     const modelId = typeof modelIdRaw === "string" ? modelIdRaw.trim() : "";
     if (!modelId) continue;
@@ -239,8 +241,8 @@ export function parseOpenCodeModels(
         : modelId;
     const free = isFreeCost(model.cost);
     const existing = provider.models.get(modelId);
-    if (!existing || (free && !existing.free)) {
-      provider.models.set(modelId, { id: modelId, name, free });
+    if (!existing || (vision && existing.vision === false) || (free && !existing.free && existing.vision === vision)) {
+      provider.models.set(modelId, { id: modelId, name, free, vision });
     }
   }
 
@@ -249,6 +251,9 @@ export function parseOpenCodeModels(
     const baseUrl = provider.baseUrl ?? FALLBACK_BASE_URLS[provider.id] ?? "";
     const local = baseUrl ? isLoopbackUrl(baseUrl) : false;
     const models = [...provider.models.values()].sort((a, b) => {
+      const aVis = a.vision !== false;
+      const bVis = b.vision !== false;
+      if (aVis !== bVis) return aVis ? -1 : 1;
       if (a.free !== b.free) return a.free ? -1 : 1;
       return a.name.localeCompare(b.name, "tr");
     });

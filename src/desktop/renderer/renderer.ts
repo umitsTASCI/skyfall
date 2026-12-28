@@ -3766,9 +3766,7 @@ function catalogProviderFor(provider: ProviderSummary): DiscoveredProvider | und
 }
 
 function providerSelectDisabled(provider: ProviderSummary): boolean {
-  if (provider.online === false) return true;
-  if (provider.discovered && provider.imageModels === 0) return true;
-  return false;
+  return provider.online === false;
 }
 
 interface ProviderListEntry {
@@ -3970,8 +3968,8 @@ function buildProviderTab(panel: HTMLElement): void {
     if (discovered) {
       flags.append(
         badge(
-          `${discovered.models.length} GÖRÜNTÜLÜ`,
-          discovered.models.length > 0 ? "muted" : "danger",
+          `${discovered.models.length} MODEL`,
+          discovered.models.length > 0 ? "muted" : "amber",
         ),
       );
     }
@@ -3999,8 +3997,8 @@ function buildProviderTab(panel: HTMLElement): void {
       card.append(
         h(
           "span",
-          "provider-card-flag danger",
-          "Bu sağlayıcıda görüntü destekli model bulunmuyor; seçilemez.",
+          "provider-card-flag",
+          "No catalog models yet — you can fetch models or type any model ID manually.",
         ),
       );
     } else if (summary.online === false) {
@@ -4008,7 +4006,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "span",
           "provider-card-flag danger",
-          "Yerel sunucu yanıt vermiyor; çevrimiçi olunca kataloğu yenileyin.",
+          "Local server is offline; start it and refresh.",
         ),
       );
     } else if (discovered && summary.modelImageCapable === false) {
@@ -4016,7 +4014,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "span",
           "provider-card-flag",
-          "Seçili model görüntü girdisini desteklemiyor; sağlayıcı seçilince ilk görüntülü model atanır.",
+          "Selected model runs in text/OCR mode (local Windows OCR + UIA targets).",
         ),
       );
     } else if (!discovered) {
@@ -4435,15 +4433,15 @@ function buildProviderTab(panel: HTMLElement): void {
       "div",
       "settings-group-title",
       discovered
-        ? `GÖRÜNTÜ DESTEKLİ MODELLER · ${discovered.models.length}`
-        : "GÖRÜNTÜ DESTEKLİ MODELLER",
+        ? `MODELS · ${discovered.models.length}`
+        : "MODELS",
     ),
     h(
       "span",
       "catalog-meta",
       discovered
-        ? `${modelsSourceLabel ? `${modelsSourceLabel} · ` : ""}${discovered.models.length} model`
-        : "Doğrudan sağlayıcı API'sinden güncel modelleri çekin.",
+        ? `${modelsSourceLabel ? `${modelsSourceLabel} · ` : ""}${discovered.models.length} chat models (vision & text/OCR)`
+        : "Fetch live models from the provider API or enter any model ID below.",
     ),
   );
   const fetchingModels = modelsFetchingFor === active.id;
@@ -4582,23 +4580,23 @@ function buildProviderTab(panel: HTMLElement): void {
     modelGroup.append(
       h(
         "p",
-        "tab-note integration-error model-empty",
-        "Bu sağlayıcıda görüntü destekli model bulunmuyor. Bu sağlayıcı seçilemez; başka bir sağlayıcı seçin.",
+        "tab-note model-empty",
+        "No models listed yet. Click Fetch Models or enter any model ID below.",
       ),
     );
   } else {
     if (active.modelImageCapable === true) {
       modelGroup.append(
-        h("div", "model-current", `Seçili model görüntü girdisini destekliyor: ${active.model}`),
+        h("div", "model-current", `Selected model (vision): ${active.model}`),
       );
     } else {
       modelGroup.append(
         h(
           "div",
-          "model-current model-warning",
+          "model-current",
           active.model
-            ? `Seçili model (${active.model}) görüntü girdisini desteklemiyor. Aşağıdaki listeden bir model seçin.`
-            : "Henüz görüntü destekli model seçilmedi. Aşağıdaki listeden bir model seçin.",
+            ? `Selected model (text/OCR + UIA): ${active.model}`
+            : "Select a model below or enter any model ID manually.",
         ),
       );
     }
@@ -4612,8 +4610,8 @@ function buildProviderTab(panel: HTMLElement): void {
     searchInput.type = "text";
     searchInput.autocomplete = "off";
     searchInput.spellcheck = false;
-    searchInput.placeholder = `${discovered.models.length} görüntülü model içinde ara…`;
-    searchInput.setAttribute("aria-label", "Görüntülü model ara");
+    searchInput.placeholder = `Search ${discovered.models.length} models…`;
+    searchInput.setAttribute("aria-label", "Search models");
     searchInput.value = modelSearchQuery;
     searchRow.append(searchInput);
     modelGroup.append(searchRow);
@@ -4627,12 +4625,12 @@ function buildProviderTab(panel: HTMLElement): void {
       });
       if (filtered.length === 0) {
         listWrap.append(
-          h("p", "tab-note model-empty", "Aramayla eşleşen görüntü destekli model yok."),
+          h("p", "tab-note model-empty", "No matching models found."),
         );
         return;
       }
       for (const model of filtered) {
-        const selected = active.model === model.id && active.modelImageCapable === true;
+        const selected = active.model === model.id;
         const row = h("button", `model-row${selected ? " selected" : ""}`);
         row.type = "button";
         row.dataset.modelId = model.id;
@@ -4641,8 +4639,10 @@ function buildProviderTab(panel: HTMLElement): void {
         const info = h("span", "model-info");
         info.append(h("span", "model-name", model.name), h("span", "model-id mono", model.id));
         const tags = h("span", "model-tags");
-        if (model.free) tags.append(badge("ÜCRETSİZ", "mint"));
-        if (selected) tags.append(badge("SEÇİLİ", "info"));
+        if (model.vision !== false) tags.append(badge("VISION", "info"));
+        else tags.append(badge("TEXT", "muted"));
+        if (model.free) tags.append(badge("FREE", "mint"));
+        if (selected) tags.append(badge("SELECTED", "info"));
         row.append(mark, info, tags);
         row.addEventListener("click", () => {
           if (selected) return;
@@ -4658,6 +4658,52 @@ function buildProviderTab(panel: HTMLElement): void {
     });
     renderModels();
     modelGroup.append(listWrap);
+  }
+  if (active.preset !== "custom") {
+    const manualModelRow = h("div", "model-search-row key-row");
+    const manualModelInput = h("input", "inp");
+    manualModelInput.id = "provider-manual-model-input";
+    manualModelInput.type = "text";
+    manualModelInput.autocomplete = "off";
+    manualModelInput.spellcheck = false;
+    manualModelInput.placeholder = "Any model ID (e.g. gpt-4o, deepseek-chat, llama-4-scout…)";
+    manualModelInput.setAttribute("aria-label", "Manual model ID");
+    manualModelInput.value = active.model;
+    const manualModelSave = h("button", "btn btn-ghost btn-sm", "Set model");
+    manualModelSave.type = "button";
+    manualModelSave.id = "provider-manual-model-save";
+    const saveManualModel = async (): Promise<void> => {
+      const value = manualModelInput.value.trim();
+      if (!value) {
+        setSaveStatus("Model ID is required.", "error");
+        return;
+      }
+      manualModelSave.disabled = true;
+      try {
+        const result = await skyfall.selectModel(active.id, value);
+        manualModelSave.disabled = false;
+        if (!result.ok) {
+          setSaveStatus(result.errors[0] ?? "Could not save model.", "error");
+          return;
+        }
+        applyState(result.state);
+        renderSettingsTab(true);
+        setSaveStatus(`Model set: ${value}`, "ok");
+      } catch (error) {
+        manualModelSave.disabled = false;
+        setSaveStatus(error instanceof Error ? error.message : "Could not save model.", "error");
+      }
+    };
+    manualModelSave.addEventListener("click", () => {
+      void saveManualModel();
+    });
+    manualModelInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      void saveManualModel();
+    });
+    manualModelRow.append(manualModelInput, manualModelSave);
+    modelGroup.append(manualModelRow);
   }
   panel.append(modelGroup);
 
@@ -6528,9 +6574,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       const modelSelect = h("select", "inp inp-select");
       modelSelect.id = "onboarding-model-select";
       modelSelect.setAttribute("aria-label", t(lang, "onboarding.model.aria"));
-      const hasSelected =
-        active.modelImageCapable === true &&
-        discovered.models.some((model) => model.id === active.model);
+      const hasSelected = discovered.models.some((model) => model.id === active.model);
       if (!hasSelected) {
         const placeholder = h("option");
         placeholder.value = "";

@@ -6,6 +6,7 @@ import {
   type OpenCodeRunner,
 } from "./opencode-cli.ts";
 import type { ProviderProfile } from "../config/schema.ts";
+import { TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "./prompt.ts";
 import {
   ProviderError,
   type PlannerProvider,
@@ -456,7 +457,11 @@ export class AutoTransportPlannerProvider implements PlannerProvider {
   }
 
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
-    const systemMsg = request.messages.find((m) => m.role === "system")?.content ?? "";
+    const rawSystem = request.messages.find((m) => m.role === "system")?.content ?? "";
+    const systemMsg =
+      request.tools && request.tools.length > 0
+        ? `${rawSystem}${rawSystem ? "\n\n" : ""}${TEXT_ACTION_FALLBACK_INSTRUCTIONS}`
+        : rawSystem;
     if (typeof this.primary.turn !== "function") {
       const lastUser = [...request.messages].reverse().find((m) => m.role === "user");
       let text = "";

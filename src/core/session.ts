@@ -166,16 +166,39 @@ function actionSignature(action: Action, target: Point | null): string {
   return `${action.action}:${p}:${id}`;
 }
 
+function stripCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return match ? (match[1] ?? "").trim() : trimmed;
+}
+
 function parseToolCallSteps(call: ProviderToolCall): { actions: Action[]; error?: string } {
   let parsed: unknown;
   try {
-    parsed = call.argumentsJson ? JSON.parse(call.argumentsJson) : {};
+    const cleaned = call.argumentsJson ? stripCodeFences(call.argumentsJson) : "";
+    parsed = cleaned ? JSON.parse(cleaned) : {};
   } catch {
     return { actions: [], error: `Invalid JSON arguments for tool ${call.name}.` };
   }
   const obj = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
   if (!obj) return { actions: [], error: "Tool arguments must be a JSON object." };
-  const rawSteps = Array.isArray(obj.steps) ? obj.steps : "action" in obj ? [obj] : null;
+  let rawSteps: unknown[] | null = null;
+  if (Array.isArray(obj.steps)) {
+    rawSteps = obj.steps;
+  } else if (typeof obj.steps === "string") {
+    try {
+      const parsedSteps: unknown = JSON.parse(stripCodeFences(obj.steps));
+      if (Array.isArray(parsedSteps)) rawSteps = parsedSteps;
+    } catch {
+      return { actions: [], error: "Tool steps string must be valid JSON array." };
+    }
+  } else if (Array.isArray(obj.actions)) {
+    rawSteps = obj.actions;
+  } else if ("action" in obj) {
+    rawSteps = [obj];
+  } else if (call.name && call.name.trim() && call.name.trim().toLowerCase() !== "desktop") {
+    rawSteps = [{ action: call.name.trim(), ...obj }];
+  }
   if (!rawSteps || rawSteps.length === 0) {
     return { actions: [], error: "desktop tool requires a non-empty steps array." };
   }
@@ -351,6 +374,8 @@ export class AgentSession {
     let activeZoom: ZoomRegion | null = null;
     let zoomCount = 0;
     let consecutiveErrors = 0;
+    let emptyReplies = 0;
+    let pendingUserFeedback: string[] = [];
     let lastSig = "";
     let lastHash = "";
     let repeatedCount = 0;
@@ -392,6 +417,10 @@ export class AgentSession {
           note += `\nNOTE: Previous scroll (${lastTurnScroll.direction}) produced no visible screen change — you likely reached the scroll boundary or 'at' was outside the scrollable container. Try moving 'at' inside the scrollable pane, scrolling the opposite direction, or using a different route.`;
         }
         lastTurnScroll = null;
+        if (pendingUserFeedback.length > 0) {
+          note = `${pendingUserFeedback.join("\n\n")}\n\n${note}`;
+          pendingUserFeedback = [];
+        }
         messages.push({
           role: "user",
           content: note,
@@ -468,6 +497,7 @@ export class AgentSession {
         messages.push({
           role: "assistant",
           content: reply.text || null,
+          ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
           toolCalls: reply.toolCalls,
         });
 
@@ -556,14 +586,30 @@ export class AgentSession {
         const parser = new ActionStreamParser();
         let extracted: Action[] = [];
         let parseFailed = false;
+        let parseErrorMsg = "";
         try {
           extracted = [...parser.push(reply.text), ...parser.finish()];
-        } catch {
+        } catch (error) {
           parseFailed = true;
+          parseErrorMsg = error instanceof Error ? error.message : "invalid JSON action";
         }
-        messages.push({ role: "assistant", content: reply.text });
+        messages.push({
+          role: "assistant",
+          content: reply.text,
+          ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
+        });
 
-        if (!parseFailed && extracted.length > 0) {
+        const looksLikeMalformedAction =
+          parseFailed ||
+          (extracted.length === 0 &&
+            /"action"\s*:|<tool_call>|"steps"\s*:\s*\[/i.test(reply.text));
+
+        if (looksLikeMalformedAction) {
+          turnHadError = true;
+          pendingUserFeedback.push(
+            `Action format error: ${parseErrorMsg || "invalid JSON action"}. Call the desktop tool or output one valid JSON action object per line.`,
+          );
+        } else if (extracted.length > 0) {
           const feedbackLines: string[] = [];
           for (const action of extracted) {
             if (records.length >= maxSteps) {
@@ -602,7 +648,7 @@ export class AgentSession {
           }
           if (observations.length > 0) feedbackLines.push(...observations.map((o) => clip(o, MAX_ACTION_FEEDBACK)));
           if (feedbackLines.length > 0 && !terminalOutcome) {
-            messages.push({ role: "user", content: `Action results:\n${feedbackLines.join("\n")}` });
+            pendingUserFeedback.push(`Action results:\n${feedbackLines.join("\n")}`);
           }
         } else {
           // Model answered directly in natural language without any tool call.
@@ -611,12 +657,76 @@ export class AgentSession {
           return { status: "done", records, turns, message: finalText };
         }
       } else {
-        return {
-          status: "incomplete",
-          records,
-          turns,
-          error: "Provider stream ended without done.",
-        };
+        // Empty visible reply: try extracting actions from reasoning text first.
+        let reasoningActions: Action[] = [];
+        if (reply.reasoning && reply.reasoning.trim()) {
+          const rParser = new ActionStreamParser();
+          try {
+            reasoningActions = [...rParser.push(reply.reasoning), ...rParser.finish()];
+          } catch {
+            reasoningActions = [];
+          }
+        }
+        if (reasoningActions.length > 0) {
+          messages.push({
+            role: "assistant",
+            content: reply.reasoning ?? "",
+            ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
+          });
+          const feedbackLines: string[] = [];
+          for (const action of reasoningActions) {
+            if (records.length >= maxSteps) {
+              terminalOutcome = {
+                kind: "halt",
+                status: "max_steps",
+                error: `Action limit reached (${maxSteps}).`,
+              };
+              break;
+            }
+            const stepResult = await this.handleAction(action, context);
+            const lastRec = records[records.length - 1];
+            if (lastRec) {
+              if (!lastRec.executed && stepResult.kind === "continue") turnHadError = true;
+              feedbackLines.push(
+                `${describeAction(lastRec.action, lastRec.target ?? null)}: ${
+                  lastRec.executed ? "ok" : (lastRec.note ?? "failed")
+                }${lastRec.result ? ` -> ${clip(lastRec.result, 400)}` : ""}`,
+              );
+            }
+            if (stepResult.kind === "zoom") {
+              if (zoomCount < MAX_ZOOM_PER_SESSION) {
+                nextZoom = stepResult.region;
+                zoomCount++;
+              }
+              break;
+            }
+            if (stepResult.kind === "look") {
+              nextZoom = null;
+              break;
+            }
+            if (stepResult.kind !== "continue") {
+              terminalOutcome = stepResult;
+              break;
+            }
+          }
+          if (observations.length > 0) feedbackLines.push(...observations.map((o) => clip(o, MAX_ACTION_FEEDBACK)));
+          if (feedbackLines.length > 0 && !terminalOutcome) {
+            pendingUserFeedback.push(`Action results:\n${feedbackLines.join("\n")}`);
+          }
+        } else if (emptyReplies < 1 && turn < maxTurns) {
+          emptyReplies++;
+          turnHadError = true;
+          pendingUserFeedback.push(
+            "Your previous response was empty. Call the desktop tool now or output one valid JSON action per line (or done with your answer).",
+          );
+        } else {
+          return {
+            status: "incomplete",
+            records,
+            turns,
+            error: "Provider stream ended without done.",
+          };
+        }
       }
 
       if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };

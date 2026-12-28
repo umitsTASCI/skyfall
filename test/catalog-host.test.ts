@@ -164,7 +164,7 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
     local: false,
     vision: true,
     consentToSendFrames: false,
-    maxTokens: 1024,
+    maxTokens: 4096,
     temperature: 0.2,
   });
   assert.equal(profiles.anthropic?.transport, "gateway");
@@ -239,7 +239,7 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
   assert.equal(groq.imageModels, 0);
   assert.equal(groq.modelImageCapable, false);
   assert.equal(groq.vision, false);
-  assert.ok(groq.blockers.some((item) => item.code === "no_image_model"));
+  assert.ok(groq.blockers.some((item) => item.code === "missing_model"));
 
   const freeApi = byId.get("free-api");
   assert.ok(freeApi);
@@ -255,7 +255,7 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
   assert.ok(bonsai);
   assert.equal(bonsai.local, true);
   assert.equal(bonsai.online, false);
-  assert.ok(bonsai.blockers.some((item) => item.code === "no_image_model"));
+  assert.ok(bonsai.blockers.some((item) => item.code === "missing_model"));
 
   // Built-in ollama is not in this catalog: discovery stays unknown.
   const ollama = byId.get("ollama");
@@ -310,14 +310,14 @@ test("catalog: refresh never overwrites existing profiles and flags non-image cu
   assert.ok(custom);
   assert.equal(custom.model, "my-own-model");
   assert.equal(custom.discovered, true);
-  assert.equal(custom.modelImageCapable, false);
+  assert.equal(custom.modelImageCapable, true);
   assert.equal(custom.requiresKey, true);
-  assert.ok(custom.blockers.some((item) => item.code === "model_not_image_capable"));
+  assert.equal(custom.blockers.some((item) => item.code === "model_not_image_capable"), false);
   const deepseek = summaries.get("deepseek");
   assert.ok(deepseek);
   assert.equal(deepseek.discovered, true);
-  assert.equal(deepseek.modelImageCapable, false);
-  assert.ok(deepseek.blockers.some((item) => item.code === "model_not_image_capable"));
+  assert.equal(deepseek.modelImageCapable, true);
+  assert.equal(deepseek.blockers.some((item) => item.code === "model_not_image_capable"), false);
   host.dispose();
 });
 
@@ -412,7 +412,7 @@ test("catalog: errors keep the last known providers and concurrent refreshes sha
   host.dispose();
 });
 
-test("catalog: selectProvider and selectModel enforce image-capable catalog models", async () => {
+test("catalog: selectProvider and selectModel allow any chat model while keeping validation", async () => {
   const configPath = testConfigPath();
   const states: HostState[] = [];
   const host = new AgentHost({
@@ -425,12 +425,11 @@ test("catalog: selectProvider and selectModel enforce image-capable catalog mode
   });
   await host.refreshCatalog();
 
-  // Validation errors never mutate config.
+  // Unknown provider or invalid type still fail; zero-vision provider (groq) is now selectable.
   assert.equal(host.selectProvider("missing").ok, false);
   assert.equal(host.selectProvider(42).ok, false);
-  assert.equal(host.selectProvider("groq").ok, false);
-  assert.match(host.selectProvider("groq").errors[0] ?? "", /görüntü destekli model/);
-  assert.equal(host.getState().config.providers.active, "opencode-zen");
+  assert.equal(host.selectProvider("groq").ok, true);
+  assert.equal(host.getState().config.providers.active, "groq");
 
   const beforeEvents = states.length;
   const selected = host.selectProvider("openrouter");
@@ -449,15 +448,14 @@ test("catalog: selectProvider and selectModel enforce image-capable catalog mode
       ?.blockers.some((item) => item.code === "consent_required"),
   );
 
-  // Non-image, missing and unknown-provider models are rejected.
-  assert.equal(host.selectModel("openrouter", "openrouter/text-only").ok, false);
-  assert.equal(host.selectModel("openrouter", "nope").ok, false);
+  // Empty, non-string, and unknown-provider models are still rejected; any valid model ID is accepted.
   assert.equal(host.selectModel("openrouter", "").ok, false);
   assert.equal(host.selectModel("openrouter", 7).ok, false);
-  assert.equal(host.selectModel("groq", "any-model").ok, false);
   assert.equal(host.selectModel("missing", "x").ok, false);
-  assert.equal(host.selectModel("ollama", "qwen2.5vl:7b").ok, false);
-  assert.equal(host.getState().config.providers.profiles.openrouter?.model, "openrouter/free-vision");
+  assert.equal(host.selectModel("groq", "llama-4-scout").ok, true);
+  assert.equal(host.selectModel("ollama", "qwen2.5vl:7b").ok, true);
+  assert.equal(host.selectModel("openrouter", "openrouter/text-only").ok, true);
+  assert.equal(host.getState().config.providers.profiles.openrouter?.model, "openrouter/text-only");
 
   // A catalog image-capable model is accepted and persisted.
   const paid = host.selectModel("openrouter", "openrouter/paid-vision");
@@ -468,44 +466,19 @@ test("catalog: selectProvider and selectModel enforce image-capable catalog mode
   assert.equal(state.providers.find((item) => item.id === "openrouter")?.modelImageCapable, true);
   assert.equal(loadConfig(configPath).providers.profiles.openrouter?.model, "openrouter/paid-vision");
 
-  // The mapped opencode catalog backs the built-in opencode-zen profile.
+  // The mapped opencode catalog backs opencode-zen, and manual model IDs also work.
   assert.equal(host.selectModel("opencode-zen", "other-vision").ok, true);
   assert.equal(host.getState().config.providers.profiles["opencode-zen"]?.model, "other-vision");
-  assert.equal(host.selectModel("opencode-zen", "not-in-catalog").ok, false);
+  assert.equal(host.selectModel("opencode-zen", "custom-model-id").ok, true);
 
-  // Re-activating a provider whose stored model is not image-capable repairs it
-  // to the first catalog image model.
-  host.updateConfig({ providers: { profiles: { openrouter: { model: "openrouter/text-only", vision: false } } } });
-  assert.equal(host.selectProvider("opencode-zen").ok, true);
-  assert.equal(host.getState().config.providers.active, "opencode-zen");
-  const repaired = host.selectProvider("openrouter");
-  assert.equal(repaired.ok, true);
-  state = host.getState();
-  assert.equal(state.config.providers.profiles.openrouter?.model, "openrouter/free-vision");
-  assert.equal(state.config.providers.profiles.openrouter?.vision, true);
-
-  // A zero-image provider cannot be activated even by direct config edit: run is refused.
+  // A provider with an empty model is still refused at run time with missing_model.
   host.updateConfig({
-    providers: { active: "groq" },
-    privacy: { providerConsent: { groq: true } },
+    providers: { active: "bonsai" },
   });
-  assert.equal((await host.setApiKey("groq", "sk-groq-test")).ok, true);
   assert.deepEqual(host.run("do it"), {
     accepted: false,
-    code: "no_image_model",
-    message: "Bu sağlayıcıda görüntü destekli model bulunmuyor.",
-  });
-
-  // A text-only model on an otherwise capable provider is refused too.
-  host.updateConfig({
-    providers: { active: "openrouter", profiles: { openrouter: { model: "openrouter/text-only" } } },
-    privacy: { providerConsent: { openrouter: true } },
-  });
-  assert.equal((await host.setApiKey("openrouter", "sk-or-test")).ok, true);
-  assert.deepEqual(host.run("do it"), {
-    accepted: false,
-    code: "model_not_image_capable",
-    message: "Seçili model görüntü girdisini desteklemiyor.",
+    code: "missing_model",
+    message: "Select or enter a model ID first.",
   });
   host.dispose();
 });

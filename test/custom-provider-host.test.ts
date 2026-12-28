@@ -529,8 +529,8 @@ test("custom provider: catalog-colliding id stays self-contained while preset pr
     assert.equal(host.selectModel("openrouter", "third-model").ok, true);
     assert.equal(host.getState().config.providers.profiles.openrouter?.model, "third-model");
 
-    // Preset/catalog profiles keep their catalog gating and never auto-add hosts.
-    assert.equal(host.selectModel("deepseek", "custom-model").ok, false);
+    // Preset/catalog profiles accept any manual model ID while never auto-adding hosts.
+    assert.equal(host.selectModel("deepseek", "custom-model").ok, true);
     assert.equal(host.selectModel("deepseek", "deepseek-flash").ok, true);
     host.updateConfig({
       providers: { profiles: { deepseek: { baseUrl: "https://proxy.example.test/v1" } } },

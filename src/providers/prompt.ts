@@ -144,6 +144,20 @@ export const DESKTOP_TOOL_SPEC: ProviderToolSpec = {
   },
 };
 
+export const TEXT_ACTION_FALLBACK_INSTRUCTIONS = `Native function/tool calling is unavailable on this model/endpoint.
+DO NOT say "I don't have a tool" or narrate plans. Reply with actions ONLY — one complete JSON object per line (no markdown fences):
+{"action":"click","id":"e3"}
+{"action":"click","x":500,"y":300}
+{"action":"type","text":"hello","clear":false,"submit":true}
+{"action":"hotkey","keys":["ctrl","l"]}
+{"action":"scroll","direction":"down","amount":150,"unit":"pixels","at":{"x":500,"y":500}}
+{"action":"open","target":"https://example.com"}
+{"action":"launch_app","name":"notepad"}
+{"action":"run_shell","command":"Get-Date"}
+{"action":"zoom","x":400,"y":200,"w":240,"h":160}
+{"action":"look"}
+{"action":"done","message":"Finished and verified"}`;
+
 export const TOOL_SYSTEM_PROMPT = `You are Skyfall, a superhuman, precise desktop-control agent operating the user's real Windows PC.
 Call the "desktop" tool immediately to act. Do not narrate plans before calling the tool.
 

@@ -19,6 +19,7 @@ export interface ProviderToolCall {
 export interface ProviderMessage {
   role: "system" | "user" | "assistant" | "tool";
   content?: string | null;
+  reasoning?: string;
   images?: ProviderImage[];
   toolCalls?: ProviderToolCall[];
   toolCallId?: string;

@@ -6,7 +6,8 @@ import { SkyfallPointer, type PointerClient } from "../src/native/pointer.ts";
 import { AnthropicProvider } from "../src/providers/anthropic.ts";
 import { fetchProviderModels } from "../src/providers/model-fetcher.ts";
 import { OpenAICompatibleProvider } from "../src/providers/openai-compatible.ts";
-import { DESKTOP_TOOL_SPEC } from "../src/providers/prompt.ts";
+import { AutoTransportPlannerProvider } from "../src/providers/gateway.ts";
+import { DESKTOP_TOOL_SPEC, TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "../src/providers/prompt.ts";
 import type { PlannerProvider, ProviderTurnRequest, ProviderTurnResult } from "../src/providers/types.ts";
 import { OpenAIRealtimeClient, type OpenAIRealtimeSocket } from "../src/voice/openai-realtime.ts";
 
@@ -213,10 +214,13 @@ test("fetchProviderModels handles OpenAI-compat, Ollama, Google, and Anthropic",
       ),
   });
   assert.equal(openrouter.ok, true);
-  assert.equal(openrouter.models.length, 1);
+  assert.equal(openrouter.models.length, 2);
   assert.equal(openrouter.models[0]?.id, "google/gemini-2.5-flash:free");
   assert.equal(openrouter.models[0]?.free, true);
+  assert.equal(openrouter.models[0]?.vision, true);
   assert.equal(openrouter.models[0]?.visionVerified, true);
+  assert.equal(openrouter.models[1]?.id, "text/only-model");
+  assert.equal(openrouter.models[1]?.vision, false);
 
   // Anthropic
   const anthropic = await fetchProviderModels({
@@ -441,4 +445,311 @@ test("SkyfallPointer onPressChange fires blue click ring even while mouse input 
 
   await pointer.click({ x: 500, y: 500 }, "left", 1);
   assert.deepEqual(pressEvents, [true, false]);
+});
+
+test("OpenAICompatibleProvider uses max_completion_tokens and omits temperature for gpt-5/o3, and retries on 400", async () => {
+  let seenBody: Record<string, unknown> = {};
+  const gpt5 = new OpenAICompatibleProvider({
+    id: "openai",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-5-mini",
+    temperature: 0.2,
+    maxTokens: 2048,
+    fetchImpl: async (_url, init) => {
+      seenBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  await gpt5.turn({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(seenBody.max_completion_tokens, 2048);
+  assert.equal("max_tokens" in seenBody, false);
+  assert.equal("temperature" in seenBody, false);
+
+  // Unknown reasoning model returning HTTP 400 for max_tokens and temperature retries cleanly.
+  const calls: Array<Record<string, unknown>> = [];
+  const adaptive = new OpenAICompatibleProvider({
+    id: "custom",
+    baseUrl: "https://api.example.com/v1",
+    model: "future-reasoner",
+    temperature: 0.2,
+    maxTokens: 2048,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      calls.push(body);
+      if (calls.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens'." } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (calls.length === 2) {
+        return new Response(
+          JSON.stringify({ error: { message: "Unsupported value: 'temperature' does not support 0.2. Only the default (1) value is supported." } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const res = await adaptive.turn({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(res.text, "ok");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2]?.max_completion_tokens, 2048);
+  assert.equal("max_tokens" in (calls[2] ?? {}), false);
+  assert.equal("temperature" in (calls[2] ?? {}), false);
+});
+
+test("OpenAICompatibleProvider falls back on OpenRouter 404 / Groq tool_use_failed injecting text action instructions and converting tool history", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const openrouter = new OpenAICompatibleProvider({
+    id: "openrouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "meta-llama/llama-4-scout",
+    fetchImpl: async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      assert.ok(headers.get("HTTP-Referer"));
+      assert.equal(headers.get("X-Title"), "Skyfall");
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      seen.push(body);
+      if (seen.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "No endpoints found that support tool use." } }),
+          { status: 404, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: '{"action":"done","message":"ok"}' } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+
+  await openrouter.turn({
+    messages: [
+      { role: "system", content: "System base" },
+      { role: "user", content: "do it" },
+      {
+        role: "assistant",
+        content: null,
+        reasoning: "thinking step",
+        toolCalls: [{ id: "c1", name: "desktop", argumentsJson: '{"steps":[{"action":"look"}]}' }],
+      },
+      { role: "tool", toolCallId: "c1", name: "desktop", content: "ok -> screen ready" },
+    ],
+    tools: [DESKTOP_TOOL_SPEC],
+  });
+
+  assert.equal(seen.length, 2);
+  // First attempt must keep assistant content non-null and echo reasoning_content.
+  const firstMsgs = seen[0]!.messages as Array<Record<string, unknown>>;
+  assert.equal(firstMsgs[2]?.content, "");
+  assert.equal(firstMsgs[2]?.reasoning_content, "thinking step");
+
+  // Second (fallback) attempt must inject TEXT_ACTION_FALLBACK_INSTRUCTIONS and rewrite tool messages.
+  const second = seen[1]!;
+  assert.equal("tools" in second, false);
+  const secondMsgs = second.messages as Array<Record<string, unknown>>;
+  assert.ok(String(secondMsgs[0]?.content ?? "").includes("Native function/tool calling is unavailable"));
+  assert.equal(secondMsgs[2]?.role, "assistant");
+  assert.equal("tool_calls" in (secondMsgs[2] ?? {}), false);
+  assert.equal(secondMsgs[3]?.role, "user");
+  assert.match(String(secondMsgs[3]?.content ?? ""), /Action result:/);
+});
+
+test("OpenAICompatibleProvider falls back on Groq HTTP 400 tool_use_failed", async () => {
+  let attempts = 0;
+  const groq = new OpenAICompatibleProvider({
+    id: "groq",
+    baseUrl: "https://api.groq.com/openai/v1",
+    model: "llama-4-scout",
+    fetchImpl: async (_url, init) => {
+      attempts += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (attempts === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "Failed to call a function. failed_generation: tool_use_failed" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      assert.equal("tools" in body, false);
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: '{"action":"done","message":"groq ok"}' } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const res = await groq.turn({
+    messages: [{ role: "system", content: "base" }, { role: "user", content: "go" }],
+    tools: [DESKTOP_TOOL_SPEC],
+  });
+  assert.equal(attempts, 2);
+  assert.match(res.text, /groq ok/);
+});
+
+test("AutoTransportPlannerProvider.turn injects text action fallback instructions for gateway fallback", async () => {
+  let capturedSystem = "";
+  const primary: PlannerProvider = {
+    id: "custom",
+    model: "m",
+    supportsVision: true,
+    async *stream() {},
+    async turn() {
+      throw new Error("network unreachable");
+    },
+  };
+  const auto = new AutoTransportPlannerProvider(primary, () => ({
+    id: "custom",
+    model: "m",
+    supportsVision: true,
+    async *stream(prompt) {
+      capturedSystem = prompt.system;
+      yield '{"action":"done","message":"gw"}';
+    },
+  }));
+
+  const res = await auto.turn({
+    messages: [{ role: "system", content: "base" }, { role: "user", content: "go" }],
+    tools: [DESKTOP_TOOL_SPEC],
+  });
+  assert.equal(res.text, '{"action":"done","message":"gw"}');
+  assert.ok(capturedSystem.includes(TEXT_ACTION_FALLBACK_INSTRUCTIONS));
+});
+
+test("AgentSession accepts stringified steps, actions alias, direct action tool name, malformed JSON retry, and empty-reply nudge", async () => {
+  const executed: Array<{ action: string }> = [];
+  const scripted: ProviderTurnResult[] = [
+    // 1. Empty reply -> gets recovery nudge
+    { text: "", toolCalls: [] },
+    // 2. Malformed JSON action text -> gets format error, does NOT prematurely finish
+    { text: '{"action":"click", broken', toolCalls: [] },
+    // 3. Direct tool call named "click" instead of "desktop"
+    { text: "", toolCalls: [{ id: "t1", name: "click", argumentsJson: '{"x":200,"y":300}' }] },
+    // 4. Stringified steps wrapped in markdown fences
+    {
+      text: "",
+      toolCalls: [
+        {
+          id: "t2",
+          name: "desktop",
+          argumentsJson: '```json\n{"steps":"[{\\"action\\":\\"wait\\",\\"ms\\":1}]"}\n```',
+        },
+      ],
+    },
+    // 5. actions alias instead of steps
+    {
+      text: "",
+      toolCalls: [
+        {
+          id: "t3",
+          name: "desktop",
+          argumentsJson: JSON.stringify({ actions: [{ action: "done", message: "recovered" }] }),
+        },
+      ],
+    },
+  ];
+  let idx = 0;
+  const requests: ProviderTurnRequest[] = [];
+  const session = new AgentSession({
+    mode: "drive",
+    reflex: false,
+    maxTurns: 6,
+    provider: {
+      id: "compat",
+      model: "compat",
+      supportsVision: true,
+      async *stream() {},
+      async turn(req) {
+        requests.push(structuredClone(req));
+        return scripted[idx++] ?? { text: "", toolCalls: [] };
+      },
+    },
+    executor: {
+      async execute(action) {
+        executed.push(action);
+        return { ok: true };
+      },
+    },
+    sleep: async () => {},
+  });
+
+  const result = await session.run("recover across quirks");
+  assert.equal(result.status, "done");
+  assert.equal(result.message, "recovered");
+  assert.equal(requests.length, 5);
+  assert.deepEqual(
+    executed.map((a) => a.action),
+    ["click"],
+  );
+  assert.deepEqual(
+    result.records.map((r) => r.action.action),
+    ["click", "wait", "done"],
+  );
+  // Turn 2 should have received the empty-reply nudge.
+  assert.match(requests[1]!.messages.at(-1)?.content ?? "", /previous response was empty/i);
+  // Turn 3 should have received the action format error feedback.
+  assert.match(requests[2]!.messages.at(-1)?.content ?? "", /Action format error/i);
+});
+
+test("OpenAICompatibleProvider strips inline <think> tags, folds system role, disables stream, and coalesces consecutive user messages", async () => {
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const provider = new OpenAICompatibleProvider({
+    id: "nvidia",
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    model: "qwen/qwen3-235b",
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      seenBodies.push(body);
+      if (seenBodies.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "system role is not supported for this model" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (seenBodies.length === 2) {
+        return new Response(
+          JSON.stringify({ error: { message: "stream is not supported" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                content: '<think>plan step carefully</think>\n{"action":"done","message":"all models work"}',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+
+  const result = await provider.turn({
+    messages: [
+      { role: "system", content: "sys prompt" },
+      { role: "user", content: "first user" },
+      { role: "user", content: "second user" },
+    ],
+  });
+
+  assert.equal(seenBodies.length, 3);
+  const lastBody = seenBodies[2]!;
+  assert.equal(lastBody.stream, false);
+  const msgs = lastBody.messages as Array<{ role: string; content: string }>;
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0]?.role, "user");
+  assert.ok(msgs[0]?.content.includes("sys prompt"));
+  assert.ok(msgs[0]?.content.includes("first user"));
+  assert.ok(msgs[0]?.content.includes("second user"));
+  assert.equal(result.text, '{"action":"done","message":"all models work"}');
+  assert.equal(result.reasoning, "plan step carefully");
 });

@@ -702,3 +702,65 @@ test("gateway probe: unrelated vision failures stay unknown instead of claiming 
   assert.match(result.visionError ?? "", /rate limit exceeded/);
   assert.equal(calls.at(-1)?.method, "DELETE");
 });
+
+test("direct Anthropic probe uses /v1/models, /v1/messages and x-api-key instead of chat/completions", async () => {
+  const seenUrls: string[] = [];
+  const seenHeaders: Array<{ apiKey: string | null; version: string | null }> = [];
+  const config = mergeConfig(createDefaultConfig(), {
+    providers: {
+      active: "anthropic",
+      profiles: {
+        anthropic: {
+          preset: "anthropic",
+          transport: "direct",
+          baseUrl: "https://api.anthropic.com/v1",
+          model: "claude-sonnet-4-20250514",
+          local: false,
+          vision: true,
+          consentToSendFrames: true,
+          maxTokens: 4096,
+          temperature: 0.2,
+        },
+      },
+    },
+    privacy: { providerConsent: { anthropic: true } },
+  });
+
+  const result = await probeProviderCapabilities({
+    config,
+    providerId: "anthropic",
+    apiKey: "sk-ant-test-key-123",
+    fetchImpl: async (url, init) => {
+      const target = String(url);
+      seenUrls.push(target);
+      const headers = new Headers(init?.headers);
+      seenHeaders.push({
+        apiKey: headers.get("x-api-key"),
+        version: headers.get("anthropic-version"),
+      });
+      if (target.endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "claude-sonnet-4-20250514" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target.endsWith("/messages")) {
+        return new Response(
+          JSON.stringify({ content: [{ type: "text", text: "OK" }], stop_reason: "end_turn" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("unexpected url", { status: 404 });
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.reachable, true);
+  assert.equal(result.authOk, true);
+  assert.equal(result.textOk, true);
+  assert.equal(result.modelListed, true);
+  assert.equal(result.visionSupported, true);
+  assert.equal(seenUrls.some((u) => u.includes("/chat/completions")), false);
+  assert.equal(seenUrls.filter((u) => u.endsWith("/messages")).length, 2);
+  assert.ok(seenHeaders.every((h) => h.apiKey === "sk-ant-test-key-123" && h.version === "2023-06-01"));
+});

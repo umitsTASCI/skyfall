@@ -1,5 +1,6 @@
 import type { ProviderProfile, SkyfallConfig } from "../config/schema.ts";
 import { getProviderBlockers, type RunBlocker } from "../desktop/policy.ts";
+import { AnthropicProvider, anthropicMessagesUrl, anthropicModelsUrl } from "./anthropic.ts";
 import { GatewayPlannerProvider, gatewayProviderId } from "./gateway.ts";
 import { findOpenCodeBinary, type OpenCodeRunner } from "./opencode-cli.ts";
 import { OpenAICompatibleProvider, chatCompletionsUrl, modelsUrl } from "./openai-compatible.ts";
@@ -57,6 +58,16 @@ const PROBE_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const VISION_UNSUPPORTED =
   /(image|vision|multimodal|multi-modal|image_url|content[-_ ]?type|only supports? text|text[- ]only|unsupported content|invalid.*content)/i;
+const PROBE_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i;
+
+function isAnthropicProfile(providerId: string, profile: ProviderProfile): boolean {
+  if (providerId === "anthropic" || profile.preset === "anthropic") return true;
+  try {
+    return new URL(profile.baseUrl).hostname.toLowerCase() === "api.anthropic.com";
+  } catch {
+    return false;
+  }
+}
 
 function redact(text: string, apiKey: string | undefined): string {
   if (!apiKey) return text;
@@ -153,6 +164,8 @@ export async function probeProviderCapabilities(
   const result = baseResult(options.providerId, profile.model, checkedAt, now, {});
   const fail = (message: string) => result.errors.push(redact(message, apiKey));
 
+  const isAnthropic = isAnthropicProfile(options.providerId, profile);
+
   // 1. Model list: optional metadata, never fails the probe on its own unless
   // it proves the credentials are rejected.
   try {
@@ -161,12 +174,20 @@ export async function probeProviderCapabilities(
     timer.unref?.();
     try {
       const headers: Record<string, string> = { accept: "application/json" };
-      if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-      const response = await fetchImpl(modelsUrl(profile.baseUrl), {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-      });
+      if (isAnthropic) {
+        headers["anthropic-version"] = "2023-06-01";
+        if (apiKey) headers["x-api-key"] = apiKey;
+      } else if (apiKey) {
+        headers.authorization = `Bearer ${apiKey}`;
+      }
+      const response = await fetchImpl(
+        isAnthropic ? anthropicModelsUrl(profile.baseUrl) : modelsUrl(profile.baseUrl),
+        {
+          method: "GET",
+          headers,
+          signal: controller.signal,
+        },
+      );
       // Any HTTP response proves the endpoint is reachable, even when it
       // rejects the request or does not implement /models.
       if (result.reachable === null) result.reachable = true;
@@ -199,19 +220,31 @@ export async function probeProviderCapabilities(
     return { ...result, durationMs: Math.max(0, Math.round(now() - checkedAt)) };
   }
   try {
-    const provider = new OpenAICompatibleProvider({
-      id: options.providerId,
-      baseUrl: profile.baseUrl,
-      model: profile.model,
-      ...(apiKey === undefined ? {} : { apiKey }),
-      supportsVision: profile.vision,
-      temperature: 0,
-      // Reasoning-capable models can spend several hundred tokens before the
-      // final answer; 512 tokens avoids false negatives on probes.
-      maxTokens: 512,
-      fetchImpl,
-      timeoutMs: remaining(),
-    });
+    const provider = isAnthropic
+      ? new AnthropicProvider({
+          id: options.providerId,
+          baseUrl: profile.baseUrl,
+          model: profile.model,
+          ...(apiKey === undefined ? {} : { apiKey }),
+          supportsVision: profile.vision,
+          temperature: 0,
+          maxTokens: 512,
+          fetchImpl,
+          timeoutMs: remaining(),
+        })
+      : new OpenAICompatibleProvider({
+          id: options.providerId,
+          baseUrl: profile.baseUrl,
+          model: profile.model,
+          ...(apiKey === undefined ? {} : { apiKey }),
+          supportsVision: profile.vision,
+          temperature: 0,
+          // Reasoning-capable models can spend several hundred tokens before the
+          // final answer; 512 tokens avoids false negatives on probes.
+          maxTokens: 512,
+          fetchImpl,
+          timeoutMs: remaining(),
+        });
     let text = "";
     let textChars = 0;
     const started = now();
@@ -252,19 +285,49 @@ export async function probeProviderCapabilities(
     const timer = setTimeout(() => controller.abort(new Error("Vision probe timeout")), remaining());
     timer.unref?.();
     try {
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-        accept: "application/json",
-      };
-      if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-      const response = await fetchImpl(chatCompletionsUrl(profile.baseUrl), {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
+      const sendVisionProbe = async (useCompletionTokens: boolean, omitTemp: boolean): Promise<Response> => {
+        if (isAnthropic) {
+          const headers: Record<string, string> = {
+            "content-type": "application/json",
+            accept: "application/json",
+            "anthropic-version": "2023-06-01",
+          };
+          if (apiKey) headers["x-api-key"] = apiKey;
+          return await fetchImpl(anthropicMessagesUrl(profile.baseUrl), {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              model: profile.model,
+              max_tokens: 64,
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    {
+                      type: "image",
+                      source: {
+                        type: "base64",
+                        media_type: "image/png",
+                        data: PROBE_PNG_BASE64,
+                      },
+                    },
+                    { type: "text", text: "Reply with the single word: OK" },
+                  ],
+                },
+              ],
+            }),
+            signal: controller.signal,
+          });
+        }
+        const headers: Record<string, string> = {
+          "content-type": "application/json",
+          accept: "application/json",
+        };
+        if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+        const body: Record<string, unknown> = {
           model: profile.model,
           stream: false,
-          max_tokens: 64,
-          temperature: 0,
+          [useCompletionTokens ? "max_completion_tokens" : "max_tokens"]: 64,
           messages: [
             {
               role: "user",
@@ -274,9 +337,39 @@ export async function probeProviderCapabilities(
               ],
             },
           ],
-        }),
-        signal: controller.signal,
-      });
+        };
+        if (!omitTemp) body.temperature = 0;
+        return await fetchImpl(chatCompletionsUrl(profile.baseUrl), {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+      };
+
+      const isReasoningSeries = PROBE_COMPLETION_TOKENS_MODEL_RE.test(profile.model);
+      let useCompletionTokens = isReasoningSeries;
+      let omitTemp = isReasoningSeries;
+      let response = await sendVisionProbe(useCompletionTokens, omitTemp);
+      if (!isAnthropic && !response.ok && response.status === 400) {
+        const retryText = (await response.text()).slice(0, 400);
+        const wantsCompletionTokens = /max_tokens.*(not supported|unsupported|use ['"`]?max_completion_tokens)/i.test(retryText);
+        const wantsOmitTemp = /temperature.*(not supported|unsupported|does not support|only the default|must be 1)/i.test(retryText);
+        if ((wantsCompletionTokens && !useCompletionTokens) || (wantsOmitTemp && !omitTemp)) {
+          if (wantsCompletionTokens) useCompletionTokens = true;
+          if (wantsOmitTemp) omitTemp = true;
+          response = await sendVisionProbe(useCompletionTokens, omitTemp);
+        } else {
+          result.visionSupported = classifyVisionFailure(retryText);
+          result.visionError = redact(
+            `HTTP ${response.status}${retryText ? `: ${retryText}` : ""}`,
+            apiKey,
+          );
+          result.ok = result.reachable === true && result.textOk;
+          result.durationMs = Math.max(0, Math.round(now() - checkedAt));
+          return result;
+        }
+      }
       if (response.ok) {
         let payload: unknown = null;
         try {

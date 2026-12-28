@@ -82,7 +82,7 @@ function convertMessages(
       if (msg.content && msg.content.length > 0) {
         blocks.push({ type: "text", text: msg.content });
       }
-      if (blocks.length === 0) blocks.push({ type: "text", text: "" });
+      if (blocks.length === 0) blocks.push({ type: "text", text: "Continue." });
       raw.push({ role: "user", blocks });
       continue;
     }
@@ -117,7 +117,7 @@ function convertMessages(
           {
             type: "tool_result",
             tool_use_id: msg.toolCallId ?? "",
-            content: msg.content ?? "",
+            content: msg.content && msg.content.length > 0 ? msg.content : "Executed.",
           },
         ],
       });

@@ -447,7 +447,16 @@ function defaultProviderFactory(
       ...(overrides.gatewayRunner === undefined ? {} : { runner: overrides.gatewayRunner }),
       ...(overrides.gatewaySleep === undefined ? {} : { sleep: overrides.gatewaySleep }),
     });
-  if (profile.transport === "gateway") return createGateway();
+  if (profile.transport === "gateway") {
+    if (
+      (profile.preset === "anthropic" || id === "anthropic") &&
+      apiKey &&
+      parseEndpoint(profile.baseUrl) !== null
+    ) {
+      return new AutoTransportPlannerProvider(createDirect(), createGateway);
+    }
+    return createGateway();
+  }
   const direct = createDirect();
   if (profile.transport === "auto") return new AutoTransportPlannerProvider(direct, createGateway);
   return direct;
@@ -1710,25 +1719,11 @@ export class AgentHost {
     return undefined;
   }
 
-  private catalogModelBlocker(providerId: string, profile: ProviderProfile): RunBlocker | null {
-    const fetched = this.fetchedModels.get(providerId);
-    if (fetched && fetched.length > 0) {
-      // Directly fetched models are authoritative for this provider even when
-      // OpenCode's catalog is missing or stale.
-      return null;
-    }
-    const discovered = this.findCatalogProvider(providerId, profile);
-    if (!discovered) return null;
-    if (!Array.isArray(discovered.models) || discovered.models.length === 0) {
+  private catalogModelBlocker(_providerId: string, profile: ProviderProfile): RunBlocker | null {
+    if (!profile.model.trim()) {
       return {
-        code: "no_image_model",
-        message: "Bu sağlayıcıda görüntü destekli model bulunmuyor.",
-      };
-    }
-    if (!discovered.models.some((model) => model.id === profile.model)) {
-      return {
-        code: "model_not_image_capable",
-        message: "Seçili model görüntü girdisini desteklemiyor.",
+        code: "missing_model",
+        message: "Select or enter a model ID first.",
       };
     }
     return null;
@@ -1787,12 +1782,15 @@ export class AgentHost {
     this.fetchedModelErrors.delete(id);
     const currentProfile = this.config.providers.profiles[id];
     if (currentProfile && !currentProfile.model.trim() && result.models.length > 0) {
-      const preferred = result.models.find((m) => m.visionVerified) ?? result.models[0]!;
+      const preferred =
+        result.models.find((m) => m.visionVerified) ??
+        result.models.find((m) => m.vision) ??
+        result.models[0]!;
       const next = structuredClone(this.config);
       const target = next.providers.profiles[id];
       if (target) {
         target.model = preferred.id;
-        target.vision = true;
+        target.vision = preferred.vision;
         try {
           saveConfig(next, this.configPath);
           this.config = next;
@@ -1905,17 +1903,18 @@ export class AgentHost {
           : discovered.id;
       if (Object.hasOwn(profiles, profileId)) continue;
       const models = Array.isArray(discovered.models) ? discovered.models : [];
+      const chosen = models.find((m) => m.vision !== false) ?? models[0];
       const baseUrl =
         discovered.id === "google" ? geminiOpenAIBaseUrl(discovered.baseUrl) : discovered.baseUrl;
       profiles[profileId] = {
         preset: discovered.id,
         transport: transportForDiscovered(discovered),
         baseUrl,
-        model: models[0]?.id ?? "",
+        model: chosen?.id ?? "",
         local: discovered.local === true,
-        vision: models.length > 0,
+        vision: chosen ? chosen.vision !== false : false,
         consentToSendFrames: false,
-        maxTokens: 1024,
+        maxTokens: 4096,
         temperature: 0.2,
       };
       added += 1;
@@ -1936,43 +1935,32 @@ export class AgentHost {
     }
     const profile = this.config.providers.profiles[providerId];
     if (!profile) return { ok: false, errors: ["Unknown provider profile."] };
-    const fetched = this.fetchedModels.get(providerId);
-    if (fetched && fetched.length > 0) {
-      if (!fetched.some((model) => model.id === profile.model)) {
-        const preferred = fetched.find((model) => model.visionVerified) ?? fetched[0]!;
+    if (!profile.model.trim()) {
+      const fetched = this.fetchedModels.get(providerId);
+      if (fetched && fetched.length > 0) {
+        const preferred =
+          fetched.find((model) => model.visionVerified) ??
+          fetched.find((model) => model.vision) ??
+          fetched[0]!;
         const next = structuredClone(this.config);
         const nextProfile = next.providers.profiles[providerId];
         if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
         next.providers.active = providerId;
         nextProfile.model = preferred.id;
-        nextProfile.vision = true;
+        nextProfile.vision = preferred.vision;
         return this.commitConfig(next);
       }
-    } else {
       const discovered = this.findCatalogProvider(providerId, profile);
-      if (discovered) {
-        if (!Array.isArray(discovered.models) || discovered.models.length === 0) {
-          return {
-            ok: false,
-            errors: ["Bu sağlayıcıda görüntü destekli model bulunmuyor."],
-          };
-        }
-        if (!discovered.models.some((model) => model.id === profile.model)) {
-          const firstModel = discovered.models[0];
-          if (!firstModel) {
-            return {
-              ok: false,
-              errors: ["Bu sağlayıcıda görüntü destekli model bulunmuyor."],
-            };
-          }
-          const next = structuredClone(this.config);
-          const nextProfile = next.providers.profiles[providerId];
-          if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
-          next.providers.active = providerId;
-          nextProfile.model = firstModel.id;
-          nextProfile.vision = true;
-          return this.commitConfig(next);
-        }
+      if (discovered && Array.isArray(discovered.models) && discovered.models.length > 0) {
+        const preferred =
+          discovered.models.find((model) => model.vision !== false) ?? discovered.models[0]!;
+        const next = structuredClone(this.config);
+        const nextProfile = next.providers.profiles[providerId];
+        if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
+        next.providers.active = providerId;
+        nextProfile.model = preferred.id;
+        nextProfile.vision = preferred.vision !== false;
+        return this.commitConfig(next);
       }
     }
     if (this.config.providers.active === providerId) {
@@ -1996,52 +1984,24 @@ export class AgentHost {
       return { ok: false, errors: ["Model seçilmedi."] };
     }
     const id = modelId.trim();
-    if (profile.preset === "custom") {
-      if (id.length > 200) return { ok: false, errors: ["Model adı çok uzun."] };
-      if (profile.model === id) return { ok: true, state: this.buildState() };
-      const next = structuredClone(this.config);
-      const nextProfile = next.providers.profiles[providerId];
-      if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
-      nextProfile.model = id;
-      return this.commitConfig(next);
-    }
+    if (id.length > 200) return { ok: false, errors: ["Model adı çok uzun."] };
     const fetched = this.fetchedModels.get(providerId);
-    if (fetched && fetched.length > 0) {
-      if (id.length > 200) return { ok: false, errors: ["Model adı çok uzun."] };
-      if (!fetched.some((model) => model.id === id)) {
-        return {
-          ok: false,
-          errors: ["Bu model çekilen görüntü destekli modeller arasında değil."],
-        };
-      }
-      if (profile.model === id && profile.vision === true) {
-        return { ok: true, state: this.buildState() };
-      }
-      const next = structuredClone(this.config);
-      const nextProfile = next.providers.profiles[providerId];
-      if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
-      nextProfile.model = id;
-      nextProfile.vision = true;
-      return this.commitConfig(next);
-    }
+    const fetchedMatch = fetched?.find((model) => model.id === id);
     const discovered = this.findCatalogProvider(providerId, profile);
-    if (!discovered) {
-      return { ok: false, errors: ["Bu sağlayıcı için model kataloğu yüklenmedi."] };
-    }
-    if (!Array.isArray(discovered.models) || !discovered.models.some((model) => model.id === id)) {
-      return {
-        ok: false,
-        errors: ["Bu model görüntü destekli seçilebilir modeller arasında değil."],
-      };
-    }
-    if (profile.model === id && profile.vision === true) {
+    const catalogMatch = discovered?.models?.find((model) => model.id === id);
+    const nextVision = fetchedMatch
+      ? fetchedMatch.vision
+      : catalogMatch
+        ? catalogMatch.vision !== false
+        : true;
+    if (profile.model === id && profile.vision === nextVision) {
       return { ok: true, state: this.buildState() };
     }
     const next = structuredClone(this.config);
     const nextProfile = next.providers.profiles[providerId];
     if (!nextProfile) return { ok: false, errors: ["Unknown provider profile."] };
     nextProfile.model = id;
-    nextProfile.vision = true;
+    nextProfile.vision = nextVision;
     return this.commitConfig(next);
   }
 
@@ -2427,7 +2387,16 @@ export class AgentHost {
     // gate as the active provider (local-only, consent, key, allowlist).
     const planner = this.wrapProviderWithFallback(providerId, provider, config);
     const controller = new AbortController();
-    const perception = this.createPerception();
+    // Screen frames leave the machine only when the active profile is
+    // vision-capable AND every provider reachable through fallback for this
+    // run (primary + eligible fallbacks) is allowed frame egress and vision.
+    // Text-only runs automatically enable local Windows OCR so models still
+    // see screen text via ScreenText + UIA targets.
+    const framesAllowedPre =
+      this.sessionFramesAllowed(providerId, config) &&
+      this.helper !== null &&
+      this.helperInfo.running;
+    const perception = this.createPerception(!framesAllowedPre);
     this.running = true;
     this.syncAudioDuck();
     this.runSaidTexts = new Set<string>();
@@ -2442,10 +2411,7 @@ export class AgentHost {
     const pointer = this.createPointer();
     const executor = new NativeExecutor(this.helper ?? NO_HELPER, pointer ? { pointer } : {});
     this.activePointer = pointer;
-    // Screen frames leave the machine only when the active profile is
-    // vision-capable AND every provider reachable through fallback for this
-    // run (primary + eligible fallbacks) is allowed frame egress and vision.
-    const framesAllowed = this.sessionFramesAllowed(providerId, config) && perception !== null;
+    const framesAllowed = framesAllowedPre && perception !== null;
     if (framesAllowed && perception) {
       // Do not block turn 1 on local OCR when live screenshots go to the vision model.
       perception.setOcrWaitMs(0);
@@ -6716,13 +6682,19 @@ export class AgentHost {
     });
   }
 
-  private createPerception(): PerceptionWorker | null {
+  private createPerception(forceOcr = false): PerceptionWorker | null {
     if (!this.helper || !this.helperInfo.running) return null;
     const helper = this.helper;
     const options = perceptionOptionsFromConfig(this.config, this.perceptionOverrides);
+    if (forceOcr && !options.ocrEnabled) {
+      options.ocrEnabled = true;
+    }
     let source: PerceptionSource = helper;
     if (options.ocrEnabled) {
-      const backend = this.config.vision.ocrBackend;
+      const backend =
+        forceOcr && this.config.vision.ocrBackend === "off"
+          ? "windows"
+          : this.config.vision.ocrBackend;
       if (!this.ocrEngine || this.ocrEngineBackend !== backend) {
         this.disposeOcrEngine();
         const engine = createOcrEngine(backend);
@@ -6914,6 +6886,7 @@ export class AgentHost {
             id: m.id,
             name: m.name,
             free: m.free,
+            vision: m.vision,
           }));
           const existingIdx = mergedCatalogProviders.findIndex((p) => p.id === catalogId);
           const entry: DiscoveredProvider = {
@@ -6961,11 +6934,11 @@ export class AgentHost {
           vision: profile.vision,
           discovered: discovered !== undefined || usingFetched,
           online: usingFetched ? true : discovered ? discovered.online : null,
-          imageModels: discoveredModels.length,
+          imageModels: discoveredModels.filter((m) => m.vision !== false).length,
           modelImageCapable: usingFetched
-            ? fetched.some((model) => model.id === profile.model)
+            ? (fetched.find((model) => model.id === profile.model)?.vision ?? profile.vision)
             : discovered
-              ? discovered.models.some((model) => model.id === profile.model)
+              ? (discovered.models.find((model) => model.id === profile.model)?.vision ?? profile.vision)
               : null,
           apiKeyConfigured,
           requiresKey: providerRequiresKey(profile, local),
