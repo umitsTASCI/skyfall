@@ -196,6 +196,21 @@ function retryableTransportError(error: unknown, signal?: AbortSignal): boolean 
   );
 }
 
+// Rate limits and gateway/availability errors are often short-lived (for
+// example NVIDIA's temporary content-screening 503). Retry once before
+// surfacing the real status so a transient outage does not fail the task.
+const TRANSIENT_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+
+function retryableHttpError(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    !signal?.aborted &&
+    error instanceof ProviderError &&
+    !error.transport &&
+    error.status !== undefined &&
+    TRANSIENT_HTTP_STATUSES.has(error.status)
+  );
+}
+
 function contentText(value: unknown): string {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) {
@@ -746,6 +761,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
     const hadTools = Boolean(request.tools && request.tools.length > 0);
     let transportRetries = 0;
+    let httpRetries = 0;
     let thinkingRecoveries = 0;
     let stallRetries = 0;
     for (let attempt = 0; attempt < 16; attempt++) {
@@ -803,6 +819,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         }
         if (retryableTransportError(error, request.signal) && transportRetries < 1) {
           transportRetries++;
+          await waitForRetry(350, request.signal);
+          continue;
+        }
+        if (retryableHttpError(error, request.signal) && httpRetries < 1) {
+          httpRetries++;
           await waitForRetry(350, request.signal);
           continue;
         }
@@ -1163,6 +1184,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
 
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
     let transportRetries = 0;
+    let httpRetries = 0;
     let stallRetries = 0;
     for (let attempt = 0; attempt < 12; attempt++) {
       let yielded = false;
@@ -1189,6 +1211,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         }
         if (retryableTransportError(error, prompt.signal) && transportRetries < 1) {
           transportRetries++;
+          await waitForRetry(350, prompt.signal);
+          continue;
+        }
+        if (retryableHttpError(error, prompt.signal) && httpRetries < 1) {
+          httpRetries++;
           await waitForRetry(350, prompt.signal);
           continue;
         }

@@ -197,6 +197,96 @@ test("transient transport failures retry once and succeed", async () => {
   assert.equal(text, "ok");
 });
 
+test("transient HTTP 429/502/503/504 failures retry once and surface persistent errors", async () => {
+  for (const status of [429, 502, 503, 504]) {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      if (calls === 1) return new Response("temporarily unavailable", { status });
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+    const provider = new OpenAICompatibleProvider({
+      baseUrl: "https://example.test/v1",
+      model: "m",
+      fetchImpl,
+    });
+    const result = await provider.turn({ messages: [{ role: "user", content: "hi" }] });
+    assert.equal(calls, 2, `turn ${status}`);
+    assert.equal(result.text, "ok", `turn ${status}`);
+  }
+
+  let streamCalls = 0;
+  const streamFetch = (async () => {
+    streamCalls += 1;
+    if (streamCalls === 1) return new Response("upstream unavailable", { status: 503 });
+    return new Response(
+      sseStream([
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  }) as typeof fetch;
+  const streamProvider = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    fetchImpl: streamFetch,
+  });
+  let text = "";
+  for await (const chunk of streamProvider.stream({ system: "s", user: "u" })) text += chunk;
+  assert.equal(streamCalls, 2);
+  assert.equal(text, "ok");
+
+  let failCalls = 0;
+  const failFetch = (async () => {
+    failCalls += 1;
+    return new Response("content safety screening is temporarily unavailable", { status: 503 });
+  }) as typeof fetch;
+  const failProvider = new OpenAICompatibleProvider({
+    baseUrl: "https://example.test/v1",
+    model: "m",
+    fetchImpl: failFetch,
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of failProvider.stream({ system: "s", user: "u" })) {
+        // no-op
+      }
+    },
+    (error: unknown) =>
+      error instanceof ProviderError &&
+      error.status === 503 &&
+      error.message.includes("content safety screening"),
+  );
+  assert.equal(failCalls, 2);
+
+  // Auth and malformed-request errors are never retried.
+  for (const status of [400, 401]) {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      return new Response("rejected", { status });
+    }) as typeof fetch;
+    const provider = new OpenAICompatibleProvider({
+      baseUrl: "https://example.test/v1",
+      model: "m",
+      fetchImpl,
+    });
+    await assert.rejects(
+      async () => {
+        for await (const _chunk of provider.stream({ system: "s", user: "u" })) {
+          // no-op
+        }
+      },
+      (error: unknown) => error instanceof ProviderError && error.status === status,
+    );
+    assert.equal(calls, 1, `status ${status}`);
+  }
+});
+
 test("buildUserContent attaches allowed JPEG/PNG/WebP images only for vision prompts", () => {
   const jpeg = { mimeType: "image/jpeg", dataBase64: "ZmFrZS1qcGVn" };
   const prompt: ProviderPrompt = { system: "s", user: "u", images: [jpeg] };
