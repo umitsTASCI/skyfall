@@ -4547,6 +4547,52 @@ textarea.inp {
   border-color: var(--danger-border, var(--border-strong));
 }
 
+/* ---------- In-app updates ---------- */
+
+.update-pill {
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.update-pill:hover:not(:disabled) {
+  filter: brightness(1.12);
+}
+
+.update-pill:disabled {
+  cursor: default;
+  opacity: 0.85;
+}
+
+.update-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: none;
+}
+
+.update-progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 10px;
+  accent-color: var(--info-text);
+}
+
+.update-status,
+.update-notes,
+.update-notice {
+  overflow-wrap: anywhere;
+}
+
+.update-notes {
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
 .onboarding-lang-row {
   display: flex;
   align-items: center;

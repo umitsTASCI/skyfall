@@ -1,6 +1,6 @@
 {
   "name": "skyfall",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "private": true,
   "description": "Skyfall — local-first, model-agnostic voice and screen desktop agent.",
   "type": "module",
@@ -15,6 +15,7 @@
     "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-windows.ps1",
     "uninstall:app": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-windows.ps1",
     "check:release": "node scripts/pre-release-check.mjs",
+    "package:update": "node scripts/package-update.mjs",
     "start": "npm run build && electron dist/desktop/main.js"
   },
   "engines": {

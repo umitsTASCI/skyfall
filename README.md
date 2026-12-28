@@ -212,6 +212,8 @@ npm run setup
 
 `npm run setup` builds the native helper and the app, installs Skyfall to `C:\Program Files\Skyfall`, and creates **Skyfall shortcuts on your Desktop and in the Start Menu** (it asks for Administrator/UAC approval once). Launch Skyfall from either shortcut when setup finishes.
 
+Installed copies check GitHub Releases for a newer version shortly after startup. When you approve the in-app update prompt, Skyfall downloads the release package, verifies its SHA-256 checksum, installs it over the existing app files (Windows may ask for UAC because the install lives in Program Files) and relaunches itself automatically.
+
 To run directly from source without installing or creating shortcuts:
 
 ```powershell
@@ -244,6 +246,7 @@ On first launch the onboarding wizard walks you through provider, voice, privacy
 | `npm run check:release` | Release hygiene gate (license/privacy/security docs, no secrets or personal paths) |
 | `npm run setup` | Build, install to `C:\Program Files\Skyfall` and create **Desktop + Start Menu shortcuts** (asks for UAC once) |
 | `npm run uninstall:app` | Remove Skyfall, its Desktop/Start Menu shortcuts and startup entries |
+| `npm run package:update` | Build `release/skyfall-update-<version>.zip` + `release/latest.json` for GitHub auto-updates |
 | `npm run cli -- status` | Talk to the local integration bridge CLI (when enabled) |
 
 ---

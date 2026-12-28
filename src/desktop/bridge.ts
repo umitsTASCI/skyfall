@@ -285,7 +285,8 @@ export type HostChannel =
   | "skyfall:kill-switch"
   | "skyfall:voice-capture"
   | "skyfall:voice-level"
-  | "skyfall:live-audio";
+  | "skyfall:live-audio"
+  | "skyfall:update";
 
 export interface AddProviderInput {
   id: string;
@@ -509,6 +510,49 @@ export type UninstallAppResult =
   | { ok: true }
   | { ok: false; code: string; message: string };
 
+export type UpdatePhase =
+  | "disabled"
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "installing"
+  | "error";
+
+export interface UpdateProgress {
+  received: number;
+  total: number;
+  percent: number;
+}
+
+export interface UpdateNotice {
+  kind: "updated" | "failed";
+  version?: string;
+  message?: string;
+}
+
+export interface UpdateState {
+  phase: UpdatePhase;
+  currentVersion: string;
+  latestVersion?: string;
+  notes?: string;
+  publishedAt?: string;
+  progress?: UpdateProgress;
+  errorCode?: string;
+  errorMessage?: string;
+  notice?: UpdateNotice;
+  checkedAt?: number;
+  canCheck: boolean;
+  canInstall: boolean;
+  packaged: boolean;
+}
+
+export type UpdateActionResult =
+  | { ok: true; state: UpdateState }
+  | { ok: false; code: string; message: string; state: UpdateState };
+
 export type WipeLocalDataResult =
   | { ok: true; state: HostState }
   | { ok: false; code: string; message: string };
@@ -542,6 +586,10 @@ export interface SkyfallBridge {
   setCalibrationLock(active: boolean): Promise<CalibrationLockResult>;
   calibrationProbe(request: CalibrationProbeRequest): Promise<CalibrationProbeResponse>;
   uninstallApp(options: { confirmed: boolean }): Promise<UninstallAppResult>;
+  getUpdateState(): Promise<UpdateState>;
+  checkForUpdates(): Promise<UpdateActionResult>;
+  installUpdate(options: { confirmed: boolean }): Promise<UpdateActionResult>;
+  onUpdate(cb: (state: UpdateState) => void): void;
   wipeLocalData(options: { confirmed: boolean }): Promise<WipeLocalDataResult>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;

@@ -22,7 +22,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { setDefaultResultOrder } from "node:dns";
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { setDefaultAutoSelectFamily } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
@@ -52,6 +52,8 @@ import type {
   ConfigUpdateResult,
   HostChannel,
   HostState,
+  UpdateActionResult,
+  UpdateState,
 } from "./bridge.ts";
 import { normalizeLanguage, t } from "./renderer/i18n.ts";
 import {
@@ -60,6 +62,20 @@ import {
   needsElevationForUninstall,
   resolveUninstallTargets,
 } from "./uninstall.ts";
+import {
+  UPDATE_REPO,
+  UpdateError,
+  buildUpdateApplyScript,
+  checkForUpdate,
+  downloadUpdate,
+  needsElevationForUpdate,
+  readUpdateResultMarker,
+  resolveInstalledLayout,
+  updateResultPath,
+  type InstalledLayout,
+  type UpdateDownload,
+  type UpdateManifest,
+} from "./updater.ts";
 import {
   AgentHost,
   CONFIG_IMPORT_TOO_LARGE_ERROR,
@@ -172,6 +188,19 @@ let pendingOpenSettings: { tab?: string } | null = null;
 let host: AgentHost | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let updateState: UpdateState = {
+  phase: "disabled",
+  currentVersion: "",
+  canCheck: false,
+  canInstall: false,
+  packaged: false,
+};
+let updateLayout: InstalledLayout | null = null;
+let updateManifest: UpdateManifest | null = null;
+let updateDownload: UpdateDownload | null = null;
+let updateCheckSeq = 0;
+let updateInstallInFlight = false;
+let updateAutoCheckTimer: NodeJS.Timeout | null = null;
 let appliedLoginItem: boolean | null = null;
 let smokeTimer: NodeJS.Timeout | undefined;
 let smokeFinishing = false;
@@ -2018,6 +2047,22 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
     }, 150);
     return { ok: true };
   });
+  ipcMain.handle("skyfall:update-state", (event) => {
+    assertSender(event);
+    return updateState;
+  });
+  ipcMain.handle("skyfall:update-check", async (event) => {
+    assertSender(event);
+    return await checkForUpdatesInternal();
+  });
+  ipcMain.handle("skyfall:update-install", async (event, payload: unknown) => {
+    assertSender(event);
+    const confirmed =
+      !!payload &&
+      typeof payload === "object" &&
+      (payload as { confirmed?: unknown }).confirmed === true;
+    return await installUpdateInternal(confirmed);
+  });
   ipcMain.handle("skyfall:ui-ready", (event) => {
     assertSender(event);
     mainRendererReady = true;
@@ -2854,6 +2899,363 @@ async function verifySmokeVault(smokeHost: AgentHost): Promise<boolean> {
   return atRestOk && cleared.ok && clearedState;
 }
 
+/* ---------- In-app GitHub updater ---------- */
+
+function updateUserAgent(): string {
+  return `Skyfall/${updateState.currentVersion} (+https://github.com/${UPDATE_REPO})`;
+}
+
+function updateErrorInfo(error: unknown): { code: string; message: string } {
+  if (error instanceof UpdateError) {
+    return {
+      code: error.code,
+      message: error.detail ? `${error.message} (${error.detail})` : error.message,
+    };
+  }
+  return {
+    code: "apply_failed",
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+function pushUpdateState(): void {
+  sendToRendererWindow(mainWindow, "skyfall:update", updateState);
+}
+
+// Applies a state patch and keeps the derived action flags aligned with the
+// phase so the renderer never has to guess what is clickable.
+function setUpdateState(patch: Partial<UpdateState>): void {
+  const next: UpdateState = { ...updateState, ...patch };
+  const busyPhase =
+    next.phase === "checking" || next.phase === "downloading" || next.phase === "installing";
+  next.canCheck = next.packaged && !busyPhase;
+  next.canInstall = next.packaged && (next.phase === "available" || next.phase === "ready");
+  updateState = next;
+  pushUpdateState();
+}
+
+function initUpdater(): void {
+  const currentVersion = resolveAppVersion();
+  if (SMOKE) {
+    updateState = {
+      phase: "disabled",
+      currentVersion,
+      canCheck: false,
+      canInstall: false,
+      packaged: false,
+    };
+    return;
+  }
+  const layout = app.isPackaged ? resolveInstalledLayout(app.getAppPath(), process.execPath) : null;
+  if (!layout) {
+    // Development checkouts and unexpected layouts never self-update.
+    updateState = {
+      phase: "disabled",
+      currentVersion,
+      canCheck: false,
+      canInstall: false,
+      packaged: false,
+    };
+    return;
+  }
+  updateLayout = layout;
+  const marker = readUpdateResultMarker(updateResultPath(tmpdir()));
+  let notice: UpdateState["notice"];
+  if (marker) {
+    const recent = marker.at === undefined || Date.now() - marker.at < 7 * 24 * 60 * 60 * 1000;
+    const sameVersion = marker.version === undefined || marker.version === currentVersion;
+    if (recent && sameVersion) {
+      notice = { kind: marker.status === "success" ? "updated" : "failed" };
+      if (marker.version) notice.version = marker.version;
+      if (marker.message) notice.message = marker.message;
+    }
+  }
+  updateState = {
+    phase: "idle",
+    currentVersion,
+    canCheck: true,
+    canInstall: false,
+    packaged: true,
+    ...(notice ? { notice } : {}),
+  };
+  updateAutoCheckTimer = setTimeout(() => {
+    updateAutoCheckTimer = null;
+    void checkForUpdatesInternal();
+  }, 2500);
+  updateAutoCheckTimer.unref?.();
+}
+
+async function checkForUpdatesInternal(allowDuringInstall = false): Promise<UpdateActionResult> {
+  if (SMOKE) {
+    return { ok: false, code: "smoke_blocked", message: "Smoke test mode.", state: updateState };
+  }
+  if (!updateLayout) {
+    return {
+      ok: false,
+      code: "unsupported",
+      message: "Updates are disabled in this build.",
+      state: updateState,
+    };
+  }
+  if (
+    (!allowDuringInstall && updateInstallInFlight) ||
+    updateState.phase === "downloading" ||
+    updateState.phase === "installing"
+  ) {
+    return {
+      ok: false,
+      code: "busy",
+      message: "An update operation is already running.",
+      state: updateState,
+    };
+  }
+  // A check already in flight publishes its result through onUpdate.
+  if (updateState.phase === "checking") return { ok: true, state: updateState };
+  const preservingReady =
+    updateState.phase === "ready" && updateDownload?.version === updateState.latestVersion;
+  const seq = ++updateCheckSeq;
+  if (!preservingReady) {
+    setUpdateState({ phase: "checking", errorCode: undefined, errorMessage: undefined });
+  }
+  try {
+    const result = await checkForUpdate({
+      currentVersion: updateState.currentVersion,
+      userAgent: updateUserAgent(),
+    });
+    if (seq !== updateCheckSeq) return { ok: true, state: updateState };
+    if (result.status === "up_to_date") {
+      if (preservingReady && updateState.phase === "ready") {
+        // Keep the verified download usable even though GitHub now reports current.
+        return { ok: true, state: updateState };
+      }
+      updateManifest = null;
+      setUpdateState({
+        phase: "up_to_date",
+        latestVersion: result.latestVersion,
+        notes: undefined,
+        publishedAt: undefined,
+        progress: undefined,
+        errorCode: undefined,
+        errorMessage: undefined,
+        checkedAt: Date.now(),
+      });
+      return { ok: true, state: updateState };
+    }
+    const manifest = result.manifest;
+    if (preservingReady && updateState.phase === "ready" && updateState.latestVersion === manifest.version) {
+      return { ok: true, state: updateState };
+    }
+    if (updateDownload && updateDownload.version !== manifest.version) {
+      await rm(updateDownload.tempDir, { recursive: true, force: true }).catch(() => {});
+      updateDownload = null;
+    }
+    updateManifest = manifest;
+    setUpdateState({
+      phase: "available",
+      latestVersion: manifest.version,
+      notes: manifest.notes,
+      publishedAt: manifest.publishedAt,
+      progress: undefined,
+      errorCode: undefined,
+      errorMessage: undefined,
+      checkedAt: Date.now(),
+    });
+    return { ok: true, state: updateState };
+  } catch (error) {
+    const info = updateErrorInfo(error);
+    if (seq !== updateCheckSeq) return { ok: true, state: updateState };
+    if (preservingReady && updateState.phase === "ready") {
+      return { ok: false, code: info.code, message: info.message, state: updateState };
+    }
+    setUpdateState({ phase: "error", errorCode: info.code, errorMessage: info.message });
+    return { ok: false, code: info.code, message: info.message, state: updateState };
+  }
+}
+
+async function installUpdateInternal(confirmed: boolean): Promise<UpdateActionResult> {
+  if (SMOKE) {
+    return { ok: false, code: "smoke_blocked", message: "Smoke test mode.", state: updateState };
+  }
+  if (!confirmed) {
+    return { ok: false, code: "not_confirmed", message: "Update was not approved.", state: updateState };
+  }
+  if (!updateLayout) {
+    return {
+      ok: false,
+      code: "unsupported",
+      message: "Updates are disabled in this build.",
+      state: updateState,
+    };
+  }
+  if (
+    updateInstallInFlight ||
+    updateState.phase === "downloading" ||
+    updateState.phase === "installing" ||
+    updateState.phase === "checking"
+  ) {
+    return {
+      ok: false,
+      code: "busy",
+      message: "An update operation is already running.",
+      state: updateState,
+    };
+  }
+  updateInstallInFlight = true;
+  try {
+    if (updateState.phase !== "available" && updateState.phase !== "ready") {
+      const checked = await checkForUpdatesInternal(true);
+      if (checked.state.phase !== "available" && checked.state.phase !== "ready") {
+        return {
+          ok: false,
+          code: checked.ok ? "not_available" : checked.code,
+          message: checked.ok ? "No update is available." : checked.message,
+          state: updateState,
+        };
+      }
+    }
+    const manifest = updateManifest;
+    if (!manifest || manifest.version !== updateState.latestVersion) {
+      return {
+        ok: false,
+        code: "not_available",
+        message: "No update is available.",
+        state: updateState,
+      };
+    }
+    let download =
+      updateState.phase === "ready" && updateDownload?.version === manifest.version
+        ? updateDownload
+        : null;
+    if (!download) {
+      updateState = {
+        ...updateState,
+        phase: "downloading",
+        progress: { received: 0, total: manifest.size, percent: 0 },
+        errorCode: undefined,
+        errorMessage: undefined,
+        canCheck: false,
+        canInstall: false,
+      };
+      pushUpdateState();
+      try {
+        download = await downloadUpdate(manifest, {
+          userAgent: updateUserAgent(),
+          onProgress: (received, total) => {
+            const percent = total > 0 ? Math.min(100, Math.floor((received / total) * 100)) : 0;
+            if (percent === (updateState.progress?.percent ?? -1) && received < total) return;
+            updateState = { ...updateState, progress: { received, total, percent } };
+            pushUpdateState();
+          },
+        });
+      } catch (error) {
+        const info = updateErrorInfo(error);
+        setUpdateState({
+          phase: "error",
+          progress: undefined,
+          errorCode: info.code,
+          errorMessage: info.message,
+        });
+        return { ok: false, code: info.code, message: info.message, state: updateState };
+      }
+      updateDownload = download;
+      setUpdateState({
+        phase: "ready",
+        progress: { received: download.size, total: download.size, percent: 100 },
+        errorCode: undefined,
+        errorMessage: undefined,
+      });
+    }
+    const layout = updateLayout;
+    const scriptPath = join(tmpdir(), `skyfall-update-${randomUUID()}.ps1`);
+    const resultPath = updateResultPath(tmpdir());
+    let script: string;
+    try {
+      script = buildUpdateApplyScript({
+        installDir: layout.installDir,
+        version: manifest.version,
+        zipPath: download.zipPath,
+        sha256: manifest.sha256,
+        size: manifest.size,
+        resultPath,
+        parentPid: process.pid,
+        relaunch: true,
+        selfDelete: true,
+        stopProcesses: true,
+        waitSeconds: 30,
+      });
+      await writeFile(scriptPath, script, "utf8");
+    } catch (error) {
+      const info = updateErrorInfo(error);
+      setUpdateState({ phase: "ready", errorCode: info.code, errorMessage: info.message });
+      return { ok: false, code: info.code, message: info.message, state: updateState };
+    }
+    try {
+      if (existsSync(resultPath)) {
+        try {
+          unlinkSync(resultPath);
+        } catch {
+          // A stale marker is harmless; the script overwrites it after applying.
+        }
+      }
+      if (needsElevationForUpdate(layout.installDir)) {
+        const quoted = scriptPath.replace(/'/g, "''");
+        const trigger = `Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','${quoted}')`;
+        const res = spawnSync(
+          "powershell.exe",
+          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", trigger],
+          { windowsHide: true, timeout: 60000 },
+        );
+        if (res.status !== 0) {
+          try {
+            unlinkSync(scriptPath);
+          } catch {
+            // Best effort cleanup.
+          }
+          setUpdateState({
+            phase: "ready",
+            errorCode: "uac_cancelled",
+            errorMessage: "Administrator approval (UAC) was cancelled.",
+          });
+          return {
+            ok: false,
+            code: "uac_cancelled",
+            message: "Administrator approval (UAC) was cancelled.",
+            state: updateState,
+          };
+        }
+      } else {
+        const child = spawn(
+          "powershell.exe",
+          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
+          { detached: true, stdio: "ignore", windowsHide: true },
+        );
+        child.unref();
+      }
+    } catch (error) {
+      try {
+        unlinkSync(scriptPath);
+      } catch {
+        // Best effort cleanup.
+      }
+      const info = updateErrorInfo(error);
+      setUpdateState({ phase: "ready", errorCode: "apply_failed", errorMessage: info.message });
+      return { ok: false, code: "apply_failed", message: info.message, state: updateState };
+    }
+
+    setUpdateState({ phase: "installing", errorCode: undefined, errorMessage: undefined });
+    // Give the IPC reply a moment to reach the renderer, then quit so the
+    // elevated apply script can swap resources\app and relaunch Skyfall.
+    setTimeout(() => {
+      isQuitting = true;
+      host?.dispose();
+      app.exit(0);
+    }, 150);
+    return { ok: true, state: updateState };
+  } finally {
+    updateInstallInFlight = false;
+  }
+}
+
 async function startHost(): Promise<AgentHost> {
   const configPath = SMOKE
     ? join(tmpdir(), "skyfall-smoke", randomUUID(), "config.json")
@@ -2901,6 +3303,7 @@ if (!gotLock) {
     registerProtocol();
     configureMediaPermissions();
     registerIpc();
+    initUpdater();
     const instance = await startHost();
     host = instance;
     const initialState = instance.getState();
@@ -2945,6 +3348,10 @@ if (!gotLock) {
   app.on("before-quit", () => {
     isQuitting = true;
     stopPanelWatchdog();
+    if (updateAutoCheckTimer) {
+      clearTimeout(updateAutoCheckTimer);
+      updateAutoCheckTimer = null;
+    }
     if (smokeTimer) clearTimeout(smokeTimer);
     try {
       globalShortcut.unregisterAll();

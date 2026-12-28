@@ -56,6 +56,7 @@ type AgentMode = import("../../config/schema.ts").AgentMode;
 type ProviderTransport = import("../../config/schema.ts").ProviderTransport;
 type SkyfallConfig = import("../../config/schema.ts").SkyfallConfig;
 type ActionKind = import("../../protocol/actions.ts").ActionKind;
+type UpdateState = import("../bridge.ts").UpdateState;
 
 const skyfall = (window as unknown as { skyfall: SkyfallBridge }).skyfall;
 
@@ -77,6 +78,7 @@ function h<K extends keyof HTMLElementTagNameMap>(
 }
 
 const modePill = byId<HTMLSpanElement>("mode-pill");
+const updatePill = byId<HTMLButtonElement>("update-pill");
 const helperPill = byId<HTMLSpanElement>("helper-pill");
 const pinButton = byId<HTMLButtonElement>("pin-button");
 const panelButton = byId<HTMLButtonElement>("panel-button");
@@ -305,6 +307,7 @@ const SETTINGS_TABS: SettingsTab[] = [
 ];
 
 let state: HostState | null = null;
+let updateState: UpdateState | null = null;
 let activeTab = "general";
 let busy = false;
 let currentRunDry = true;
@@ -866,6 +869,7 @@ function renderTitlebar(): void {
     panelButton.title = panelLabel;
     panelButton.setAttribute("aria-label", panelLabel);
   }
+  renderUpdateUi();
 }
 
 const modeButtons = new Map<
@@ -1093,6 +1097,304 @@ function promptWipeLocalData(): void {
       })();
     },
     { danger: true, cancelLabel: t(lang, "confirm.cancel") },
+  );
+}
+
+/* ---------- In-app update ---------- */
+
+function clampPercent(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function updateErrorText(lang: AppLanguage, code: string | undefined): string {
+  if (code === "uac_cancelled") return t(lang, "update.error_uac");
+  if (code === "busy") return t(lang, "update.error_busy");
+  if (code === "unsupported") return t(lang, "update.error_unsupported");
+  if (code === "network" || code === "timeout" || code === "http" || code === "download") {
+    return t(lang, "update.error_network");
+  }
+  if (
+    code === "invalid_manifest" ||
+    code === "too_large" ||
+    code === "size_mismatch" ||
+    code === "hash_mismatch" ||
+    code === "write_failed" ||
+    code === "version_mismatch"
+  ) {
+    return t(lang, "update.error_verify");
+  }
+  return t(lang, "update.error_apply");
+}
+
+interface UpdateView {
+  pillVisible: boolean;
+  pillText: string;
+  pillTone: "info" | "mint";
+  pillDisabled: boolean;
+  statusText: string;
+  statusTone: "ok" | "error" | null;
+  progressVisible: boolean;
+  progressValue: number;
+  checkDisabled: boolean;
+  installVisible: boolean;
+  installDisabled: boolean;
+  installLabel: string;
+  notesText: string;
+  noticeText: string;
+  noticeTone: "ok" | "error" | null;
+}
+
+function describeUpdateView(lang: AppLanguage, u: UpdateState): UpdateView {
+  const view: UpdateView = {
+    pillVisible: false,
+    pillText: "",
+    pillTone: "info",
+    pillDisabled: true,
+    statusText: "",
+    statusTone: null,
+    progressVisible: false,
+    progressValue: 0,
+    checkDisabled: u.canCheck !== true,
+    installVisible: false,
+    installDisabled: true,
+    installLabel: t(lang, "update.install"),
+    notesText: "",
+    noticeText: "",
+    noticeTone: null,
+  };
+  const latest = u.latestVersion ?? "";
+  switch (u.phase) {
+    case "disabled":
+      view.statusText = t(lang, "update.disabled");
+      break;
+    case "idle":
+      view.statusText = t(lang, "update.idle");
+      break;
+    case "checking":
+      view.statusText = t(lang, "update.checking");
+      view.pillVisible = true;
+      view.pillText = t(lang, "update.pill_checking");
+      break;
+    case "up_to_date":
+      view.statusText = t(lang, "update.up_to_date", { version: u.currentVersion });
+      view.statusTone = "ok";
+      break;
+    case "available":
+      view.statusText = t(lang, "update.available", { version: latest, current: u.currentVersion });
+      view.statusTone = "ok";
+      view.installVisible = true;
+      view.installDisabled = u.canInstall !== true;
+      view.pillVisible = true;
+      view.pillText = t(lang, "update.pill_available", { version: latest });
+      view.pillDisabled = false;
+      view.notesText = u.notes ? `${t(lang, "update.notes_title")}: ${u.notes}` : "";
+      break;
+    case "downloading": {
+      const percent = clampPercent(u.progress?.percent);
+      view.statusText = t(lang, "update.downloading", { percent });
+      view.progressVisible = true;
+      view.progressValue = percent;
+      view.installVisible = true;
+      view.installDisabled = true;
+      view.pillVisible = true;
+      view.pillText = t(lang, "update.pill_downloading", { percent });
+      break;
+    }
+    case "ready":
+      view.statusText = u.errorCode
+        ? updateErrorText(lang, u.errorCode)
+        : t(lang, "update.ready", { version: latest });
+      view.statusTone = u.errorCode ? "error" : "ok";
+      view.progressVisible = true;
+      view.progressValue = 100;
+      view.installVisible = true;
+      view.installDisabled = u.canInstall !== true;
+      view.pillVisible = true;
+      view.pillText = t(lang, "update.pill_ready");
+      view.pillTone = "mint";
+      view.pillDisabled = u.canInstall !== true;
+      view.notesText = u.notes ? `${t(lang, "update.notes_title")}: ${u.notes}` : "";
+      break;
+    case "installing":
+      view.statusText = t(lang, "update.installing");
+      view.statusTone = "ok";
+      view.progressVisible = true;
+      view.progressValue = 100;
+      view.installVisible = true;
+      view.installDisabled = true;
+      view.pillVisible = true;
+      view.pillText = t(lang, "update.pill_installing");
+      break;
+    case "error":
+      view.statusText = updateErrorText(lang, u.errorCode);
+      view.statusTone = "error";
+      break;
+  }
+  if (u.notice) {
+    if (u.notice.kind === "updated") {
+      view.noticeText = t(lang, "update.notice_updated", {
+        version: u.notice.version ?? u.currentVersion,
+      });
+      view.noticeTone = "ok";
+    } else {
+      view.noticeText = t(lang, "update.notice_failed", { code: u.notice.message ?? "" });
+      view.noticeTone = "error";
+    }
+  }
+  return view;
+}
+
+function renderUpdateUi(): void {
+  const lang = activeLang();
+  const u = updateState;
+  const view = u ? describeUpdateView(lang, u) : null;
+  if (!view) {
+    updatePill.hidden = true;
+  } else {
+    updatePill.hidden = !view.pillVisible;
+    if (view.pillVisible) {
+      if (updatePill.textContent !== view.pillText) updatePill.textContent = view.pillText;
+      updatePill.className = `pill pill-${view.pillTone} update-pill`;
+      updatePill.disabled = view.pillDisabled;
+      updatePill.title = view.pillText;
+      updatePill.setAttribute("aria-label", view.pillText);
+    }
+  }
+  const status = document.getElementById("update-status");
+  if (!status || !view) return;
+  status.textContent = view.statusText;
+  status.className = view.statusTone
+    ? `tab-note update-status integration-${view.statusTone}`
+    : "tab-note update-status";
+  status.title = u?.errorMessage ?? "";
+  const progress = document.getElementById("update-progress") as HTMLProgressElement | null;
+  if (progress) {
+    progress.hidden = !view.progressVisible;
+    progress.value = view.progressValue;
+  }
+  const check = document.getElementById("update-check-button") as HTMLButtonElement | null;
+  if (check) {
+    check.disabled = view.checkDisabled;
+    check.textContent = t(lang, "update.check");
+  }
+  const install = document.getElementById("update-install-button") as HTMLButtonElement | null;
+  if (install) {
+    install.hidden = !view.installVisible;
+    install.disabled = view.installDisabled;
+    install.textContent = view.installLabel;
+  }
+  const notes = document.getElementById("update-notes");
+  if (notes) {
+    notes.hidden = !view.notesText;
+    notes.textContent = view.notesText;
+  }
+  const notice = document.getElementById("update-notice");
+  if (notice) {
+    notice.hidden = !view.noticeText;
+    notice.textContent = view.noticeText;
+    notice.className = view.noticeTone
+      ? `tab-note update-notice integration-${view.noticeTone}`
+      : "tab-note update-notice";
+  }
+}
+
+function buildUpdateGroup(panel: HTMLElement): void {
+  const lang = activeLang();
+  const group = h("section", "settings-group");
+  group.dataset.groupTitle = `${t(lang, "general.group.update")} ${t(lang, "update.label")}`;
+  group.append(h("div", "settings-group-title", t(lang, "general.group.update")));
+  const row = h("div", "field");
+  const info = h("div", "field-info");
+  info.append(
+    h("span", "field-label", t(lang, "update.label")),
+    h("span", "field-help", t(lang, "update.help")),
+  );
+  const actions = h("div", "update-actions");
+  const checkBtn = h("button", "btn btn-ghost btn-sm", t(lang, "update.check"));
+  checkBtn.type = "button";
+  checkBtn.id = "update-check-button";
+  checkBtn.addEventListener("click", () => {
+    void runManualUpdateCheck();
+  });
+  const installBtn = h("button", "btn btn-primary btn-sm", t(lang, "update.install"));
+  installBtn.type = "button";
+  installBtn.id = "update-install-button";
+  installBtn.addEventListener("click", () => promptUpdate());
+  actions.append(checkBtn, installBtn);
+  row.append(info, actions);
+  group.append(row);
+  const progress = document.createElement("progress");
+  progress.id = "update-progress";
+  progress.className = "update-progress";
+  progress.max = 100;
+  progress.value = 0;
+  progress.hidden = true;
+  group.append(progress);
+  const status = h("p", "tab-note update-status", "");
+  status.id = "update-status";
+  group.append(status);
+  const notes = h("p", "tab-note update-notes", "");
+  notes.id = "update-notes";
+  notes.hidden = true;
+  group.append(notes);
+  const notice = h("p", "tab-note update-notice", "");
+  notice.id = "update-notice";
+  notice.hidden = true;
+  group.append(notice);
+  panel.append(group);
+  renderUpdateUi();
+}
+
+async function runManualUpdateCheck(): Promise<void> {
+  if (!updateState || !updateState.canCheck) return;
+  try {
+    const res = await skyfall.checkForUpdates();
+    if (res.state) {
+      updateState = res.state;
+      renderUpdateUi();
+    }
+    if (!res.ok) setSaveStatus(updateErrorText(activeLang(), res.code), "error");
+  } catch (error) {
+    setSaveStatus(
+      error instanceof Error ? error.message : t(activeLang(), "update.error_apply"),
+      "error",
+    );
+  }
+}
+
+function promptUpdate(): void {
+  const lang = activeLang();
+  const u = updateState;
+  if (!u || !u.latestVersion) return;
+  if (u.phase !== "available" && u.phase !== "ready") return;
+  openConfirm(
+    t(lang, "update.confirm_title"),
+    t(lang, "update.confirm_body", { version: u.latestVersion, current: u.currentVersion }),
+    t(lang, "update.confirm_yes"),
+    () => {
+      void (async () => {
+        try {
+          const res = await skyfall.installUpdate({ confirmed: true });
+          if (res.state) {
+            updateState = res.state;
+            renderUpdateUi();
+          }
+          if (!res.ok) {
+            setSaveStatus(updateErrorText(lang, res.code), "error");
+            if (res.code !== "busy") openSettings("general");
+            return;
+          }
+          setSaveStatus(t(lang, "update.installing"), "ok");
+        } catch (error) {
+          setSaveStatus(
+            error instanceof Error ? error.message : t(lang, "update.error_apply"),
+            "error",
+          );
+        }
+      })();
+    },
+    { cancelLabel: t(lang, "update.confirm_cancel") },
   );
 }
 
@@ -4163,6 +4465,8 @@ function buildGeneralTab(panel: HTMLElement): void {
     );
   }
   panel.append(backupGroup);
+
+  buildUpdateGroup(panel);
 
   const lang = activeLang();
   const uninstallGroup = h("section", "settings-group uninstall-group");
@@ -8562,6 +8866,11 @@ function wireEvents(): void {
       });
   });
 
+  updatePill.addEventListener("click", () => {
+    if (!updateState) return;
+    if (updateState.phase === "available" || updateState.phase === "ready") promptUpdate();
+    else openSettings("general");
+  });
   confirmCancel.addEventListener("click", closeConfirm);
   calibrationButton.addEventListener("click", () => calibration.open());
   authorityButton.addEventListener("click", () => {
@@ -8656,6 +8965,10 @@ async function init(): Promise<void> {
   });
   wireEvents();
   skyfall.onState((next) => applyState(next));
+  skyfall.onUpdate((next) => {
+    updateState = next;
+    renderUpdateUi();
+  });
   skyfall.onAgentEvent((event) => handleAgentEvent(event));
   skyfall.onKillSwitch((payload) => showKillBanner(payload.ts));
   skyfall.onOpenSettings((tab) => {
@@ -8674,6 +8987,12 @@ async function init(): Promise<void> {
   void skyfall.voiceCaptureReady().catch(() => {});
   const initial = await skyfall.getState();
   if (initial) applyState(initial);
+  try {
+    updateState = await skyfall.getUpdateState();
+    renderUpdateUi();
+  } catch {
+    // Update status is optional when the host bridge is unavailable.
+  }
   await skyfall.uiReady();
 }
 

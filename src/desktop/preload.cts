@@ -8,6 +8,8 @@ import type {
   CalibrationProbeRequest,
   CalibrationProbeResponse,
   UninstallAppResult,
+  UpdateActionResult,
+  UpdateState,
   WipeLocalDataResult,
   ConfigFileExportResult,
   ConfigFileImportResult,
@@ -75,6 +77,13 @@ const api: SkyfallBridge = {
     invoke("skyfall:calibration-probe", request) as Promise<CalibrationProbeResponse>,
   uninstallApp: (options: { confirmed: boolean }) =>
     invoke("skyfall:uninstall-app", options) as Promise<UninstallAppResult>,
+  getUpdateState: () => invoke("skyfall:update-state") as Promise<UpdateState>,
+  checkForUpdates: () => invoke("skyfall:update-check") as Promise<UpdateActionResult>,
+  installUpdate: (options: { confirmed: boolean }) =>
+    invoke("skyfall:update-install", options) as Promise<UpdateActionResult>,
+  onUpdate: (cb: (state: UpdateState) => void) => {
+    ipcRenderer.on("skyfall:update", (_event, state: UpdateState) => cb(state));
+  },
   wipeLocalData: (options: { confirmed: boolean }) =>
     invoke("skyfall:wipe-local-data", options) as Promise<WipeLocalDataResult>,
   run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
