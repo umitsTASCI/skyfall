@@ -279,6 +279,60 @@ test("loadConfig gives unknown legacy profiles neutral defaults and resets inval
   assert.equal(legacyZen.model, "m");
 });
 
+test("loadConfig clears a stale local flag on remote profiles while keeping loopback local", () => {
+  const path = legacyConfigPath("stale-local-flag");
+  const legacy = {
+    version: 1,
+    providers: {
+      active: "opencode-zen",
+      profiles: {
+        "opencode-zen": {
+          preset: "opencode-zen",
+          transport: "auto",
+          baseUrl: "https://opencode.ai/zen/v1",
+          model: "deepseek-v4.1-flash-free",
+          // Real-world stale flag: remote URL marked local.
+          local: true,
+          vision: true,
+          consentToSendFrames: true,
+          maxTokens: 1024,
+          temperature: 0.2,
+          reasoningEffort: "auto",
+        },
+        ollama: {
+          preset: "ollama",
+          transport: "direct",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          model: "qwen2.5vl:7b",
+          local: true,
+          vision: true,
+          consentToSendFrames: false,
+          maxTokens: 1024,
+          temperature: 0.2,
+          reasoningEffort: "auto",
+        },
+        deepseek: {
+          preset: "deepseek",
+          transport: "direct",
+          baseUrl: "https://api.deepseek.com/v1",
+          model: "deepseek-chat",
+          local: false,
+          vision: false,
+          consentToSendFrames: false,
+          maxTokens: 1024,
+          temperature: 0.2,
+          reasoningEffort: "auto",
+        },
+      },
+    },
+  };
+  writeFileSync(path, JSON.stringify(legacy), "utf8");
+  const loaded = loadConfig(path);
+  assert.equal(loaded.providers.profiles["opencode-zen"]!.local, false);
+  assert.equal(loaded.providers.profiles.ollama!.local, true);
+  assert.equal(loaded.providers.profiles.deepseek!.local, false);
+});
+
 test("loadConfig still rejects an invalid transport on an unknown preset", () => {
   const path = legacyConfigPath("unknown-invalid-transport");
   const legacy = {

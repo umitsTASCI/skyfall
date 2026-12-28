@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -211,7 +211,7 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
   assert.equal(zen.discovered, true);
   assert.equal(zen.imageModels, 3);
   assert.equal(zen.modelImageCapable, true);
-  assert.equal(zen.requiresKey, true);
+  assert.equal(zen.requiresKey, false);
   assert.equal(zen.online, null);
 
   const openrouter = byId.get("openrouter");
@@ -221,13 +221,10 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
   assert.equal(openrouter.online, null);
   assert.equal(openrouter.imageModels, 2);
   assert.equal(openrouter.modelImageCapable, true);
-  assert.equal(openrouter.requiresKey, true);
+  assert.equal(openrouter.requiresKey, false);
   assert.equal(openrouter.consentRequired, true);
   assert.equal(openrouter.consentGiven, false);
-  assert.deepEqual(openrouter.blockers.map((item) => item.code), [
-    "consent_required",
-    "missing_api_key",
-  ]);
+  assert.deepEqual(openrouter.blockers.map((item) => item.code), ["consent_required"]);
 
   const anthropic = byId.get("anthropic");
   assert.ok(anthropic);
@@ -320,6 +317,77 @@ test("catalog: refresh never overwrites existing profiles and flags non-image cu
   assert.equal(deepseek.discovered, true);
   assert.equal(deepseek.modelImageCapable, true);
   assert.equal(deepseek.blockers.some((item) => item.code === "model_not_image_capable"), false);
+  host.dispose();
+});
+
+test("catalog: refresh reconciles stale vision flags for existing non-custom profiles", async () => {
+  const configPath = testConfigPath();
+  const catalog = makeCatalog([
+    provider("openrouter", {
+      name: "OpenRouter",
+      baseUrl: "https://openrouter.ai/api/v1",
+      models: [
+        { id: "vision-model", name: "vision-model", free: false, vision: true },
+        { id: "text-model", name: "text-model", free: false, vision: false },
+      ],
+    }),
+  ]);
+  // Stale flags: a text-only model marked vision=true on a preset profile, and
+  // a custom profile whose flags must never be overwritten by the catalog.
+  writeFileSync(
+    configPath,
+    JSON.stringify(
+      {
+        version: 1,
+        providers: {
+          active: "openrouter",
+          profiles: {
+            openrouter: {
+              preset: "openrouter",
+              transport: "auto",
+              baseUrl: "https://openrouter.ai/api/v1",
+              model: "text-model",
+              local: false,
+              vision: true,
+              consentToSendFrames: true,
+              maxTokens: 1024,
+              temperature: 0.2,
+              reasoningEffort: "auto",
+            },
+            "custom-id": {
+              preset: "custom",
+              transport: "direct",
+              baseUrl: "https://proxy.example/v1",
+              model: "text-model",
+              local: false,
+              vision: true,
+              consentToSendFrames: false,
+              maxTokens: 1024,
+              temperature: 0.2,
+              reasoningEffort: "auto",
+            },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    loadCatalog: async () => catalog,
+  });
+  assert.equal(loadConfig(configPath).providers.profiles.openrouter?.vision, true);
+  const refreshed = await host.refreshCatalog();
+  assert.equal(refreshed.ok, true);
+  const state = host.getState();
+  assert.equal(state.config.providers.profiles.openrouter?.vision, false);
+  assert.equal(state.config.providers.profiles["custom-id"]?.vision, true);
+  assert.equal(loadConfig(configPath).providers.profiles.openrouter?.vision, false);
+  assert.equal(state.providers.find((item) => item.id === "openrouter")?.modelImageCapable, false);
   host.dispose();
 });
 
@@ -510,9 +578,11 @@ test("catalog: discovered profiles accept API keys and gateway profiles need no 
     [],
   );
   assert.equal((await host.clearApiKey("openrouter")).ok, true);
+  // Auto transport presets fall back to the keyless OpenCode gateway, so no
+  // missing-key blocker remains after the Skyfall key is removed.
   assert.deepEqual(
     host.getState().providers.find((item) => item.id === "openrouter")?.blockers.map((item) => item.code),
-    ["missing_api_key"],
+    [],
   );
 
   // Gateway profiles never ask for a Skyfall API key.
@@ -649,6 +719,67 @@ test("catalog: gateway profiles are probed and run through the default gateway t
   });
   await waitFor(() => host.getState().agent.running === false);
   assert.ok(host.getState().providers.find((item) => item.id === "anthropic")?.capability?.ok);
+  host.dispose();
+});
+
+test("catalog: built-in auto profile without a Skyfall key runs and probes keyless through the gateway", async () => {
+  const configPath = testConfigPath();
+  const events: AgentEventView[] = [];
+  const gateway = fakeGatewayRunner({
+    plannerReply: '{"action":"done","message":"keyless gateway ok"}\n',
+  });
+  const host = new AgentHost({
+    configPath,
+    helper: null,
+    gatewayRunner: gateway.runner,
+    gatewayBinary: "fake-opencode",
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+  });
+  // Default config: opencode-zen is active, auto transport, no Skyfall key.
+  const zen = host.getState().providers.find((item) => item.id === "opencode-zen");
+  assert.ok(zen);
+  assert.equal(zen.requiresKey, false);
+  assert.deepEqual(zen.blockers.map((item) => item.code), ["consent_required"]);
+
+  // Consent still gates the probe; zero CLI calls before opt-in.
+  const blocked = await host.testProvider("opencode-zen");
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.capability?.blocked, true);
+  assert.equal(gateway.calls.length, 0);
+
+  host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  const tested = await host.testProvider("opencode-zen");
+  assert.equal(tested.ok, true);
+  assert.equal(tested.capability?.visionSupported, true);
+  assert.equal(tested.capability?.textOk, true);
+  const sessionCreate = gateway.calls.find((call) => call.path === "/api/session");
+  assert.ok(sessionCreate);
+  assert.deepEqual((sessionCreate.body as { model?: unknown }).model, {
+    providerID: "opencode",
+    id: "deepseek-v4.1-flash-free",
+  });
+
+  const beforeRun = gateway.calls.length;
+  assert.deepEqual(host.run("keyless task"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  assert.equal(finished.message, "keyless gateway ok");
+  const started = events.find((event) => event.type === "run_started");
+  assert.ok(started && started.type === "run_started");
+  assert.equal(started.providerId, "opencode-zen");
+  const generate = gateway.calls
+    .slice(beforeRun)
+    .find((call) => call.path === "/api/experimental/generate/text");
+  assert.ok(generate);
+  assert.deepEqual((generate.body as { model?: unknown }).model, {
+    providerID: "opencode",
+    id: "deepseek-v4.1-flash-free",
+  });
+  await waitFor(() => host.getState().agent.running === false);
   host.dispose();
 });
 

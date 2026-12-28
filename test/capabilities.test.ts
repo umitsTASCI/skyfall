@@ -98,14 +98,17 @@ test("capability probe is blocked locally and makes no network requests", async 
   assert.ok(noConsent.errors[0]?.includes("consent"));
   assert.equal(JSON.stringify(noConsent).includes(KEY), false);
 
-  // Consent but no API key.
+  // Consent but no API key: auto presets probe through the keyless gateway.
   const noKey = await probeProviderCapabilities({
     config: cloudConfig(),
     providerId: "opencode-zen",
     fetchImpl,
+    gatewayBinary: null,
   });
-  assert.equal(noKey.blocked, true);
-  assert.deepEqual(noKey.blockers.map((b) => b.code), ["missing_api_key"]);
+  assert.equal(noKey.blocked, false);
+  assert.deepEqual(noKey.blockers, []);
+  assert.equal(noKey.reachable, false);
+  assert.ok(noKey.errors.some((message) => message.includes("OpenCode CLI")));
 
   // Local-only mode blocks cloud regardless of consent and key.
   const localOnly = await probeProviderCapabilities({

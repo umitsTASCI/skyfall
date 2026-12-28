@@ -41,11 +41,31 @@ export function isLocalProfile(profile: ProviderProfile): boolean {
 }
 
 // Gateway transport manages its own provider credentials inside OpenCode, so
-// Skyfall never requires its own API key for those profiles. Direct and auto
-// profiles require a Skyfall API key unless they point at a loopback endpoint.
+// Skyfall never requires its own API key for those profiles. Built-in and
+// discovered profiles on "auto" also work keyless through the gateway when no
+// Skyfall key is stored (direct is still preferred when a key exists). Only
+// direct profiles and user-defined custom profiles need a Skyfall key unless
+// they point at a loopback endpoint.
 export function providerRequiresKey(profile: ProviderProfile, local: boolean): boolean {
   if (local) return false;
-  return profile.transport !== "gateway";
+  if (profile.transport === "gateway") return false;
+  if (profile.transport === "auto" && profile.preset !== "custom") return false;
+  return true;
+}
+
+// True when an "auto" profile should start with the OpenCode gateway because
+// no Skyfall API key is stored for a built-in/discovered (non-custom) remote
+// provider. Local loopback profiles always stay direct.
+export function autoTransportUsesGateway(
+  profile: ProviderProfile,
+  apiKeyConfigured: boolean,
+): boolean {
+  return (
+    profile.transport === "auto" &&
+    profile.preset !== "custom" &&
+    !apiKeyConfigured &&
+    !isLocalProfile(profile)
+  );
 }
 
 export function getProviderBlockers(
@@ -59,10 +79,12 @@ export function getProviderBlockers(
   }
   const blockers: RunBlocker[] = [];
   const gateway = profile.transport === "gateway";
+  // Keyless built-in/discovered "auto" profiles run through the OpenCode
+  // gateway, so the direct base URL and its allowlist entry are not used.
+  const gatewayRoute = gateway || autoTransportUsesGateway(profile, apiKeyConfigured);
   const url = parseEndpoint(profile.baseUrl);
-  // Gateway profiles are executed by OpenCode and need no direct HTTP
-  // endpoint, so a missing or non-HTTP base URL only blocks direct/auto.
-  if (!url && !gateway) {
+  // Gateway routes are executed by OpenCode and need no direct HTTP endpoint.
+  if (!url && !gatewayRoute) {
     blockers.push({
       code: "invalid_url",
       message: "Provider base URL must be a valid http(s) URL.",
@@ -89,7 +111,7 @@ export function getProviderBlockers(
     });
   }
   if (
-    !gateway &&
+    !gatewayRoute &&
     url &&
     config.network.allowlistOnly &&
     !hostAllowed(url.hostname, config.network.allowedHosts)

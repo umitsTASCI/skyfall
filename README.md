@@ -45,9 +45,12 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > (9–10 ms avg frame, ~12 ms p95) at 320×180 preview from a 1920×1080 source
 > while scanning UIA targets every 500 ms. Provider selection is now driven by a
 > read-only OpenCode catalog (`GET /api/provider` + `/api/model`): every detected
-> provider is auto-added, only image-input models are selectable, the guided flow
-> is provider → API key → image-capable model, and profiles can use direct HTTP,
-> the OpenCode gateway, or automatic direct→gateway fallback.
+> provider is auto-added, every chat model is listed and selectable (vision
+> models can receive screen frames; text models run with local OCR + UIA), the
+> guided flow is provider → API key (optional on gateway) → model, and profiles
+> can use direct HTTP, the OpenCode gateway, or automatic direct→gateway
+> fallback. Built-in `auto` profiles without a Skyfall key use the keyless
+> OpenCode gateway; user-defined custom profiles still require their own key.
 
 ## Requirements
 
@@ -169,18 +172,20 @@ titlebar toggle. `SKYFALL_SMOKE_SCREENSHOT` also captures `panel.png`.
   immediately; unsafe changes (e.g. enabling telemetry) are rejected. Sections
   keep their natural height and scroll inside the drawer instead of clipping.
   The Providers tab is a guided catalog flow: **Kataloğu yenile** re-scans the
-  local OpenCode install, every detected provider is listed (zero-image and
-  offline local providers stay visible but disabled with a reason), selecting a
-  provider activates it and stores the first image-capable model, then the
-  active provider shows its API-key field (encrypted DPAPI vault; gateway
-  profiles note that OpenCode's own credentials are used instead), a searchable
-  list of image-input models with free/selected badges, the connection and
-  capability test with detailed rows (reachability, auth, text stream, vision,
-  model listing, latency), fallback and profile settings — including a
-  **Taşıma** selector for `direct`, `auto` (direct → gateway fallback) and
-  `gateway`, the detected provider preset, base URL, model, locality, vision,
-  token and temperature fields. Profiles without a catalog entry remain
-  selectable as custom profiles.
+  local OpenCode install, every detected provider is listed (providers with
+  zero catalog models stay visible, offline local servers stay disabled with a
+  reason), selecting a provider activates it and stores its first preferred
+  model (vision-capable models are preferred when present), then the active
+  provider shows its API-key field (encrypted DPAPI vault; gateway and keyless
+  auto profiles note that OpenCode's own credentials are used instead), a
+  searchable list of all chat models tagged VISION or TEXT with free/selected
+  badges, the connection and capability test with detailed rows (reachability,
+  auth, text stream, vision, model listing, latency), fallback and profile
+  settings — including a **Taşıma** selector for `direct`, `auto` (direct →
+  gateway fallback, or keyless gateway when no Skyfall key is stored on
+  built-in/discovered profiles) and `gateway`, the detected provider preset,
+  base URL, model, locality, vision, token and temperature fields. Profiles
+  without a catalog entry remain selectable as custom profiles.
 - **Config UX levels, search and backup:** `general.configLevel` selects
   `basic` (Temel, default), `advanced` (Gelişmiş) or `expert` (Uzman). All 12
   tabs stay visible in the sidebar: tabs above the active level show a calm gate
@@ -203,7 +208,7 @@ titlebar toggle. `SKYFALL_SMOKE_SCREENSHOT` also captures `panel.png`.
 - **Onboarding wizard:** fresh configs (`general.onboardingComplete === false`)
   show a five-step overlay: welcome/data-flow summary, privacy toggles
   (local-only mode), guided provider step (catalog providers with flags, cloud
-  consent, API-key entry and image-capable model selection), safety summary
+  consent, optional API-key entry and model selection with vision/text tags), safety summary
   (kill switch, blocked password fields, active mode), and integrations (off by
   default). **İleri / Geri / Kurulumu tamamla** and **Atla** persist
   `general.onboardingComplete: true`; General tab has a matching toggle and
@@ -471,8 +476,8 @@ are passed at runtime and never written into config exports or logs.
   timeout and abort support, argv/streams never logged). The binary is resolved
   from `SKYFALL_OPENCODE_BIN` / `OPENCODE_BIN`, then standard Windows install
   locations and Unix paths. Only enabled chat providers are listed, **including
-  providers with zero image models** (flagged and not selectable); every model
-  is filtered to `capabilities.input` containing `image`/`image/*`, and `free`
+  providers with zero image models**; every chat model is kept and sorted with
+  vision-capable models first, `vision` records declared image input, and `free`
   is set only when every declared cost tier is a numeric zero. Loopback
   providers are probed with `GET {baseUrl}/models` to flag offline local servers
   (`online: false`). Failures return an empty catalog with a readable Turkish
@@ -485,14 +490,17 @@ are passed at runtime and never written into config exports or logs.
   profiles get `direct` transport when local, `gateway` for gateway-only
   providers and `anthropic`/`google`/`cloudflare-workers-ai`, and `auto`
   otherwise.
-- **Image-only selection:** `selectProvider` activates the provider and stores
-  its first image-capable catalog model (`vision: true`), rejecting providers
-  with zero image models (`no_image_model`); `selectModel` accepts only ids
-  present in that provider's image-capable catalog list
-  (`model_not_image_capable`). `buildState`, `run()` admission, capability
-  probes and fallback candidates all apply the same blockers, and frame egress
-  still requires full consent. Catalog-absent custom profiles remain usable as a
-  manual escape hatch and are clearly flagged in the UI.
+- **Model selection:** `selectProvider` activates the provider and stores its
+  first catalog model, preferring vision-capable models when present;
+  `selectModel` accepts any chat model from that provider's catalog (or a manual
+  model id) and sets `profile.vision` from catalog/fetched metadata. A missing
+  model id is the only model blocker (`missing_model`). `buildState`, `run()`
+  admission, capability probes and fallback candidates all apply the same
+  blockers, and frame egress still requires the profile's `vision` flag plus
+  full frame consent. Catalog refresh and live model fetches reconcile a stale
+  `vision` flag when the selected model id matches catalog metadata; custom
+  profiles are never overwritten. Catalog-absent custom profiles remain usable
+  as a manual escape hatch and are clearly flagged in the UI.
 - **Transports (`src/providers/gateway.ts`):** `direct` uses
   `OpenAICompatibleProvider` over HTTP. `gateway` routes through the local
   OpenCode CLI's own credentials (no Skyfall key required): text-only turns try
@@ -507,8 +515,11 @@ are passed at runtime and never written into config exports or logs.
   401/403 are surfaced without fallback. The host passes `agent.stepTimeoutMs`
   (default 90 s) as the gateway turn budget. `auto` tries `direct` first and
   falls back to the gateway only when no chunk was streamed and the error is
-  not an abort, 401 or 403. The effective gateway provider id maps
-  `opencode-zen` to `opencode`.
+  not an abort, 401 or 403. Built-in/discovered `auto` profiles with no Skyfall
+  API key start directly on the keyless gateway instead of sending an
+  unauthenticated direct request; local loopback and custom profiles stay
+  direct-first. The effective gateway provider id maps `opencode-zen` to
+  `opencode`.
 
 ### Capability probe
 

@@ -59,6 +59,7 @@ test("host: testProvider is policy-gated, deduped, redacted and stored in state"
     configPath,
     helper: null,
     capabilityFetchImpl: fetchImpl,
+    gatewayBinary: null,
     emit: (channel: HostChannel, payload: unknown) => {
       if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
       if (channel === "skyfall:state") states.push(payload as HostState);
@@ -71,18 +72,19 @@ test("host: testProvider is policy-gated, deduped, redacted and stored in state"
   assert.ok(blocked.capability?.blocked === true);
   assert.deepEqual(
     blocked.capability?.blockers.map((item) => item.code),
-    ["consent_required", "missing_api_key"],
+    ["consent_required"],
   );
   assert.equal(blocked.state?.providers.find((p) => p.id === "opencode-zen")?.capability?.blocked, true);
   assert.equal(calls.length, 0);
 
+  // Consent without a Skyfall key probes the keyless OpenCode gateway; with no
+  // CLI available it reports a gateway error locally and never touches HTTP.
   host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
   const noKey = await host.testProvider("opencode-zen");
   assert.equal(noKey.ok, false);
-  assert.deepEqual(
-    noKey.capability?.blockers.map((item) => item.code),
-    ["missing_api_key"],
-  );
+  assert.equal(noKey.capability?.blocked, false);
+  assert.deepEqual(noKey.capability?.blockers, []);
+  assert.ok(noKey.capability?.errors.some((message) => message.includes("OpenCode CLI")));
   assert.equal(calls.length, 0);
 
   assert.equal((await host.testProvider("nope")).ok, false);

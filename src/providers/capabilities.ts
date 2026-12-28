@@ -1,5 +1,9 @@
 import type { ProviderProfile, SkyfallConfig } from "../config/schema.ts";
-import { getProviderBlockers, type RunBlocker } from "../desktop/policy.ts";
+import {
+  autoTransportUsesGateway,
+  getProviderBlockers,
+  type RunBlocker,
+} from "../desktop/policy.ts";
 import { AnthropicProvider, anthropicMessagesUrl, anthropicModelsUrl } from "./anthropic.ts";
 import { GatewayPlannerProvider, gatewayProviderId } from "./gateway.ts";
 import { findOpenCodeBinary, type OpenCodeRunner } from "./opencode-cli.ts";
@@ -152,12 +156,15 @@ export async function probeProviderCapabilities(
     });
   }
 
-  if (profile.transport === "gateway") {
+  const apiKey = options.apiKey;
+  if (
+    profile.transport === "gateway" ||
+    autoTransportUsesGateway(profile, apiKey !== undefined)
+  ) {
     return await probeGatewayCapabilities(options, profile, checkedAt, now);
   }
 
   const fetchImpl = options.fetchImpl ?? fetch;
-  const apiKey = options.apiKey;
   const budget = Math.max(MIN_STEP_TIMEOUT_MS, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const remaining = () => Math.max(MIN_STEP_TIMEOUT_MS, budget - (now() - checkedAt));
   const outOfTime = () => now() - checkedAt >= budget;

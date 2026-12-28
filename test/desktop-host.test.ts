@@ -388,20 +388,22 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void
   }
 }
 
-test("policy: cloud providers require consent, key, and allowlisted host", () => {
+test("policy: cloud providers require consent and allowlisted host; auto presets work keyless via gateway", () => {
   const config = createDefaultConfig();
   assert.equal(isLocalProfile(config.providers.profiles["opencode-zen"]!), false);
   assert.equal(isLocalProfile(config.providers.profiles.ollama!), true);
-  assert.equal(providerRequiresKey(config.providers.profiles["opencode-zen"]!, false), true);
+  assert.equal(providerRequiresKey(config.providers.profiles["opencode-zen"]!, false), false);
+  assert.equal(providerRequiresKey(config.providers.profiles.deepseek!, false), true);
   assert.equal(providerRequiresKey(config.providers.profiles.ollama!, true), false);
 
   const initial = getProviderBlockers("opencode-zen", config, false);
   assert.deepEqual(
     initial.map((item) => item.code),
-    ["consent_required", "missing_api_key"],
+    ["consent_required"],
   );
 
   const consented = mergeConfig(config, { privacy: { providerConsent: { "opencode-zen": true } } });
+  assert.deepEqual(getProviderBlockers("opencode-zen", consented, false), []);
   assert.deepEqual(getProviderBlockers("opencode-zen", consented, true), []);
 
   const blockedHost = mergeConfig(consented, { network: { allowedHosts: ["example.com"] } });
@@ -677,7 +679,7 @@ test("host: config import is rejected while a task is running", async () => {
   host.dispose();
 });
 
-test("host: cloud run is blocked until consent and key are present", async () => {
+test("host: cloud run is blocked until consent, and direct profiles also need a key", async () => {
   const configPath = testConfigPath();
   let factoryCalls = 0;
   const host = new AgentHost({
@@ -690,12 +692,18 @@ test("host: cloud run is blocked until consent and key are present", async () =>
   assert.equal(blocked.accepted === false && blocked.code, "consent_required");
   assert.equal(factoryCalls, 0);
 
-  host.updateConfig({ privacy: { providerConsent: { "opencode-zen": true } } });
+  // Auto presets can run keyless through the OpenCode gateway, but a direct
+  // preset still requires its own Skyfall API key after consent.
+  host.updateConfig({
+    providers: { active: "deepseek" },
+    privacy: { providerConsent: { "opencode-zen": true, deepseek: true } },
+  });
   const noKey = host.run("open notepad");
   assert.equal(noKey.accepted, false);
   assert.equal(noKey.accepted === false && noKey.code, "missing_api_key");
+  assert.equal(factoryCalls, 0);
 
-  await host.setApiKey("opencode-zen", "sk-test-key");
+  await host.setApiKey("deepseek", "sk-test-key");
   assert.equal(host.run("   ").accepted, false);
   assert.equal(host.run("x".repeat(4001)).accepted === false, true);
   host.dispose();

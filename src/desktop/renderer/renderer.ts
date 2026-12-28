@@ -354,7 +354,7 @@ const ONBOARDING_STEPS = [
   },
   {
     title: "Sağlayıcı ve model",
-    lead: "OpenCode/OpenChamber'in algıladığı sağlayıcıları seçin, API anahtarını girin, ardından yalnızca görüntü girdisini destekleyen modeli seçin.",
+    lead: "Algılanan sağlayıcılardan birini seçin; gerekiyorsa API anahtarını girip modeli seçin. Görüntü destekli modeller ekran görüntüsü alabilir, diğerleri metin/OCR ve UIA ile çalışır.",
   },
   {
     title: "Güvenlik ve acil durdurma",
@@ -3867,9 +3867,7 @@ const PROVIDER_BLOCKER_HINTS: Record<string, string> = {
   host_not_allowed: "Alan adı ağ listesinde değil; Ağ ve Proxy sekmesinden ekleyin.",
   invalid_url: "Base URL geçerli bir http(s) adresi değil.",
   local_only: "Yalnızca yerel mod açık; Gizlilik sekmesinden kapatın.",
-  no_image_model: "Bu sağlayıcıda görüntü destekli model yok.",
-  model_not_image_capable:
-    "Seçili model görüntü girdisini desteklemiyor; listeden görüntülü bir model seçin.",
+  missing_model: "Bu sağlayıcı için model seçilmedi; listeden veya elle bir model kimliği seçin.",
 };
 
 function providerBlockerHint(blockers: readonly { code: string }[]): string {
@@ -3956,7 +3954,7 @@ async function chooseProviderFromCatalog(providerId: string): Promise<void> {
     modelSearchQuery = "";
     modelQueryProvider = null;
     applyState(result.state);
-    setSaveStatus("Sağlayıcı seçildi. Gerekiyorsa API anahtarını girip görüntülü modeli seçin.", "ok");
+    setSaveStatus("Sağlayıcı seçildi. Gerekiyorsa API anahtarını girip bir model seçin.", "ok");
   } catch (error) {
     setSaveStatus(error instanceof Error ? error.message : "Sağlayıcı seçilemedi.", "error");
   }
@@ -3971,7 +3969,7 @@ async function chooseModelFromCatalog(providerId: string, modelId: string): Prom
       return;
     }
     applyState(result.state);
-    setSaveStatus("Görüntü destekli model seçildi.", "ok");
+    setSaveStatus("Model seçildi.", "ok");
   } catch (error) {
     setSaveStatus(error instanceof Error ? error.message : "Model seçilemedi.", "error");
   }
@@ -4005,7 +4003,7 @@ function buildProviderTab(panel: HTMLElement): void {
   if (!state) return;
   addIntro(
     panel,
-    "OpenAI, Anthropic, Google Gemini, OpenRouter, NVIDIA, Groq, DeepSeek, Ollama, LM Studio veya özel Base URL ile doğrudan çalışır (OpenCode isteğe bağlıdır). API anahtarınızı kaydedin ve 'Modelleri çek' ile görüntü destekli modelleri canlı olarak listeleyin.",
+    "OpenAI, Anthropic, Google Gemini, OpenRouter, NVIDIA, Groq, DeepSeek, Ollama, LM Studio veya özel Base URL ile çalışır. Yerleşik sağlayıcılar Skyfall anahtarı yoksa OpenCode gateway'i, varsa önce doğrudan bağlantıyı kullanır. API anahtarınızı kaydedin ve 'Modelleri çek' ile canlı model listesini alın; görüntü destekli modeller ekran görüntüsü alabilir, metin modelleri yerel OCR ve UIA ile çalışır.",
   );
 
   const catalog = state.catalog;
@@ -4047,7 +4045,7 @@ function buildProviderTab(panel: HTMLElement): void {
       h(
         "p",
         "tab-note provider-empty",
-        "Henüz sağlayıcı profili yok. OpenCode kurulumundaki sağlayıcıları ve görüntü destekli modelleri almak için “Kataloğu yenile”ye basın.",
+        "Henüz sağlayıcı profili yok. OpenCode kurulumundaki sağlayıcıları ve modellerini almak için “Kataloğu yenile”ye basın.",
       ),
     );
   }
@@ -4072,7 +4070,7 @@ function buildProviderTab(panel: HTMLElement): void {
         h(
           "span",
           "provider-card-meta",
-          `${discovered?.models.length ?? 0} görüntülü model · Profil oluşturulamadı; “Kataloğu yenile”yi deneyin.`,
+          `${discovered?.models.length ?? 0} model · Profil oluşturulamadı; “Kataloğu yenile”yi deneyin.`,
         ),
       );
       providerList.append(card);
@@ -4437,14 +4435,19 @@ function buildProviderTab(panel: HTMLElement): void {
     ? "Anahtar Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz, ayar dosyasına veya günlüklere girmez."
     : "Şifreli kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir.";
   const isGoogleProfile = active.id === "google" || active.preset === "google";
+  const autoBuiltin = active.transport === "auto" && active.preset !== "custom";
   const keyTransportNote =
     active.transport === "gateway"
       ? "Bu profil OpenCode gateway üzerinden çalışır ve OpenCode'un kendi kimlik bilgilerini kullanır; Skyfall kasasında anahtar gerekmez. İsterseniz yine de kaydedebilirsiniz. "
-      : isGoogleProfile
-        ? "Google AI Studio anahtarı doğrudan Gemini API'ye (generativelanguage.googleapis.com/v1beta/openai) gider; aynı anahtar Gemini Live için de kullanılır. "
-        : active.local
-          ? "Yerel sağlayıcılar çoğunlukla anahtar istemez; gerekirse ekleyebilirsiniz. "
-          : "";
+      : autoBuiltin && !active.apiKeyConfigured
+        ? "Skyfall kasasında anahtar yok; bu profil OpenCode gateway üzerinden OpenCode'un kimlik bilgileriyle çalışır. Doğrudan bağlantı için anahtar kaydedebilirsiniz. "
+        : isGoogleProfile
+          ? "Google AI Studio anahtarı doğrudan Gemini API'ye (generativelanguage.googleapis.com/v1beta/openai) gider; aynı anahtar Gemini Live için de kullanılır. "
+          : active.local
+            ? "Yerel sağlayıcılar çoğunlukla anahtar istemez; gerekirse ekleyebilirsiniz. "
+            : autoBuiltin
+              ? "Otomatik aktarım: önce doğrudan sağlayıcı, başarısız olursa OpenCode gateway denenir. "
+              : "";
   const keyField = h("div", "field field-wide");
   const keyInfo = h("div", "field-info");
   const keyLabel = h(
@@ -4556,8 +4559,8 @@ function buildProviderTab(panel: HTMLElement): void {
           : "Anahtar oturumda tanımlı."
         : state.vault.error
           ? `Kasa hatası: ${state.vault.error}`
-          : active.transport === "gateway"
-            ? "Anahtar tanımlı değil; gateway OpenCode kimlik bilgilerini kullanır."
+          : active.transport === "gateway" || autoBuiltin
+            ? "Anahtar tanımlı değil; OpenCode gateway kullanılır."
             : "Anahtar tanımlı değil.",
     ),
   );
@@ -4610,7 +4613,7 @@ function buildProviderTab(panel: HTMLElement): void {
         if (!result.ok) {
           setSaveStatus(result.error ?? "Modeller çekilemedi.", "error");
         } else {
-          setSaveStatus(`${result.count} görüntü destekli model alındı.`, "ok");
+          setSaveStatus(`${result.count} model alındı.`, "ok");
         }
       } catch (error) {
         setSaveStatus(
@@ -5013,7 +5016,7 @@ function buildProviderTab(panel: HTMLElement): void {
       { value: "gateway", label: "OpenCode gateway" },
     ], {
       level: "advanced",
-      help: "Doğrudan HTTP, sağlayıcıya Skyfall API anahtarıyla gider. OpenCode gateway, OpenCode'un kendi kimlik bilgilerini kullanır ve Skyfall kasasında anahtar istemez. Otomatik önce doğrudanı dener, ilk parça gelmeden hata olursa gateway'e düşer.",
+      help: "Doğrudan HTTP, sağlayıcıya Skyfall API anahtarıyla gider. OpenCode gateway, OpenCode'un kendi kimlik bilgilerini kullanır ve Skyfall kasasında anahtar istemez. Otomatik önce doğrudanı dener, ilk parça gelmeden hata olursa gateway'e düşer; yerleşik profillerde Skyfall anahtarı yoksa doğrudan gateway'den başlar.",
     }),
     fSelect("Ön ayar", `${base}.preset`, presetOptions, {
       level: "expert",
@@ -5025,7 +5028,7 @@ function buildProviderTab(panel: HTMLElement): void {
     }),
     fText("Model", `${base}.model`, {
       level: "advanced",
-      help: "Katalogdaki sağlayıcılar için modeli yukarıdaki görüntü destekli model listesinden seçin. Bu alan yalnızca katalog dışı özel profiller içindir.",
+      help: "Katalogdaki sağlayıcılar için modeli yukarıdaki model listesinden seçin. Bu alan yalnızca katalog dışı özel profiller içindir.",
     }),
     fToggle("Yerel uç nokta", `${base}.local`, {
       level: "advanced",
@@ -5033,7 +5036,7 @@ function buildProviderTab(panel: HTMLElement): void {
     }),
     fToggle("Görüntü (vision) desteği", `${base}.vision`, {
       level: "advanced",
-      help: "Katalogdan görüntü destekli model seçildiğinde otomatik açılır. Katalog dışı profillerde kapatılırsa planlayıcı yalnızca metin ve yerel algı durumunu kullanır.",
+      help: "Katalog veya canlı API modeli görüntü girdisini destekliyorsa otomatik açılır. Kapatılırsa planlayıcı yalnızca metin ve yerel algı durumunu kullanır.",
     }),
     fSelect(t(activeLang(), "reasoning.label"), `${base}.reasoningEffort`, reasoningOptions(activeLang()), {
       level: "basic",
@@ -6770,7 +6773,11 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
         "span",
         "field-help",
         `${
-          active.transport === "gateway" ? t(lang, "onboarding.key.gateway_prefix") : ""
+          active.transport === "gateway"
+            ? t(lang, "onboarding.key.gateway_prefix")
+            : active.transport === "auto" && active.preset !== "custom" && !active.apiKeyConfigured
+              ? t(lang, "onboarding.key.auto_prefix")
+              : ""
         }${t(
           lang,
           state.vault.persistent
@@ -6851,7 +6858,11 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       for (const model of discovered.models) {
         const option = h("option");
         option.value = model.id;
-        option.textContent = `${model.name}${model.free ? t(lang, "onboarding.model.free_tag") : ""}`;
+        const kindTag = t(
+          lang,
+          model.vision !== false ? "onboarding.model.tag_vision" : "onboarding.model.tag_text",
+        );
+        option.textContent = `${model.name}${model.free ? t(lang, "onboarding.model.free_tag") : ""}${kindTag}`;
         if (hasSelected && model.id === active.model) option.selected = true;
         modelSelect.append(option);
       }
@@ -7497,7 +7508,7 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     {
       icon: "globe",
       title: "Sağlayıcı ve model seç",
-      subtitle: "OpenCode kataloğu · yalnızca görüntü destekli modeller",
+      subtitle: "OpenCode kataloğu · görüntü ve metin/OCR modelleri",
       section: "EYLEMLER",
       run: () => {
         closePalette();

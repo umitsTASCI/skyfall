@@ -186,6 +186,7 @@ import {
   runVisionSuite,
 } from "./calibration-suite.ts";
 import {
+  autoTransportUsesGateway,
   canSendFramesToProvider,
   getProviderBlockers,
   getRunBlockers,
@@ -465,7 +466,13 @@ function defaultProviderFactory(
     return createGateway();
   }
   const direct = createDirect();
-  if (profile.transport === "auto") return new AutoTransportPlannerProvider(direct, createGateway);
+  if (profile.transport === "auto") {
+    // Built-in/discovered profiles without a Skyfall key use OpenCode's own
+    // credentials through the keyless gateway instead of sending an
+    // unauthenticated direct request that would be rejected with 401/403.
+    if (autoTransportUsesGateway(profile, apiKey !== undefined)) return createGateway();
+    return new AutoTransportPlannerProvider(direct, createGateway);
+  }
   return direct;
 }
 
@@ -1801,16 +1808,28 @@ export class AgentHost {
     this.fetchedModels.set(id, result.models);
     this.fetchedModelErrors.delete(id);
     const currentProfile = this.config.providers.profiles[id];
-    if (currentProfile && !currentProfile.model.trim() && result.models.length > 0) {
-      const preferred =
-        result.models.find((m) => m.visionVerified) ??
-        result.models.find((m) => m.vision) ??
-        result.models[0]!;
+    if (currentProfile) {
       const next = structuredClone(this.config);
       const target = next.providers.profiles[id];
-      if (target) {
+      let changed = false;
+      if (target && !target.model.trim() && result.models.length > 0) {
+        const preferred =
+          result.models.find((m) => m.visionVerified) ??
+          result.models.find((m) => m.vision) ??
+          result.models[0]!;
         target.model = preferred.id;
         target.vision = preferred.vision;
+        changed = true;
+      } else if (target) {
+        // Keep the stored vision flag in sync with the live capability of the
+        // already selected model so frames are attached (or withheld) correctly.
+        const matched = result.models.find((m) => m.id === target.model);
+        if (matched && target.vision !== matched.vision) {
+          target.vision = matched.vision;
+          changed = true;
+        }
+      }
+      if (changed) {
         try {
           saveConfig(next, this.configPath);
           this.config = next;
@@ -1883,8 +1902,8 @@ export class AgentHost {
       this.emit("skyfall:state", state);
       return { ok: false, errors: [loaded.error], state };
     }
-    const { config: next, added } = this.applyCatalogToConfig(loaded);
-    if (added > 0) {
+    const { config: next, changed } = this.applyCatalogToConfig(loaded);
+    if (changed > 0) {
       try {
         saveConfig(next, this.configPath);
       } catch (error) {
@@ -1909,9 +1928,9 @@ export class AgentHost {
     return { ok: true, state };
   }
 
-  private applyCatalogToConfig(catalog: ProviderCatalog): { config: SkyfallConfig; added: number } {
+  private applyCatalogToConfig(catalog: ProviderCatalog): { config: SkyfallConfig; changed: number } {
     const next = structuredClone(this.config);
-    let added = 0;
+    let changed = 0;
     for (const discovered of catalog.providers) {
       if (!discovered || typeof discovered.id !== "string" || discovered.id.trim().length === 0) {
         continue;
@@ -1921,8 +1940,25 @@ export class AgentHost {
         discovered.id === "opencode" && Object.hasOwn(profiles, "opencode-zen")
           ? "opencode-zen"
           : discovered.id;
-      if (Object.hasOwn(profiles, profileId)) continue;
       const models = Array.isArray(discovered.models) ? discovered.models : [];
+      if (Object.hasOwn(profiles, profileId)) {
+        // Existing profiles keep their model, transport, URL and tokens, but a
+        // catalog-declared vision flag for the selected model replaces a stale
+        // local value. Custom user profiles are never touched.
+        const existing = profiles[profileId];
+        if (existing && existing.preset !== "custom" && existing.model.trim()) {
+          const matched = models.find((m) => m.id === existing.model);
+          if (
+            matched &&
+            typeof matched.vision === "boolean" &&
+            existing.vision !== matched.vision
+          ) {
+            existing.vision = matched.vision;
+            changed += 1;
+          }
+        }
+        continue;
+      }
       const chosen = models.find((m) => m.vision !== false) ?? models[0];
       const baseUrl =
         discovered.id === "google" ? geminiOpenAIBaseUrl(discovered.baseUrl) : discovered.baseUrl;
@@ -1938,13 +1974,13 @@ export class AgentHost {
         temperature: 0.2,
         reasoningEffort: "auto",
       };
-      added += 1;
+      changed += 1;
       const endpoint = baseUrl ? parseEndpoint(baseUrl) : null;
       if (endpoint && !hostAllowed(endpoint.hostname, next.network.allowedHosts)) {
         next.network.allowedHosts.push(endpoint.hostname);
       }
     }
-    return { config: next, added };
+    return { config: next, changed };
   }
 
   selectProvider(providerId: unknown): ConfigUpdateResult {

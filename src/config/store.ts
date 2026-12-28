@@ -49,6 +49,16 @@ function defaultTransportFor(preset: string): ProviderTransport {
   return preset === "opencode-zen" ? "auto" : "direct";
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host.endsWith(".localhost")
+  );
+}
+
 // Config files written before transport/gateway support (or by hand) may miss
 // profile fields that the strict schema now requires. Fill only missing
 // fields from the preset defaults so existing profiles, keys in the vault,
@@ -152,6 +162,21 @@ function normalizeRawConfig(raw: unknown): unknown {
         } catch {
           // Invalid URLs are reported by config validation.
         }
+      }
+    }
+    // A stale local:true flag on a remote endpoint is misleading in the UI and
+    // config exports. Loopback truth is preserved; only remote URLs are cleared.
+    if (value.local === true && typeof value.baseUrl === "string" && value.baseUrl.trim()) {
+      try {
+        const endpointUrl = new URL(value.baseUrl.trim());
+        if (
+          (endpointUrl.protocol === "http:" || endpointUrl.protocol === "https:") &&
+          !isLoopbackHostname(endpointUrl.hostname)
+        ) {
+          value.local = false;
+        }
+      } catch {
+        // Invalid URLs are reported by config validation / policy blockers.
       }
     }
     // User-added custom base-URL profiles stay reachable under the network
