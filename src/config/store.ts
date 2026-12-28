@@ -57,6 +57,19 @@ function defaultTransportFor(preset: string): ProviderTransport {
 function normalizeRawConfig(raw: unknown): unknown {
   if (!isRecord(raw)) return raw;
   const next = structuredClone(raw);
+  // Old builds capped tasks at 25 turns/120 steps (12/80 before that). Treat
+  // exactly those legacy default pairs as unlimited now; explicit custom caps
+  // are preserved.
+  const agent = next.agent;
+  if (isRecord(agent)) {
+    const legacyDefaultPair =
+      (agent.maxTurns === 25 && agent.maxStepsPerTask === 120) ||
+      (agent.maxTurns === 12 && agent.maxStepsPerTask === 80);
+    if (legacyDefaultPair) {
+      agent.maxTurns = 0;
+      agent.maxStepsPerTask = 0;
+    }
+  }
   const providers = next.providers;
   // Older configs may lack entire sections (mouse, memory, newer voice
   // fields, even providers). coerceConfig fills those from defaults after this

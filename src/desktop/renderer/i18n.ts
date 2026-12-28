@@ -1933,6 +1933,20 @@ const PHRASE_MAP: Record<string, Record<Exclude<AppLanguage, "tr">, string>> = {
   "0 = kareler yalnızca RAM'de.": { en: "0 = RAM only.", de: "0 = nur RAM.", es: "0 = solo RAM.", fr: "0 = RAM uniquement.", ru: "0 = только RAM." },
   "Bearer token": { en: "Bearer token", de: "Bearer-Token", es: "Token bearer", fr: "Jeton bearer", ru: "Bearer-токен" },
   "Maks. çıktı token": { en: "Max output tokens", de: "Max. Ausgabe-Tokens", es: "Máx. tokens de salida", fr: "Jetons de sortie max", ru: "Макс. выходных токенов" },
+  "0 = sınırsız. Görev bitene kadar devam eder; bağlam dolunca eski turlar otomatik özetlenir.": {
+    en: "0 = unlimited. Runs until the task finishes; when context fills, older turns are summarized automatically.",
+    de: "0 = unbegrenzt. Läuft bis zum Abschluss der Aufgabe; bei vollem Kontext werden ältere Runden automatisch zusammengefasst.",
+    es: "0 = ilimitado. Se ejecuta hasta que termine la tarea; cuando el contexto se llena, los turnos anteriores se resumen automáticamente.",
+    fr: "0 = illimité. S'exécute jusqu'à la fin de la tâche ; quand le contexte est plein, les anciens tours sont résumés automatiquement.",
+    ru: "0 = без ограничений. Работает до завершения задачи; при заполнении контекста старые ходы автоматически суммируются.",
+  },
+  "0 = sınırsız. Görev bitene kadar devam eder.": {
+    en: "0 = unlimited. Runs until the task finishes.",
+    de: "0 = unbegrenzt. Läuft bis zum Abschluss der Aufgabe.",
+    es: "0 = ilimitado. Se ejecuta hasta que termine la tarea.",
+    fr: "0 = illimité. S'exécute jusqu'à la fin de la tâche.",
+    ru: "0 = без ограничений. Работает до завершения задачи.",
+  },
 };
 
 export function trPhrase(lang: AppLanguage, trText: string): string {

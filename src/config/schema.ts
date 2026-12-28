@@ -471,8 +471,9 @@ export function createDefaultConfig(): SkyfallConfig {
     agent: {
       mode: "dry_run",
       plannerHz: 1,
-      maxTurns: 25,
-      maxStepsPerTask: 120,
+      // 0 = unlimited: long tasks keep running and compact context as needed.
+      maxTurns: 0,
+      maxStepsPerTask: 0,
       stepTimeoutMs: 90000,
       verifyAfterAction: true,
       confirmIrreversible: true,
@@ -687,8 +688,8 @@ const CONFIG_SPEC = obj({
   agent: obj({
     mode: str(["dry_run", "guide", "background", "drive", "live"]),
     plannerHz: num(0.1, 10),
-    maxTurns: num(1, 100, true),
-    maxStepsPerTask: num(1, 500, true),
+    maxTurns: num(0, 1000, true),
+    maxStepsPerTask: num(0, 5000, true),
     stepTimeoutMs: num(100, 300000, true),
     verifyAfterAction: bool(),
     confirmIrreversible: bool(),

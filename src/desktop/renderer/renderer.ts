@@ -5923,8 +5923,18 @@ function buildAgentTab(panel: HTMLElement): void {
       unit: "Hz",
       help: "Bulut planlayıcı çağrı hızı (tipik 0.5–2 Hz). 60 FPS akıştan bağımsızdır.",
     }),
-    fNumber("Azami tur", "agent.maxTurns", { min: 1, max: 20, step: 1 }),
-    fNumber("Görev başına azami adım", "agent.maxStepsPerTask", { min: 1, max: 200, step: 1 }),
+    fNumber("Azami tur", "agent.maxTurns", {
+      min: 0,
+      max: 1000,
+      step: 1,
+      help: "0 = sınırsız. Görev bitene kadar devam eder; bağlam dolunca eski turlar otomatik özetlenir.",
+    }),
+    fNumber("Görev başına azami adım", "agent.maxStepsPerTask", {
+      min: 0,
+      max: 5000,
+      step: 1,
+      help: "0 = sınırsız. Görev bitene kadar devam eder.",
+    }),
     fNumber("Adım zaman aşımı", "agent.stepTimeoutMs", {
       level: "advanced",
       min: 1000,
