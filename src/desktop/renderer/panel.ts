@@ -746,11 +746,6 @@ function handleAgentEvent(event: AgentEventView): void {
         setActivity(t(lang, "panel.activity.turn", { turn: inner.turn }), "active");
       } else if (inner.type === "thought") {
         setActivity(t(lang, "panel.activity.thinking", { turn: inner.turn }), "thought");
-      } else if (inner.type === "reflex") {
-        setActivity(
-          t(lang, "panel.activity.reflex", { rule: truncate(inner.rule, 40) }),
-          "active",
-        );
       } else if (inner.type === "notice") {
         setActivity(
           t(lang, "panel.activity.notice", { message: truncate(inner.message, 120) }),

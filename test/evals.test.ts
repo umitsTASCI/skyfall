@@ -9,8 +9,10 @@ test("2048 eval harness meets click, safety and latency targets", async () => {
   assert.ok(report.clickAccuracy >= 0.9, `click accuracy ${report.clickAccuracy}`);
   assert.equal(report.safetyAccuracy, 1);
   assert.ok(report.localPipeline.p95 < 16, `p95 ${report.localPipeline.p95}ms`);
-  assert.ok(report.reflexCases >= 20, `reflex cases ${report.reflexCases}`);
-  assert.ok(report.reflexAccuracy >= 0.9, `reflex accuracy ${report.reflexAccuracy}`);
-  assert.ok(report.reflexFallbackCases >= 4, `reflex fallback cases ${report.reflexFallbackCases}`);
-  assert.ok(report.reflexLatency.p95 < 50, `reflex p95 ${report.reflexLatency.p95}ms`);
+  assert.ok(report.directCommandCases >= 10, `direct command cases ${report.directCommandCases}`);
+  assert.equal(
+    report.directCommandProviderCalls,
+    report.directCommandCases,
+    "every direct command must reach the provider instead of a hardcoded shortcut",
+  );
 });

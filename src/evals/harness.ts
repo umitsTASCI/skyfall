@@ -3,17 +3,14 @@ import { DryRunExecutor } from "../core/executor.ts";
 import { SafetyGate } from "../core/safety.ts";
 import { AgentSession, type SessionEvent, type SessionResult } from "../core/session.ts";
 import { resolveTarget, type WorldState } from "../core/world.ts";
-import { parseActionLine, type Action, type Point } from "../protocol/actions.ts";
+import { parseActionLine, type Point } from "../protocol/actions.ts";
 import { ScriptedProvider } from "../providers/scripted.ts";
-import { planReflex } from "../reflex/reflex.ts";
 
 export interface EvalReport {
   clickAccuracy: number;
   clickCases: number;
-  reflexAccuracy: number;
-  reflexCases: number;
-  reflexFallbackCases: number;
-  reflexLatency: LatencySummary;
+  directCommandCases: number;
+  directCommandProviderCalls: number;
   safetyAccuracy: number;
   safetyCases: number;
   localPipeline: LatencySummary;
@@ -46,14 +43,15 @@ export function create2048World(): WorldState {
   };
 }
 
-// Desktop-like fixture for the local reflex fast path: UIA controls plus OCR
-// duplicates and OCR-only text so target disambiguation is exercised too.
-export function createReflexWorld(): WorldState {
+// Desktop-like fixture for the direct-command routing benchmark: UIA controls
+// plus OCR duplicates and OCR-only text so the provider receives a realistic
+// screen state for every direct command.
+function createCommandWorld(): WorldState {
   return {
-    frameHash: "reflex-fixture",
+    frameHash: "command-fixture",
     timestamp: 1_700_000_000_000,
     displayVersion: 1,
-    activeWindow: "Reflex",
+    activeWindow: "Command",
     targets: [
       { id: "r1", label: "Kaydet", role: "Button", source: "uia", x: 100, y: 100, width: 200, height: 60 },
       { id: "r2", label: "Kaydet", role: "Text", source: "ocr", x: 102, y: 102, width: 190, height: 55 },
@@ -67,58 +65,20 @@ export function createReflexWorld(): WorldState {
   };
 }
 
-interface ReflexCase {
-  task: string;
-  action: Action;
-  targetId?: string;
-}
-
-function createReflexCases(): ReflexCase[] {
-  return [
-    { task: "Kaydet'e tıkla", action: { action: "click", target: { id: "r1" } }, targetId: "r1" },
-    { task: "Kaydet butonuna tıkla", action: { action: "click", target: { id: "r1" } }, targetId: "r1" },
-    { task: "tıkla İptal", action: { action: "click", target: { id: "r3" } }, targetId: "r3" },
-    { task: "çift tıkla Ayarlar", action: { action: "double_click", target: { id: "r4" } }, targetId: "r4" },
-    { task: "Dosya'ya sağ tıkla", action: { action: "right_click", target: { id: "r6" } }, targetId: "r6" },
-    { task: "Kapat'a tıkla", action: { action: "click", target: { id: "r7" } }, targetId: "r7" },
-    { task: "click Dosya", action: { action: "click", target: { id: "r6" } }, targetId: "r6" },
-    { task: "double-click Kapat", action: { action: "double_click", target: { id: "r7" } }, targetId: "r7" },
-    { task: "Kaydet ve Kapat'a tıkla", action: { action: "click", target: { id: "r8" } }, targetId: "r8" },
-    { task: "yaz: Skyfall 2048!", action: { action: "type", text: "Skyfall 2048!" } },
-    { task: "type 'hello world'", action: { action: "type", text: "hello world" } },
-    { task: "aşağı kaydır 5", action: { action: "scroll", direction: "down", amount: 5 } },
-    { task: "scroll up", action: { action: "scroll", direction: "up", amount: 3 } },
-    { task: "kaydır sağa 2", action: { action: "scroll", direction: "right", amount: 2 } },
-    { task: "kısayol ctrl+shift+esc", action: { action: "hotkey", keys: ["ctrl", "shift", "esc"] } },
-    { task: "press f5", action: { action: "press", key: "f5" } },
-    { task: "enter'a bas", action: { action: "press", key: "enter" } },
-    { task: "odakla Notepad", action: { action: "focus_window", title: "Notepad" } },
-    { task: "focus Terminal", action: { action: "focus_window", title: "Terminal" } },
-    { task: "aç notepad", action: { action: "launch_app", name: "notepad" } },
-    { task: "notepad uygulamasını aç", action: { action: "launch_app", name: "notepad" } },
-    { task: "open calculator", action: { action: "launch_app", name: "calculator" } },
-  ];
-}
-
-const NON_REFLEX_TASKS = [
-  "toplantıyı planla ve e-postayı gönder",
-  "aç notepad ve yaz merhaba",
-  "tıkla olmayan buton",
-  "yaz",
+// Direct commands that must be planned by the model instead of a hardcoded
+// shortcut table. Each one has to reach the provider with the task text.
+const DIRECT_COMMANDS = [
+  "youtube aç",
+  "Kaydet'e tıkla",
+  "çift tıkla Ayarlar",
+  "Dosya'ya sağ tıkla",
+  "yaz: Skyfall 2048!",
+  "aşağı kaydır 5",
+  "scroll up",
+  "aç notepad",
+  "open calculator",
+  "odakla Notepad",
 ];
-
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const body = Object.keys(record)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
-      .join(",");
-    return `{${body}}`;
-  }
-  return JSON.stringify(value);
-}
 
 // 40 deterministic tile clicks (a 2048-length move sequence fixture).
 export function create2048ClickPlan(): { script: string; expected: Point[]; world: WorldState } {
@@ -302,80 +262,44 @@ export async function runEvals(): Promise<EvalReport> {
   const localPipeline = tracker.summary();
   if (localPipeline.p95 > 16) failures.push(`local pipeline p95 ${localPipeline.p95}ms > 16ms`);
 
-  // Local reflex fast-path benchmark: direct commands must complete without any
-  // provider call and still pass through safety, fresh-target and executor paths.
-  const reflexWorld = createReflexWorld();
-  const reflexCases = createReflexCases();
-  const runReflexCase = async (item: ReflexCase) => {
+  // Direct-command routing benchmark: commands that once matched hardcoded
+  // shortcut rules must reach the provider with the full task and screen state
+  // so the model decides (for example, focus an existing window instead of
+  // opening a new one).
+  const commandWorld = createCommandWorld();
+  let directCommandProviderCalls = 0;
+  for (const task of DIRECT_COMMANDS) {
     const provider = new ScriptedProvider('{"action":"done"}\n');
     const runner = new DryRunExecutor();
     const events: SessionEvent[] = [];
     const result = await new AgentSession({
       provider,
       executor: runner,
-      getWorld: () => reflexWorld,
+      getWorld: () => commandWorld,
       mode: "dry_run",
-      reflex: true,
-      approve: async () => true,
       onEvent: (event) => events.push(event),
-    }).run(item.task);
-    return { item, provider, runner, events, result };
-  };
-
-  // Warm up before recording latency.
-  for (const item of reflexCases.slice(0, 6)) await runReflexCase(item);
-
-  const reflexTracker = new LatencyTracker(1000);
-  let reflexMatched = 0;
-  const reflexRounds = 8;
-  for (let round = 0; round < reflexRounds; round++) {
-    for (const item of reflexCases) {
-      const started = performance.now();
-      const { provider, runner, events, result } = await runReflexCase(item);
-      const elapsed = performance.now() - started;
-      if (round > 0) reflexTracker.record(elapsed);
-      if (round > 0) continue;
-      const executed = runner.executed[0];
-      const expectedTarget = item.targetId
-        ? resolveTarget({ id: item.targetId }, reflexWorld)
-        : null;
-      const typedLeak =
-        item.action.action === "type" &&
-        JSON.stringify(events).includes(item.action.text);
-      const ok =
-        result.status === "done" &&
-        result.source === "reflex" &&
-        provider.prompts.length === 0 &&
-        runner.executed.length === 1 &&
-        executed !== undefined &&
-        canonical(executed.action) === canonical(item.action) &&
-        (expectedTarget === null ||
-          (executed.target?.x === expectedTarget.x && executed.target?.y === expectedTarget.y)) &&
-        events.some((event) => event.type === "reflex") &&
-        !typedLeak;
-      if (ok) reflexMatched++;
-      else failures.push(`reflex case "${item.task}" did not produce the expected action`);
-    }
+    }).run(task);
+    const routed =
+      result.status === "done" &&
+      provider.prompts.length === 1 &&
+      provider.prompts[0]?.user.includes(task) === true &&
+      runner.executed.length === 0 &&
+      events.some((event) => event.type === "turn_started") &&
+      !events.some((event) => (event.type as string) === "reflex");
+    if (routed) directCommandProviderCalls++;
+    else failures.push(`direct command did not route to the provider: ${task}`);
   }
-  const reflexAccuracy = reflexCases.length === 0 ? 0 : reflexMatched / reflexCases.length;
-  if (reflexAccuracy < 0.9) failures.push(`reflex accuracy ${reflexAccuracy} < 0.9`);
-
-  let fallbackOk = 0;
-  for (const task of NON_REFLEX_TASKS) {
-    if (planReflex(task, reflexWorld) === null) fallbackOk++;
-    else failures.push(`reflex wrongly claimed multi-step/unknown task: ${task}`);
+  if (directCommandProviderCalls !== DIRECT_COMMANDS.length) {
+    failures.push(
+      `direct command routing ${directCommandProviderCalls}/${DIRECT_COMMANDS.length}`,
+    );
   }
-
-  const reflexLatency = reflexTracker.summary();
-  if (reflexLatency.p95 > 50) failures.push(`reflex p95 ${reflexLatency.p95}ms > 50ms`);
 
   return {
     clickAccuracy,
     clickCases: plan.expected.length,
-    reflexAccuracy,
-    reflexCases: reflexCases.length,
-    reflexFallbackCases: fallbackOk,
-    reflexLatency,
+    directCommandCases: DIRECT_COMMANDS.length,
+    directCommandProviderCalls,
     safetyAccuracy,
     safetyCases: safetyCases.length,
     localPipeline,

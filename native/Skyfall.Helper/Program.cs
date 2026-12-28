@@ -3102,140 +3102,6 @@ internal static class Program
 
     // ---------- App / URL launch resolution ----------
 
-    private sealed record AppTarget(string Command, string? Arguments = null, string? FallbackCommand = null);
-
-    private static readonly Dictionary<string, string> SiteAliases = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["youtube"] = "https://www.youtube.com",
-        ["youtube music"] = "https://music.youtube.com",
-        ["youtube muzik"] = "https://music.youtube.com",
-        ["google"] = "https://www.google.com",
-        ["gmail"] = "https://mail.google.com",
-        ["google drive"] = "https://drive.google.com",
-        ["drive"] = "https://drive.google.com",
-        ["google docs"] = "https://docs.google.com",
-        ["docs"] = "https://docs.google.com",
-        ["google sheets"] = "https://docs.google.com/spreadsheets",
-        ["sheets"] = "https://docs.google.com/spreadsheets",
-        ["google maps"] = "https://maps.google.com",
-        ["maps"] = "https://maps.google.com",
-        ["harita"] = "https://maps.google.com",
-        ["haritalar"] = "https://maps.google.com",
-        ["google translate"] = "https://translate.google.com",
-        ["translate"] = "https://translate.google.com",
-        ["ceviri"] = "https://translate.google.com",
-        ["gemini"] = "https://gemini.google.com",
-        ["chatgpt"] = "https://chatgpt.com",
-        ["claude"] = "https://claude.ai",
-        ["whatsapp"] = "https://web.whatsapp.com",
-        ["whatsapp web"] = "https://web.whatsapp.com",
-        ["instagram"] = "https://www.instagram.com",
-        ["twitter"] = "https://x.com",
-        ["x"] = "https://x.com",
-        ["facebook"] = "https://www.facebook.com",
-        ["github"] = "https://github.com",
-        ["spotify"] = "https://open.spotify.com",
-        ["netflix"] = "https://www.netflix.com",
-        ["twitch"] = "https://www.twitch.tv",
-        ["reddit"] = "https://www.reddit.com",
-        ["linkedin"] = "https://www.linkedin.com",
-        ["trendyol"] = "https://www.trendyol.com",
-        ["hepsiburada"] = "https://www.hepsiburada.com",
-        ["amazon"] = "https://www.amazon.com.tr",
-        ["yemeksepeti"] = "https://www.yemeksepeti.com",
-        ["getir"] = "https://getir.com",
-        ["tiktok"] = "https://www.tiktok.com",
-        ["pinterest"] = "https://www.pinterest.com",
-        ["discord"] = "https://discord.com/app",
-        ["telegram"] = "https://web.telegram.org",
-        ["eksisozluk"] = "https://eksisozluk.com",
-        ["opencode"] = "https://opencode.ai",
-        ["openchamber"] = "https://openchamber.dev",
-    };
-
-    private static readonly Dictionary<string, AppTarget> KnownApps = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["notepad"] = new("notepad.exe"),
-        ["not defteri"] = new("notepad.exe"),
-        ["notepad++"] = new("notepad++.exe"),
-        ["calculator"] = new("calc.exe"),
-        ["calc"] = new("calc.exe"),
-        ["hesap makinesi"] = new("calc.exe"),
-        ["hesap"] = new("calc.exe"),
-        ["paint"] = new("mspaint.exe"),
-        ["boya"] = new("mspaint.exe"),
-        ["cmd"] = new("cmd.exe"),
-        ["command prompt"] = new("cmd.exe"),
-        ["komut istemi"] = new("cmd.exe"),
-        ["komut satiri"] = new("cmd.exe"),
-        ["powershell"] = new("powershell.exe"),
-        ["windows powershell"] = new("powershell.exe"),
-        ["terminal"] = new("wt.exe", null, "powershell.exe"),
-        ["windows terminal"] = new("wt.exe", null, "powershell.exe"),
-        ["explorer"] = new("explorer.exe"),
-        ["file explorer"] = new("explorer.exe"),
-        ["dosya gezgini"] = new("explorer.exe"),
-        ["gezgin"] = new("explorer.exe"),
-        ["settings"] = new("ms-settings:"),
-        ["ayarlar"] = new("ms-settings:"),
-        ["windows ayarlari"] = new("ms-settings:"),
-        ["control panel"] = new("control.exe"),
-        ["control"] = new("control.exe"),
-        ["denetim masasi"] = new("control.exe"),
-        ["task manager"] = new("taskmgr.exe"),
-        ["taskmgr"] = new("taskmgr.exe"),
-        ["gorev yoneticisi"] = new("taskmgr.exe"),
-        ["snipping tool"] = new("snippingtool.exe"),
-        ["snippingtool"] = new("snippingtool.exe"),
-        ["ekran alintisi"] = new("snippingtool.exe"),
-        ["ekran alintisi araci"] = new("snippingtool.exe"),
-        ["registry editor"] = new("regedit.exe"),
-        ["regedit"] = new("regedit.exe"),
-        ["kayit defteri"] = new("regedit.exe"),
-        ["system information"] = new("msinfo32.exe"),
-        ["sistem bilgisi"] = new("msinfo32.exe"),
-        ["device manager"] = new("devmgmt.msc"),
-        ["aygit yoneticisi"] = new("devmgmt.msc"),
-        ["disk management"] = new("diskmgmt.msc"),
-        ["disk yonetimi"] = new("diskmgmt.msc"),
-        ["services"] = new("services.msc"),
-        ["hizmetler"] = new("services.msc"),
-        ["event viewer"] = new("eventvwr.msc"),
-        ["olay goruntuleyici"] = new("eventvwr.msc"),
-        ["character map"] = new("charmap.exe"),
-        ["karakter eslemesi"] = new("charmap.exe"),
-        ["on-screen keyboard"] = new("osk.exe"),
-        ["osk"] = new("osk.exe"),
-        ["ekran klavyesi"] = new("osk.exe"),
-        ["remote desktop"] = new("mstsc.exe"),
-        ["uzak masaustu"] = new("mstsc.exe"),
-        ["chrome"] = new("chrome.exe"),
-        ["google chrome"] = new("chrome.exe"),
-        ["edge"] = new("msedge.exe"),
-        ["microsoft edge"] = new("msedge.exe"),
-        ["firefox"] = new("firefox.exe"),
-        ["brave"] = new("brave.exe"),
-        ["word"] = new("winword.exe"),
-        ["excel"] = new("excel.exe"),
-        ["powerpoint"] = new("powerpnt.exe"),
-        ["outlook"] = new("outlook.exe"),
-        ["camera"] = new("microsoft.windows.camera:"),
-        ["kamera"] = new("microsoft.windows.camera:"),
-        ["photos"] = new("ms-photos:"),
-        ["fotograflar"] = new("ms-photos:"),
-        ["microsoft store"] = new("ms-windows-store:"),
-        ["store"] = new("ms-windows-store:"),
-        ["magaza"] = new("ms-windows-store:"),
-        ["clock"] = new("ms-clock:"),
-        ["alarm"] = new("ms-clock:"),
-        ["saat"] = new("ms-clock:"),
-        ["alarmlar"] = new("ms-clock:"),
-        ["todo"] = new("ms-todo:"),
-        ["yapilacaklar"] = new("ms-todo:"),
-        ["your phone"] = new("ms-yourphone:"),
-        ["telefonum"] = new("ms-yourphone:"),
-    };
-
     private static readonly HashSet<string> FileLikeExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         "pdf", "txt", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "png", "jpg", "jpeg", "gif",
@@ -3251,8 +3117,8 @@ internal static class Program
         "ms-callrecording", "microsoft.windows.camera", "steam", "spotify", "whatsapp", "tg",
     };
 
-    // Folds Turkish diacritics, case and whitespace and strips a trailing
-    // possessive suffix ("youtube'u" -> "youtube") for alias lookups.
+    // Folds Turkish diacritics, case and whitespace so registry App Paths,
+    // Start Menu shortcut and PATH lookups match what the user typed.
     private static string FoldLookupKey(string raw)
     {
         StringBuilder sb = new(raw.Length);
@@ -3307,8 +3173,6 @@ internal static class Program
     private static string NormalizeOpenTarget(string target)
     {
         string trimmed = target.Trim();
-        string folded = FoldLookupKey(trimmed);
-        if (SiteAliases.TryGetValue(folded, out string? aliasUrl)) return aliasUrl;
         if (trimmed.StartsWith("//", StringComparison.Ordinal)) return "https:" + trimmed;
         if (HasKnownScheme(trimmed)) return trimmed;
         if (trimmed.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) return "https://" + trimmed;
@@ -3541,11 +3405,6 @@ internal static class Program
             LooksLikeDomain(resolved);
         string folded = FoldLookupKey(target);
 
-        // The planner also uses `open` for apps; route those through the same
-        // friendly-name resolver as launch_app instead of shell-searching.
-        if (!isUrl && !File.Exists(target) && KnownApps.TryGetValue(folded, out AppTarget? app))
-            return LaunchResolvedApp(app, folded, target);
-
         HashSet<long> before = SnapshotTopLevelWindows();
         IntPtr foregroundBefore = GetForegroundWindow();
         IntPtr consoleBefore = IntPtr.Zero;
@@ -3575,13 +3434,7 @@ internal static class Program
         out Process? process,
         out string resolved)
     {
-        // 1) Site aliases and domains/URLs open a browser tab.
-        if (SiteAliases.TryGetValue(folded, out string? siteUrl))
-        {
-            resolved = siteUrl;
-            process = StartUrlOrThrow(siteUrl);
-            return;
-        }
+        // 1) Explicit URLs and domains open a browser tab.
         string normalized = NormalizeOpenTarget(rawName);
         if (HasKnownScheme(normalized) || LooksLikeDomain(normalized) ||
             normalized.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
@@ -3592,23 +3445,7 @@ internal static class Program
             return;
         }
 
-        // 2) Built-in friendly app names, with a fallback command for apps
-        //    that do not exist on this Windows build (e.g. wt.exe on Win10).
-        if (KnownApps.TryGetValue(folded, out AppTarget? known))
-        {
-            if (TryStartCommand(known.Command, known.Arguments, out process))
-            {
-                resolved = known.Command;
-                return;
-            }
-            if (known.FallbackCommand != null && TryStartCommand(known.FallbackCommand, null, out process))
-            {
-                resolved = known.FallbackCommand;
-                return;
-            }
-        }
-
-        // 3) An existing file or path (expanding %VARS%).
+        // 2) An existing file or path (expanding %VARS%).
         string expanded = Environment.ExpandEnvironmentVariables(rawName.Trim().Trim('"'));
         if (File.Exists(expanded) && TryStartCommand(expanded, null, out process))
         {
@@ -3616,7 +3453,7 @@ internal static class Program
             return;
         }
 
-        // 4) App Paths registry registrations.
+        // 3) App Paths registry registrations.
         string? appPath = FindAppPath(folded);
         if (appPath != null && TryStartCommand(appPath, null, out process))
         {
@@ -3624,7 +3461,7 @@ internal static class Program
             return;
         }
 
-        // 5) Start Menu shortcuts, exact name first then prefix/contains.
+        // 4) Start Menu shortcuts, exact name first then prefix/contains.
         string? shortcut = FindStartMenuShortcut(folded);
         if (shortcut != null && TryStartCommand(shortcut, null, out process))
         {
@@ -3632,7 +3469,7 @@ internal static class Program
             return;
         }
 
-        // 6) Executables on PATH / Windows system directories.
+        // 5) Executables on PATH / Windows system directories.
         string? onPath = FindOnPath(rawName.Trim());
         if (onPath != null && TryStartCommand(onPath, null, out process))
         {
@@ -3640,7 +3477,7 @@ internal static class Program
             return;
         }
 
-        // 7) Shell fallback (file associations, protocols, store aliases).
+        // 6) Shell fallback (file associations, protocols, store aliases).
         if (TryStartCommand(rawName, null, out process) ||
             (!rawName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
              TryStartCommand(rawName + ".exe", null, out process)))
@@ -3650,34 +3487,6 @@ internal static class Program
         }
 
         throw new HelperException("app_not_found", $"Uygulama bulunamadı: {rawName}");
-    }
-
-    private static object LaunchResolvedApp(AppTarget app, string folded, string rawName)
-    {
-        HashSet<long> before = SnapshotTopLevelWindows();
-        IntPtr foregroundBefore = GetForegroundWindow();
-        Process? process = null;
-        string resolved = app.Command;
-        if (!TryStartCommand(app.Command, app.Arguments, out process))
-        {
-            if (app.FallbackCommand == null || !TryStartCommand(app.FallbackCommand, null, out process))
-            {
-                LaunchAppByName(folded, rawName, out process, out resolved);
-            }
-            else
-            {
-                resolved = app.FallbackCommand;
-            }
-        }
-        bool focused = ActivateLaunchedWindow(process, before, foregroundBefore);
-        return new
-        {
-            opened = true,
-            launched = true,
-            pid = process?.Id,
-            resolved,
-            focused,
-        };
     }
 
     private static object LaunchApp(JsonElement payload)

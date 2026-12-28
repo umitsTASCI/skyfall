@@ -8,11 +8,11 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > slice: a 45–60 FPS capture loop with a RAM ring buffer, read-only UI Automation
 > target scans (Set-of-Mark ids with roles), local Windows OCR (`vision.ocrEnabled`
 > + `windows` backend, warm in-memory PowerShell bridge, OCR text lines as
-> `OcrText` targets and `ocrText` in the world snapshot), fresh `WorldState`
-> snapshots fed into the session loop, and a deterministic local reflex fast path
-> for direct Turkish/English commands (`agent.reflexEnabled`) that avoids the
-> planner round-trip while keeping the safety gate, fresh-target revalidation and
-> redaction. Provider reliability is covered too: an explicit
+> `OcrText` targets and `ocrText` in the world snapshot) and fresh `WorldState`
+> snapshots fed into the session loop. Decision-making belongs to the model:
+> there is no hardcoded command, site or app shortcut catalog, and the prompts
+> tell the model to focus an existing window/tab before opening a new one.
+> Provider reliability is covered too: an explicit
 > policy-gated connection/capability probe (text streaming, model listing,
 > synthetic-image vision check) and ordered per-model fallback that only switches
 > before the first streamed chunk. On top of that, a loopback-only local
@@ -31,8 +31,8 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 > smoke test passes. The Windows
 > shell also has a working system tray (close-to-tray, Show/Hide/Quit menu) and
 > start-on-login / start-minimized wiring. The eval harness
-> covers 40 tile clicks, 22 reflex commands (each verified provider-free with
-> p95 well under 50 ms), multi-step fallback cases and 4 safety scenarios.
+> covers 40 tile clicks, 10 direct-command routing cases (each verified to reach
+> the provider instead of a hardcoded shortcut) and 4 safety scenarios.
 > OpenSky-parity computer control is implemented end to end: on-demand JPEG
 > screen frames for vision-capable profiles (only with full frame egress
 > consent; text-only profiles never receive pixels), automatic planner
@@ -463,8 +463,8 @@ Set `baseUrl` to an API root that includes the version segment, for example
 OpenAI-compatible endpoint such as `http://127.0.0.1:11434/v1`.
 
 The provider layer is model-agnostic: any OpenCode/OpenChamber-compatible
-image/text model can be used as the async planner, while the local pipeline is
-designed to handle capture and reflex decisions at 45–60 FPS. Session API keys
+image/text model can be used as the async planner, while the local pipeline
+handles capture and local decision-path work at 45–60 FPS. Session API keys
 are passed at runtime and never written into config exports or logs.
 
 ### OpenCode catalog, guided selection and transports
@@ -625,7 +625,7 @@ leave it (`privacy.shareAudioWithCloud` is off and not bypassed).
   word-boundary checked); the wake word is stripped and ambient speech is
   dropped without being logged.
 - **Agent flow:** an accepted transcript is emitted as a `voice` event and
-  submitted through the normal `AgentHost.run` path, so policy, reflex, safety
+  submitted through the normal `AgentHost.run` path, so policy, safety
   approvals, fresh-target revalidation and redaction all apply unchanged. The
   kill switch and Cancel stop speech; the kill switch also stops listening.
   Transcripts and spoken text never appear in `HostState` or logs.
@@ -633,24 +633,23 @@ leave it (`privacy.shareAudioWithCloud` is off and not bypassed).
   availability, shortcut registration state/errors, last error) above the input
   and output settings.
 
-## Local reflex fast path
+## Model-driven commands
 
-`src/reflex/reflex.ts` parses a direct imperative (Turkish or English, diacritic-
-and case-insensitive) and returns a deterministic action plan before any planner
-call. It handles clicks (single/double/right click on a named target, with
-quoted/possessive Turkish suffixes and optional role nouns such as `butonuna`),
-`yaz: ...` / `type ...` literal typing, scrolling, hotkeys, single key presses,
-window focus and app launch. Targets are matched against the current world:
-UIA wins over an OCR line covering the same region, ambiguous or missing labels
-fall back to the planner, and multi-step phrasing is never claimed.
+There is no local command/site/app shortcut catalog. Direct commands such as
+"youtube aç" or "Kaydet'e tıkla" always go through the model planner, which
+inspects the real screen state and decides what to do. The prompts include
+foundational reuse guidance: check `list_windows` and existing windows/tabs
+first, focus an already-open window/tab instead of opening a new one, and only
+launch or open something new when nothing suitable is open.
 
-Every reflex action still runs through the normal session pipeline: safety gate,
-approvals (e.g. `launch_app`), fresh-frame revalidation before clicks, secure
-field blocking, payload redaction in records/events, and the native executor.
-The settings Agent tab exposes **Yerel refleks hızlı yolu**
-(`agent.reflexEnabled`, default on). The eval harness runs 22 reflex cases
-through the full session without any provider call and requires p95 under 50 ms,
-plus fallback checks for unknown/multi-step tasks.
+`src/reflex/reflex.ts` keeps only the Turkish/English case and diacritic
+folding helpers shared with voice wake-word matching. The Windows helper
+resolves apps generically through registry App Paths, Start Menu shortcuts,
+PATH and shell associations, and opens only explicit URLs/domains — it has no
+hardcoded site or friendly app-name table. Older config files that still carry
+`agent.reflexEnabled` load normally and the removed toggle is dropped. The eval
+harness routes 10 direct commands through the full session and requires every
+one of them to reach the provider.
 
 ## Local MCP/CLI bridge
 

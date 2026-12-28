@@ -228,7 +228,7 @@ test("host: calibrationProbe enforces safety gates and keeps clipboard private",
   }
 });
 
-test("host: ai_vision_check and ai_vision_task enforce vision readiness, zero reflex, sandbox denial and no memory writes", async () => {
+test("host: ai_vision_check and ai_vision_task enforce vision readiness, model-only planning, sandbox denial and no memory writes", async () => {
   // 1. Default cloud profile without consent / key is not ready
   {
     const fake = makeFakeHelper({ dryRun: false, armed: true });
@@ -243,7 +243,7 @@ test("host: ai_vision_check and ai_vision_task enforce vision readiness, zero re
     host.dispose();
   }
 
-  // 2. Local vision provider runs real AgentSession with screenshot, reflex=false, denies run_shell, never writes memory
+  // 2. Local vision provider runs real AgentSession with screenshot, denies run_shell, never writes memory
   {
     const fake = makeFakeHelper({ dryRun: false, armed: true });
     let memoryWrites = 0;
@@ -350,7 +350,7 @@ test("host: ai_vision_check and ai_vision_task enforce vision readiness, zero re
     assert.equal(ready.ok, true);
     assert.equal(ready.ok && ready.data.ready, true);
 
-    // Use a reflex-matching task string ("aşağı kaydır 3") to verify reflex is strictly disabled.
+    // Use a direct imperative ("aşağı kaydır 3") to verify it is still planned by the model.
     const res = await host.calibrationProbe({
       op: "ai_vision_task",
       task: "aşağı kaydır 3",
@@ -358,7 +358,7 @@ test("host: ai_vision_check and ai_vision_task enforce vision readiness, zero re
       maxSteps: 8,
     });
     assert.equal(res.ok, true);
-    assert.ok(turnCall >= 1, "AI provider must be called even when task matches a reflex rule");
+    assert.ok(turnCall >= 1, "AI provider must be called for direct commands too");
     assert.equal(sawScreenshot, true, "AI provider must receive a live screenshot");
     assert.equal(res.ok && res.data.executed, 1, "only allowed scroll should execute (run_shell must be denied)");
     assert.deepEqual(res.ok && res.data.actions, ["scroll"]);

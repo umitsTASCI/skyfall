@@ -72,6 +72,9 @@ function normalizeRawConfig(raw: unknown): unknown {
   // are preserved.
   const agent = next.agent;
   if (isRecord(agent)) {
+    // Decision-making belongs to the model; drop the removed reflex toggle
+    // from older config files so strict validation still accepts them.
+    delete agent.reflexEnabled;
     const legacyDefaultPair =
       (agent.maxTurns === 25 && agent.maxStepsPerTask === 120) ||
       (agent.maxTurns === 12 && agent.maxStepsPerTask === 80);

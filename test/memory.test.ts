@@ -580,7 +580,7 @@ test("host: planner receives memory context and transcript records turns once wi
   try {
     const updated = host.updateConfig({
       providers: { active: "ollama", profiles: { ollama: { model: "test-model", vision: false } } },
-      agent: { mode: "dry_run", reflexEnabled: false },
+      agent: { mode: "dry_run" },
     });
     assert.equal(updated.ok, true);
 
@@ -631,7 +631,7 @@ test("host: session transcript never stores secrets and respects disabled memory
   try {
     const updated = host.updateConfig({
       providers: { active: "ollama", profiles: { ollama: { model: "test-model", vision: false } } },
-      agent: { mode: "dry_run", reflexEnabled: false },
+      agent: { mode: "dry_run" },
       memory: { persistSession: true, autoExtractPreferences: false },
     });
     assert.equal(updated.ok, true);
@@ -664,7 +664,7 @@ test("host: session transcript never stores secrets and respects disabled memory
     try {
       const offUpdated = offHost.updateConfig({
         providers: { active: "ollama", profiles: { ollama: { model: "test-model", vision: false } } },
-        agent: { mode: "dry_run", reflexEnabled: false },
+        agent: { mode: "dry_run" },
         memory: { persistSession: false, autoExtractPreferences: false, enabled: true },
       });
       assert.equal(offUpdated.ok, true);

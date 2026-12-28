@@ -2480,7 +2480,6 @@ export class AgentHost {
       mode,
       maxTurns: config.agent.maxTurns,
       maxSteps: config.agent.maxStepsPerTask,
-      reflex: config.agent.reflexEnabled,
       signal: controller.signal,
       ...(framesAllowed
         ? {
@@ -3729,7 +3728,6 @@ export class AgentHost {
         mode: "drive",
         maxTurns: Math.max(1, Math.min(8, req.maxTurns ?? 5)),
         maxSteps: Math.max(1, Math.min(20, req.maxSteps ?? 12)),
-        reflex: false, // Mandatory: zero reflex shortcuts during AI vision benchmark.
         signal: controller.signal,
         ...(perception
           ? {

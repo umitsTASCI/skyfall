@@ -24,7 +24,6 @@ import {
   type ProviderToolCall,
   type ProviderTurnResult,
 } from "../providers/types.ts";
-import { planReflex } from "../reflex/reflex.ts";
 import type { ActionExecutor } from "./executor.ts";
 import { SafetyGate, type SafetyDecision } from "./safety.ts";
 import { resolveTarget, TargetError, type WorldState } from "./world.ts";
@@ -50,7 +49,6 @@ export interface ActionRecord {
 export type SessionEvent =
   | { type: "turn_started"; turn: number }
   | { type: "thought"; turn: number }
-  | { type: "reflex"; rule: string; actions: number }
   | { type: "action"; record: ActionRecord }
   | { type: "blocked"; action: Action; reason: string }
   | { type: "approval_required"; action: Action }
@@ -65,8 +63,6 @@ export interface SessionResult {
   turns: number;
   message?: string;
   error?: string;
-  // "reflex" means the local deterministic fast path handled the task.
-  source?: "provider" | "reflex";
 }
 
 export interface CaptureFrameRequest {
@@ -92,7 +88,6 @@ export interface SessionOptions {
   contextBudgetChars?: number;
   approve?: (action: Action) => Promise<boolean>;
   probeSecureField?: () => Promise<boolean> | boolean;
-  reflex?: boolean;
   onEvent?: (event: SessionEvent) => void;
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -492,73 +487,6 @@ export class AgentSession {
     let turns = 0;
     let stepCount = 0;
     const nextStep = () => ++stepCount;
-
-    // 1. Deterministic local reflex fast path (zero LLM latency).
-    if (this.options.reflex) {
-      let reflexWorld: WorldState | null = null;
-      if (this.options.getWorld) {
-        try {
-          reflexWorld = await this.options.getWorld({ fresh: true });
-        } catch {
-          reflexWorld = null;
-        }
-      }
-      if (signal?.aborted) return { status: "aborted", records, turns, error: "Aborted." };
-      const plan = planReflex(task, reflexWorld);
-      if (plan) {
-        turns = 1;
-        this.emit({ type: "turn_started", turn: 1 });
-        this.emit({ type: "reflex", rule: plan.rule, actions: plan.actions.length });
-        const context: HandlerContext = {
-          task,
-          records,
-          nextStep,
-          getWorld: () => reflexWorld,
-          setWorld: (world) => {
-            reflexWorld = world;
-          },
-          observations: [],
-          activeZoom: null,
-          recoverableErrors: false,
-        };
-        let outcome: TerminalOutcome | null = null;
-        for (const action of plan.actions) {
-          if (stepCount >= maxSteps) {
-            outcome = {
-              kind: "halt",
-              status: "max_steps",
-              error: `Action limit reached (${maxSteps}).`,
-            };
-            break;
-          }
-          const result = await this.handleAction(action, context);
-          if (result.kind !== "continue") {
-            outcome = result;
-            break;
-          }
-        }
-        if (signal?.aborted) {
-          return { status: "aborted", records, turns, error: "Aborted.", source: "reflex" };
-        }
-        if (outcome) {
-          if (outcome.kind === "done" || outcome.kind === "look" || outcome.kind === "zoom") {
-            this.emit({ type: "done", message: plan.message });
-            return { status: "done", records, turns, message: plan.message, source: "reflex" };
-          }
-          this.emit({ type: "error", message: outcome.error ?? outcome.status });
-          return {
-            status: outcome.status,
-            records,
-            turns,
-            ...(outcome.error === undefined ? {} : { error: outcome.error }),
-            ...(outcome.message === undefined ? {} : { message: outcome.message }),
-            source: "reflex",
-          };
-        }
-        this.emit({ type: "done", message: plan.message });
-        return { status: "done", records, turns, message: plan.message, source: "reflex" };
-      }
-    }
 
     let promptContext: PlannerPromptContext | null = null;
     if (this.options.getContext) {

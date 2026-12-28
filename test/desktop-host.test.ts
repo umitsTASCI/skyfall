@@ -729,7 +729,6 @@ test("host: dry-run session streams events, redacts typed text, executes zero re
     ),
   });
   host.updateConfig({
-    agent: { reflexEnabled: false },
     privacy: { providerConsent: { "opencode-zen": true } },
   });
   await host.setApiKey("opencode-zen", "sk-test-key");
@@ -1453,7 +1452,7 @@ test("host: perception feeds target scans into the session and resolves id click
   assert.equal(host.getState().perception.active, false);
   assert.equal(host.getState().perception.frames, 0);
   host.updateConfig({
-    agent: { mode: "drive", reflexEnabled: false },
+    agent: { mode: "drive" },
     privacy: { providerConsent: { "opencode-zen": true } },
   });
   await host.setApiKey("opencode-zen", "sk-test-key");
@@ -1491,7 +1490,7 @@ test("host: perception feeds target scans into the session and resolves id click
   host.dispose();
 });
 
-test("host: direct reflex command runs through the helper without calling the provider", async () => {
+test("host: direct command goes through the provider and executes its planned actions through the helper", async () => {
   const configPath = testConfigPath();
   const fake = fakeHelper({
     perception: {
@@ -1501,7 +1500,7 @@ test("host: direct reflex command runs through the helper without calling the pr
     },
   });
   const events: AgentEventView[] = [];
-  let providerCalls = 0;
+  const prompts: string[] = [];
   const host = new AgentHost({
     configPath,
     helper: fake.helper,
@@ -1520,9 +1519,9 @@ test("host: direct reflex command runs through the helper without calling the pr
       id: input.id,
       model: input.profile.model,
       supportsVision: input.profile.vision,
-      async *stream() {
-        providerCalls++;
-        yield '{"action":"done"}\n';
+      async *stream(prompt) {
+        prompts.push(prompt.user);
+        yield '{"action":"click","id":"e1"}\n{"action":"done","message":"saved"}\n';
       },
     }),
   });
@@ -1538,12 +1537,13 @@ test("host: direct reflex command runs through the helper without calling the pr
     const finished = events.find((event) => event.type === "finished");
     assert.ok(finished && finished.type === "finished");
     assert.equal(finished.status, "done");
-    assert.equal(finished.executed, 1);
-    assert.equal(providerCalls, 0);
-    assert.ok(
-      events.some(
-        (event) => event.type === "session" && event.event.type === "reflex" && event.event.rule === "click",
-      ),
+    // click + done are both provider-planned actions in the stream loop.
+    assert.equal(finished.executed, 2);
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0]?.includes("Save'e tıkla"));
+    assert.equal(
+      events.some((event) => event.type === "session" && (event.event.type as string) === "reflex"),
+      false,
     );
     assert.equal(fake.inputCalls(), 1);
     assert.deepEqual(fake.inputs(), [{ action: "click", x: 200, y: 250 }]);
@@ -1651,7 +1651,7 @@ test("host: frame egress reaches vision providers only with full consent and nev
   try {
     await host.start();
     host.updateConfig({
-      agent: { mode: "drive", reflexEnabled: false },
+      agent: { mode: "drive" },
       privacy: { providerConsent: { "opencode-zen": true }, shareFramesWithCloud: true },
       providers: {
         profiles: {
@@ -1799,7 +1799,6 @@ test("host: voice transcript triggers a run and local TTS speaks say/done output
   });
   try {
     host.updateConfig({
-      agent: { reflexEnabled: false },
       voice: { speakReplies: true },
       privacy: { providerConsent: { "opencode-zen": true } },
     });
@@ -1853,7 +1852,6 @@ test("host: wake-word gating drops ambient speech without logging it", async () 
   });
   try {
     host.updateConfig({
-      agent: { reflexEnabled: false },
       voice: { pushToTalk: false, wakeWord: "skyfall", speakReplies: true },
       privacy: { providerConsent: { "opencode-zen": true } },
     });
@@ -2289,7 +2287,7 @@ function fakeLegacyStt(text = ""): {
 function configureLiveHost(host: AgentHost, voice: Record<string, unknown> = {}): void {
   const updated = host.updateConfig({
     providers: { active: "ollama", profiles: { ollama: { model: "test-model", vision: false } } },
-    agent: { mode: "dry_run", reflexEnabled: false },
+    agent: { mode: "dry_run" },
     voice: {
       pushToTalk: true,
       wakeWord: "skyfall",

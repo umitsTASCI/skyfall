@@ -418,7 +418,7 @@ function configureGeminiHost(
 ): void {
   const updated = host.updateConfig({
     providers: { active: "ollama", profiles: { ollama: { model: "test-model", vision: false } } },
-    agent: { mode: "dry_run", reflexEnabled: false, ...options.agent },
+    agent: { mode: "dry_run", ...options.agent },
     voice: {
       pushToTalk: true,
       wakeWord: "skyfall",

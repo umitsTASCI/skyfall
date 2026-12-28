@@ -667,7 +667,6 @@ test("AgentSession accepts stringified steps, actions alias, direct action tool 
   const requests: ProviderTurnRequest[] = [];
   const session = new AgentSession({
     mode: "drive",
-    reflex: false,
     maxTurns: 6,
     provider: {
       id: "compat",
