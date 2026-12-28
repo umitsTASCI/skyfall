@@ -62,6 +62,7 @@ import {
 } from "./uninstall.ts";
 import {
   AgentHost,
+  CONFIG_IMPORT_TOO_LARGE_ERROR,
   MAX_CONFIG_IMPORT_BYTES,
   type CursorOverlayState,
   type VoiceCaptureController,
@@ -1424,7 +1425,7 @@ function registerIpc(): void {
       const info = await stat(filePath);
       if (!info.isFile()) return { ok: false, errors: ["Selected path is not a file."] };
       if (info.size > MAX_CONFIG_IMPORT_BYTES) {
-        return { ok: false, errors: ["Config file is too large (maximum 1 MB)."] };
+        return { ok: false, errors: [CONFIG_IMPORT_TOO_LARGE_ERROR] };
       }
       const text = await readFile(filePath, "utf8");
       const result = host.importConfigText(text);

@@ -405,6 +405,68 @@ test("perception worker sustains the preview loop with the real helper", { skip:
 // Fake helper that answers ping, then exits while a large request is still
 // being written. Before the stream error listeners existed this surfaced as an
 // uncaught "write EOF"/EPIPE exception in the host process.
+// Fake helper that answers ping and then emits unsolicited helper events.
+const FAKE_EVENT_HELPER = String.raw`
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) >= 0) {
+    const line = buffer.slice(0, index);
+    buffer = buffer.slice(index + 1);
+    if (!line.trim()) continue;
+    const request = JSON.parse(line);
+    if (request.cmd === "ping") {
+      process.stdout.write(JSON.stringify({
+        id: request.id,
+        ok: true,
+        result: { pong: true, pid: process.pid, version: "fake", dryRun: false, hookActive: true, armed: true },
+      }) + "\n");
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ event: "pointer_unlock", ts: 4321 }) + "\n");
+        process.stdout.write(JSON.stringify({ event: "kill_switch", ts: 9876 }) + "\n");
+      }, 20);
+    }
+  }
+});
+process.stdin.on("error", () => {});
+setInterval(() => {}, 1000);
+`;
+
+test("helper client forwards pointer_unlock and kill_switch events", async () => {
+  const dir = join(tmpdir(), `skyfall-helper-events-${process.pid}-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  const script = join(dir, "fake-event-helper.mjs");
+  writeFileSync(script, FAKE_EVENT_HELPER, "utf8");
+  const client = new NativeHelperClient({
+    token: "event-test-token",
+    requestTimeoutMs: 3000,
+    spawnProcess: (_command, _args, options) =>
+      spawn(process.execPath, [script], {
+        stdio: options.stdio,
+        windowsHide: true,
+        env: options.env,
+      }),
+  });
+  const events: Array<{ type: string; ts?: number }> = [];
+  client.onEvent((event) => events.push(event as { type: string; ts?: number }));
+  try {
+    const ping = await client.start();
+    assert.equal(ping.pong, true);
+    const deadline = Date.now() + 3000;
+    while (!events.some((event) => event.type === "kill_switch") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const unlock = events.find((event) => event.type === "pointer_unlock");
+    const kill = events.find((event) => event.type === "kill_switch");
+    assert.deepEqual(unlock, { type: "pointer_unlock", ts: 4321 });
+    assert.deepEqual(kill, { type: "kill_switch", ts: 9876 });
+  } finally {
+    client.stop();
+  }
+});
+
 const FAKE_EXITING_HELPER = String.raw`
 let buffer = "";
 process.stdin.setEncoding("utf8");

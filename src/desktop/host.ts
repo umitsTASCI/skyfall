@@ -210,7 +210,14 @@ import {
 } from "./policy.ts";
 
 // Import cap shared by the host validator and the native file picker in main.
-export const MAX_CONFIG_IMPORT_BYTES = 1024 * 1024;
+// A schema-valid config can carry a custom theme background image of up to
+// CUSTOM_THEME_IMAGE_MAX_CHARS (2.5M chars, about 2.5 MB raw and up to ~5 MB
+// once JSON-escaped), so the cap leaves room for that image plus the rest of
+// the document instead of rejecting valid configs around 1 MB.
+export const MAX_CONFIG_IMPORT_BYTES = 8 * 1024 * 1024;
+export const CONFIG_IMPORT_TOO_LARGE_ERROR = `Config file is too large (maximum ${
+  MAX_CONFIG_IMPORT_BYTES / (1024 * 1024)
+} MB).`;
 
 export interface ProviderFactoryInput {
   id: string;
@@ -717,12 +724,16 @@ export class AgentHost {
   private activePointer: SkyfallPointer | null = null;
   // Helper-side OS mouse lock: while Skyfall drives the desktop the helper
   // swallows physical mouse input, so the user cannot fight the pointer.
-  // Esc x2 (kill switch) always breaks the lock immediately.
+  // A single Esc releases the lock for the rest of the run; Esc x2 (kill
+  // switch) always breaks the lock and stops the run immediately.
   private pointerLockWanted = false;
   private pointerLockPaused = false;
   private pointerLockCalibration = false;
   private pointerLockTransient = false;
   private pointerLockActive = false;
+  // Set when the user pressed Esc once while locked. Keeps the rest of the
+  // current run/calibration unlocked until a fresh lock scope begins.
+  private pointerLockUserReleased = false;
   private pointerLockQueue: Promise<void> = Promise.resolve();
   private calibrationClickBusy = false;
   private calibrationClipboardBackup: string | null = null;
@@ -965,8 +976,8 @@ export class AgentHost {
     if (typeof text !== "string") {
       return { ok: false, errors: ["Config file must be text."] };
     }
-    if (text.length > MAX_CONFIG_IMPORT_BYTES) {
-      return { ok: false, errors: ["Config file is too large (maximum 1 MB)."] };
+    if (Buffer.byteLength(text, "utf8") > MAX_CONFIG_IMPORT_BYTES) {
+      return { ok: false, errors: [CONFIG_IMPORT_TOO_LARGE_ERROR] };
     }
     let raw: unknown;
     try {
@@ -2796,6 +2807,7 @@ export class AgentHost {
   private pointerLockDesired(): boolean {
     return (
       !this.disposed &&
+      !this.pointerLockUserReleased &&
       (this.pointerLockCalibration ||
         this.pointerLockTransient ||
         (this.pointerLockWanted && !this.pointerLockPaused))
@@ -2852,6 +2864,7 @@ export class AgentHost {
     const eligible = this.inputLockEligibleForRun(mode);
     this.pointerLockWanted = eligible;
     this.pointerLockPaused = false;
+    this.pointerLockUserReleased = false;
     if (!eligible) return null;
     return this.syncPointerLock().then(() => this.pointerLockActive);
   }
@@ -2868,6 +2881,7 @@ export class AgentHost {
     this.pointerLockPaused = false;
     this.pointerLockCalibration = false;
     this.pointerLockTransient = false;
+    this.pointerLockUserReleased = false;
     void this.syncPointerLock();
   }
 
@@ -2877,6 +2891,7 @@ export class AgentHost {
     this.pointerLockPaused = false;
     this.pointerLockCalibration = false;
     this.pointerLockTransient = false;
+    this.pointerLockUserReleased = false;
     this.pointerLockActive = false;
   }
 
@@ -2910,6 +2925,7 @@ export class AgentHost {
     }
     this.pointerLockCalibration = true;
     this.pointerLockPaused = false;
+    this.pointerLockUserReleased = false;
     await this.syncPointerLock();
     if (!this.pointerLockActive) {
       this.pointerLockCalibration = false;
@@ -2984,6 +3000,7 @@ export class AgentHost {
       this.helperInfo.dryRun === false &&
       this.helperPointerLockSupported();
     if (transient) {
+      this.pointerLockUserReleased = false;
       this.pointerLockTransient = true;
       await this.syncPointerLock();
     }
@@ -6935,8 +6952,13 @@ export class AgentHost {
           void this.syncPointerLock().then(
             () => {
               // If the lock could not be restored, do not execute the action
-              // unlocked; treat the approval as denied.
-              settle(approved && reason === "user" && this.pointerLockActive);
+              // unlocked; treat the approval as denied. A lock the user
+              // released with Esc during this run is expected to stay off.
+              settle(
+                approved &&
+                  reason === "user" &&
+                  (this.pointerLockActive || this.pointerLockUserReleased),
+              );
             },
             () => settle(false),
           );
@@ -6988,6 +7010,10 @@ export class AgentHost {
       this.handleKillSwitch(event.ts);
       return;
     }
+    if (event.type === "pointer_unlock") {
+      this.handlePointerUnlockByUser();
+      return;
+    }
     this.endCursorOverlay();
     this.helperInfo = {
       running: false,
@@ -6996,6 +7022,19 @@ export class AgentHost {
     this.dropPointerLockState();
     // The helper restores a ducked endpoint in its own exit path.
     this.audioDucker?.resetAfterHelperExit();
+    this.emitState();
+  }
+
+  // The user pressed Esc once while the helper owned the pointer. The helper
+  // already released the OS lock; suppress any re-lock until the current run
+  // or calibration ends (or a standalone calibration click starts), while the
+  // task keeps running. A second Esc (kill switch) arrives as its own event
+  // and cancels the run.
+  private handlePointerUnlockByUser(): void {
+    this.pointerLockUserReleased = true;
+    this.pointerLockPaused = false;
+    this.pointerLockActive = false;
+    void this.syncPointerLock();
     this.emitState();
   }
 

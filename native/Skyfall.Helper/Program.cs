@@ -521,6 +521,16 @@ internal static class Program
                     {
                         _escapeCount = 1;
                         _lastEscapeMs = now;
+                        // A single Esc while the pointer is locked hands the
+                        // mouse back to the user without stopping the run.
+                        // The host keeps the lock released for the rest of the
+                        // run; a second Esc within the kill window below still
+                        // trips the kill switch.
+                        if (_armed && Volatile.Read(ref _pointerLocked))
+                        {
+                            Volatile.Write(ref _pointerLocked, false);
+                            _ = Task.Run(() => WriteEvent("pointer_unlock"));
+                        }
                     }
                 }
             }

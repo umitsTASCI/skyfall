@@ -4,12 +4,17 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createDefaultConfig, mergeConfig } from "../src/config/schema.ts";
+import {
+  CUSTOM_THEME_IMAGE_MAX_CHARS,
+  createDefaultConfig,
+  mergeConfig,
+} from "../src/config/schema.ts";
 import { applyPointerCorrection, pixelToNormalized } from "../src/native/calibration.ts";
 import { normalizedToPixel } from "../src/native/pointer.ts";
 import { FileSecretVault, type SecretVault, type VaultCipher } from "../src/config/vault.ts";
 import {
   AgentHost,
+  CONFIG_IMPORT_TOO_LARGE_ERROR,
   MAX_CONFIG_IMPORT_BYTES,
   type CursorOverlayState,
   type ProviderFactoryInput,
@@ -640,8 +645,35 @@ test("host: config export redacts credentials and import validates atomically", 
     const result = host.importConfigText(candidate);
     assert.equal(result.ok, false);
   }
+  const oversized = host.importConfigText("x".repeat(MAX_CONFIG_IMPORT_BYTES + 1));
+  assert.deepEqual(oversized, { ok: false, errors: [CONFIG_IMPORT_TOO_LARGE_ERROR] });
   assert.equal(host.exportConfigText(), before);
   assert.equal(readFileSync(configPath, "utf8"), storedBeforeInvalid);
+
+  // A schema-valid custom theme image can push the config past the old 1 MB
+  // cap; exporting and re-importing it must round-trip without rejection.
+  const imagePrefix = "data:image/png;base64,";
+  const image = `${imagePrefix}${"A".repeat(CUSTOM_THEME_IMAGE_MAX_CHARS - imagePrefix.length)}`;
+  const largeConfig = JSON.stringify(
+    { general: { theme: "custom", customTheme: { backgroundImage: image } } },
+    null,
+    2,
+  );
+  assert.ok(largeConfig.length > 1024 * 1024);
+  assert.ok(largeConfig.length < MAX_CONFIG_IMPORT_BYTES);
+  const largeImported = host.importConfigText(largeConfig);
+  assert.equal(largeImported.ok, true);
+  if (largeImported.ok) {
+    assert.equal(largeImported.state.config.general.theme, "custom");
+    assert.equal(largeImported.state.config.general.customTheme.backgroundImage, image);
+  }
+  const largeExported = host.exportConfigText();
+  assert.ok(largeExported.length > 1024 * 1024);
+  const roundTripped = host.importConfigText(largeExported);
+  assert.equal(roundTripped.ok, true);
+  if (roundTripped.ok) {
+    assert.equal(roundTripped.state.config.general.customTheme.backgroundImage, image);
+  }
   host.dispose();
 });
 
@@ -3726,6 +3758,159 @@ test("host: approval wait hands the mouse back and re-acquires the lock before c
   host.dispose();
 });
 
+test("host: single Esc releases the mouse lock without stopping the run; the next run locks again", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  let releaseFirstTurn!: () => void;
+  const firstTurnGate = new Promise<void>((resolve) => {
+    releaseFirstTurn = resolve;
+  });
+  let turns = 0;
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream() {
+        turns++;
+        if (turns === 1) await firstTurnGate;
+        yield '{"action":"done","message":"ok"}\n';
+      },
+    }),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("first"), { accepted: true });
+  await waitFor(() => fake.lockCalls() === 1 && host.getState().helper.pointerLocked === true);
+  fake.fire({ type: "pointer_unlock", ts: 555 });
+  assert.equal(host.getState().helper.pointerLocked, false);
+  assert.equal(host.getState().agent.running, true);
+  // The helper already released the OS lock; the host must not re-lock or
+  // send a redundant unlock for the rest of this run.
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+  releaseFirstTurn();
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const firstFinished = events.find((event) => event.type === "finished");
+  assert.ok(firstFinished && firstFinished.type === "finished");
+  assert.equal(firstFinished.status, "done");
+  await waitFor(() => host.getState().agent.running === false);
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+  assert.equal(host.getState().helper.pointerLocked, false);
+
+  // A new run starts fresh and takes the mouse lock again.
+  events.length = 0;
+  assert.deepEqual(host.run("second"), { accepted: true });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  await waitFor(() => fake.unlockCalls() === 1 && host.getState().agent.running === false);
+  assert.deepEqual(fake.lockEvents(), ["lock", "lock", "unlock"]);
+  host.dispose();
+});
+
+test("host: an approval after a manual Esc unlock continues without re-locking", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+    },
+    providerFactory: scriptedFactory('{"action":"launch_app","name":"notepad"}\n{"action":"done","message":"ok"}\n'),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("open notepad"), { accepted: true });
+  await waitFor(() => fake.lockCalls() === 1 && host.getState().helper.pointerLocked === true);
+  fake.fire({ type: "pointer_unlock", ts: 777 });
+  await waitFor(() => events.some((event) => event.type === "approval_request"));
+  const request = events.find((event) => event.type === "approval_request");
+  assert.ok(request && request.type === "approval_request");
+  assert.equal(host.getState().helper.pointerLocked, false);
+  host.approve(request.requestId, true);
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "done");
+  assert.ok(finished.executed >= 1);
+  const resolved = events.find((event) => event.type === "approval_resolved");
+  assert.ok(resolved && resolved.type === "approval_resolved");
+  assert.equal(resolved.approved, true);
+  assert.equal(resolved.reason, "user");
+  await waitFor(() => host.getState().agent.running === false);
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+  assert.equal(fake.lockCalls(), 1);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  host.dispose();
+});
+
+test("host: Esc twice (pointer_unlock then kill_switch) stops the run", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const events: AgentEventView[] = [];
+  const killEvents: unknown[] = [];
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: fake.helper,
+    emit: (channel, payload) => {
+      if (channel === "skyfall:agent-event") events.push(payload as AgentEventView);
+      if (channel === "skyfall:kill-switch") killEvents.push(payload);
+    },
+    providerFactory: (input) => ({
+      id: input.id,
+      model: input.profile.model,
+      supportsVision: input.profile.vision,
+      async *stream(prompt) {
+        yield '{"action":"wait","ms":5}\n';
+        await new Promise<void>((resolve) => {
+          if (prompt.signal?.aborted) resolve();
+          else prompt.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    }),
+  });
+  await host.start();
+  host.updateConfig({
+    agent: { mode: "drive" },
+    privacy: { providerConsent: { "opencode-zen": true } },
+  });
+  await host.setApiKey("opencode-zen", "sk-test-key");
+  events.length = 0;
+
+  assert.deepEqual(host.run("wait forever"), { accepted: true });
+  await waitFor(() => fake.lockCalls() === 1 && host.getState().helper.pointerLocked === true);
+  fake.fire({ type: "pointer_unlock", ts: 1000 });
+  assert.equal(host.getState().helper.pointerLocked, false);
+  assert.equal(host.getState().agent.running, true);
+  fake.fire({ type: "kill_switch", ts: 1200 });
+  await waitFor(() => events.some((event) => event.type === "finished"));
+  const finished = events.find((event) => event.type === "finished");
+  assert.ok(finished && finished.type === "finished");
+  assert.equal(finished.status, "aborted");
+  assert.deepEqual(killEvents, [{ ts: 1200 }]);
+  await waitFor(() => host.getState().agent.running === false);
+  assert.equal(host.getState().helper.pointerLocked, false);
+  assert.equal(host.getState().killSwitch.armed, false);
+  // The first Esc already released the helper lock; no second unlock or re-lock.
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+  host.dispose();
+});
+
 test("host: cancelling a run during an approval wait leaves the mouse unlocked", async () => {
   const fake = fakeHelper({ pointer: {}, pointerLock: true });
   const events: AgentEventView[] = [];
@@ -4079,6 +4264,32 @@ test("host: calibration lock holds the mouse for the whole calibration and block
   );
   assert.deepEqual(fake.lockEvents(), ["lock", "unlock", "lock", "unlock"]);
   assert.equal(host.getState().helper.pointerLocked, false);
+  host.dispose();
+});
+
+test("host: single Esc during calibration unlocks without re-locking later clicks", async () => {
+  const fake = fakeHelper({ pointer: {}, pointerLock: true });
+  const host = new AgentHost({ configPath: testConfigPath(), helper: fake.helper });
+  await host.start();
+  host.updateConfig({ mouse: { smoothMove: false, restoreCursor: false, guardUserDrag: false } });
+  assert.deepEqual(await host.setCalibrationInputLock(true), { ok: true, locked: true });
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+
+  fake.fire({ type: "pointer_unlock", ts: 900 });
+  assert.equal(host.getState().helper.pointerLocked, false);
+  // The calibration session stays active, but its clicks no longer take the lock.
+  const click = await host.calibrateClick({ x: 100, y: 100, windowHandle: "0x1A2B" });
+  assert.equal(click.ok, true);
+  assert.equal(fake.pointerClicks().length, 1);
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+  assert.deepEqual(await host.setCalibrationInputLock(false), { ok: true, locked: false });
+  assert.deepEqual(fake.lockEvents(), ["lock"]);
+
+  // Opening a fresh calibration session locks again, then releases on close.
+  assert.deepEqual(await host.setCalibrationInputLock(true), { ok: true, locked: true });
+  assert.deepEqual(await host.setCalibrationInputLock(false), { ok: true, locked: false });
+  await waitFor(() => fake.unlockCalls() === 1);
+  assert.deepEqual(fake.lockEvents(), ["lock", "lock", "unlock"]);
   host.dispose();
 });
 

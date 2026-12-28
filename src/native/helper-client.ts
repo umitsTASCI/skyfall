@@ -347,6 +347,7 @@ export interface AudioRestoreResult {
 export type HelperEvent =
   | { type: "hello"; version: string; pid: number; dryRun: boolean; hook: boolean }
   | { type: "kill_switch"; ts: number }
+  | { type: "pointer_unlock"; ts: number }
   | { type: "exit"; code: number | null };
 
 export type HelperInput = Record<string, unknown> & { action: string };
@@ -621,7 +622,8 @@ export class NativeHelperClient {
 
   // Helper-side low-level mouse lock: while locked, every physical mouse
   // event is swallowed and only Skyfall's own tagged SendInput mouse events
-  // pass. Esc x2 (kill switch) unlocks and stops the run.
+  // pass. A single Esc emits pointer_unlock and releases the lock; Esc x2
+  // (kill switch) unlocks and stops the run.
   async pointerLock(): Promise<PointerLockResult> {
     return this.request<PointerLockResult>("pointer_lock", undefined, 3000);
   }
@@ -901,6 +903,11 @@ export class NativeHelperClient {
         });
       } else if (record.event === "kill_switch") {
         this.emit({ type: "kill_switch", ts: Number((record as { ts?: unknown }).ts ?? Date.now()) });
+      } else if (record.event === "pointer_unlock") {
+        this.emit({
+          type: "pointer_unlock",
+          ts: Number((record as { ts?: unknown }).ts ?? Date.now()),
+        });
       }
       return;
     }

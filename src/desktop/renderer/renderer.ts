@@ -4604,7 +4604,7 @@ function buildProviderTab(panel: HTMLElement): void {
     ),
     addFormRow(
       lx("Model"),
-      lx("Sağlayıcının beklediği model kimliği; örn. gpt-4o-mini, z-ai/glm-5.3-flash veya qwen2.5vl:7b."),
+      lx("Sağlayıcının beklediği model kimliği; örn. gpt-4o-mini veya qwen2.5vl:7b. Model kimliğini sağlayıcının model listesinden doğrulayın."),
       addModelInput,
     ),
     addFormRow(
