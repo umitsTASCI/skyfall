@@ -19,6 +19,7 @@ import type {
   HostState,
   SkyfallBridge,
 } from "../bridge.ts";
+import { normalizeLanguage, t } from "./i18n.ts";
 
 export interface CalibrationControllerDeps {
   skyfall: SkyfallBridge;
@@ -80,6 +81,7 @@ const DOMAIN_BADGES = [
 ] as const;
 
 const PHASE_TITLES: Record<string, string> = {
+  ai_vision: "AI Görerek Test — Sıfır Ezber (8 Rastgele Görev)",
   spatial: "Faz 1 · Rastgele Uzamsal Kalibrasyon & Hız Profilleri",
   clicks: "Faz 2 · Tüm Fare Tıklama Varyantları",
   drag: "Faz 3 · Basılı Tutma, Sürükleme, Tuval & Kaydırma",
@@ -183,6 +185,7 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
   // Stage containers
   const stages: Record<string, HTMLElement> = {
     idle: el("cal-stage-idle"),
+    ai: el("cal-stage-ai"),
     spatial: el("cal-stage-spatial"),
     clicks: el("cal-stage-clicks"),
     drag: el("cal-stage-drag"),
@@ -195,6 +198,9 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
   };
 
   const idleGrid = el("cal-idle-grid");
+  const aiMeta = el("cal-ai-meta");
+  const aiPrompt = el("cal-ai-prompt");
+  const aiArena = el("cal-ai-arena");
   const calTarget = el("cal-target");
   const hoverRow = el("cal-hover-row");
   const hoverFast = el("cal-hover-fast");
@@ -273,13 +279,23 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
     );
   };
 
+  const activeLang = () => normalizeLanguage(deps.getState()?.config.general.language);
+  const phaseTitle = (id: string): string => {
+    const key = `cal.phase.${id}`;
+    const localized = t(activeLang(), key);
+    return localized === key ? (PHASE_TITLES[id] ?? id) : localized;
+  };
+
   const summaryLabel = (): string => {
+    const lang = activeLang();
     const cal = deps.getState()?.config.mouse.calibration;
     if (!cal || cal.screenWidth <= 0 || cal.screenHeight <= 0) {
-      return "Henüz kalibrasyon yok — varsayılan eşleme kullanılıyor.";
+      return t(lang, "cal.no_calibration");
     }
     const text = `X ×${cal.scaleX.toFixed(3)} (${signedFixed(cal.offsetX, 1)}), Y ×${cal.scaleY.toFixed(3)} (${signedFixed(cal.offsetY, 1)}) · ${cal.screenWidth}×${cal.screenHeight}`;
-    return cal.enabled ? `Kayıtlı düzeltme: ${text}` : `Düzeltme kapalı (kayıtlı: ${text})`;
+    return cal.enabled
+      ? t(lang, "cal.saved_correction", { text })
+      : t(lang, "cal.disabled_correction", { text });
   };
 
   const helperBlocker = (): string | null => {
@@ -318,24 +334,29 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
   };
 
   const renderReportList = (checks: CalibrationCheckResult[]): void => {
+    const lang = activeLang();
     resultBox.replaceChildren();
     if (busy) {
       const passed = checks.filter((c) => c.ok).length;
       const failed = checks.length - passed;
       const head = mk("div", "calibration-result-head");
       head.append(
-        mk("span", "badge badge-info", "TEST SÜRÜYOR"),
+        mk("span", "badge badge-info", t(lang, "cal.badge.running")),
         mk(
           "span",
           "calibration-result-text",
-          `${PHASE_TITLES[activePhase] ?? activePhase} · ${passed} geçti / ${failed} hata`,
+          `${phaseTitle(activePhase)} · ${passed} / ${failed}`,
         ),
       );
       resultBox.append(head);
     } else if (notice) {
       const head = mk("div", "calibration-result-head");
       head.append(
-        mk("span", notice.tone === "ok" ? "badge badge-mint" : "badge badge-danger", notice.tone === "ok" ? "TAMAM" : "HATA"),
+        mk(
+          "span",
+          notice.tone === "ok" ? "badge badge-mint" : "badge badge-danger",
+          t(lang, notice.tone === "ok" ? "cal.badge.ok" : "cal.badge.error"),
+        ),
         mk("span", "calibration-result-text", notice.text),
       );
       resultBox.append(head);
@@ -343,7 +364,11 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       const r = lastReport;
       const head = mk("div", "calibration-result-head");
       head.append(
-        mk("span", r.ok ? "badge badge-mint" : "badge badge-danger", r.ok ? "TÜMÜ GEÇTİ" : "EKSİK VAR"),
+        mk(
+          "span",
+          r.ok ? "badge badge-mint" : "badge badge-danger",
+          t(lang, r.ok ? "cal.badge.all_passed" : "cal.badge.partial"),
+        ),
         mk(
           "span",
           "calibration-result-text",
@@ -432,8 +457,9 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
       infoBox.append(r);
     }
     renderReportList(lastReport && !busy ? lastReport.checks : liveChecks);
+    const lang = normalizeLanguage(deps.getState()?.config.general.language);
     startBtn.disabled = busy;
-    startBtn.textContent = busy ? "Test sürüyor…" : "Tam testi başlat";
+    startBtn.textContent = t(lang, busy ? "cal.running" : "cal.start");
     rerollBtn.disabled = busy;
     modeSelect.disabled = busy;
     resetBtn.disabled = busy || !hasSavedCorrection();
@@ -510,6 +536,499 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
     return { promise, cancel: () => finish(null) };
   };
 
+  const shuffle = <T,>(items: T[], rng: () => number): T[] => {
+    const out = [...items];
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = out[i]!;
+      out[i] = out[j]!;
+      out[j] = tmp;
+    }
+    return out;
+  };
+
+  const randInt = (rng: () => number, min: number, max: number): number =>
+    min + Math.floor(rng() * (max - min + 1));
+
+  const runAiVisionSuite = async (
+    seed: string,
+    rng: () => number,
+    tStart: number,
+  ): Promise<CalibrationSuiteReport> => {
+    activePhase = "ai_vision";
+    showStage("ai");
+    aiMeta.textContent = "AI Görerek Test · Kontrol ediliyor…";
+    aiPrompt.textContent = "Aktif görüntülü AI sağlayıcısı kontrol ediliyor…";
+    aiArena.replaceChildren();
+    setProgress(3, "AI sağlayıcı kontrolü…");
+    render();
+
+    const readiness = await probe({ op: "ai_vision_check" });
+    if (readiness.ready !== true) {
+      const reason =
+        typeof readiness.reason === "string" && readiness.reason.trim()
+          ? readiness.reason
+          : "Görüntülü AI sağlayıcısı hazır değil (API anahtarı, görüntülü model ve ekran karesi paylaşım iznini kontrol edin).";
+      notice = { text: reason, tone: "error" };
+      setProgress(0, "AI hazır değil");
+      showStage("idle");
+      return {
+        ok: false,
+        seed,
+        mode: "ai_vision",
+        total: 0,
+        passed: 0,
+        failed: 1,
+        durationMs: Math.round(performance.now() - tStart),
+        fittedCalibration: null,
+        stats: null,
+        phases: [],
+        checks: [],
+      };
+    }
+
+    const providerLabel = `${String(readiness.providerId ?? "ai")} · ${String(readiness.model ?? "")}`;
+    const runTask = async (
+      task: string,
+      maxTurns: number,
+      maxSteps: number,
+      timeoutMs = 45000,
+    ): Promise<{ status: string; turns: number; executed: number; actions: string[]; error: string }> => {
+      const res = await probe({ op: "ai_vision_task", task, maxTurns, maxSteps, timeoutMs });
+      return {
+        status: String(res.status ?? "unknown"),
+        turns: Number(res.turns ?? 0),
+        executed: Number(res.executed ?? 0),
+        actions: Array.isArray(res.actions) ? res.actions.map(String) : [],
+        error: String(res.error ?? ""),
+      };
+    };
+
+    const ensureArmed = (): void => {
+      if (deps.getState()?.killSwitch.armed === false) {
+        throw new Error("Acil durdurma (Esc ×2) tetiklendi; AI testi durduruldu.");
+      }
+    };
+
+    const totalTasks = 8;
+    const runAiCheck = async (
+      idx: number,
+      id: string,
+      label: string,
+      promptText: string,
+      fn: () => Promise<{ ok: boolean; detail: string; metric?: string }>,
+    ): Promise<void> => {
+      ensureArmed();
+      aiMeta.textContent = `AI Görerek Test (${idx}/${totalTasks}) · ${providerLabel} · Tohum ${seed}`;
+      aiPrompt.textContent = promptText;
+      setProgress(Math.round(((idx - 1) / totalTasks) * 90) + 5, `AI görev ${idx}/${totalTasks}`);
+      render();
+      await sleep(120);
+      await execCheck(id, "ai_vision", label, fn);
+    };
+
+    // 1. Random target click among 6 shuffled code buttons (zero coordinates in prompt).
+    {
+      const prefixes = shuffle(["KOD", "ALFA", "BETA", "GAMA", "DELTA", "OMEGA"], rng);
+      const codes = prefixes.map((p) => `${p}-${randInt(rng, 100, 999)}`);
+      const targetIdx = randInt(rng, 0, codes.length - 1);
+      const targetCode = codes[targetIdx]!;
+      const slots = shuffle(
+        [
+          [18, 28],
+          [50, 28],
+          [82, 28],
+          [18, 72],
+          [50, 72],
+          [82, 72],
+        ] as Array<[number, number]>,
+        rng,
+      );
+      let targetClicked = false;
+      let wrongClicks = 0;
+      aiArena.replaceChildren();
+      codes.forEach((code, i) => {
+        const [bx, by] = slots[i]!;
+        const btn = mk("button", "cal-ai-btn", code);
+        btn.type = "button";
+        btn.style.setProperty("--ai-x", `${bx + randInt(rng, -4, 4)}%`);
+        btn.style.setProperty("--ai-y", `${by + randInt(rng, -6, 6)}%`);
+        btn.addEventListener("click", () => {
+          if (i === targetIdx) {
+            targetClicked = true;
+            btn.classList.add("cal-ai-btn-hit");
+          } else {
+            wrongClicks++;
+            btn.classList.add("cal-ai-btn-wrong");
+          }
+        });
+        aiArena.append(btn);
+      });
+      const task = `Ekrandaki test alanında sadece "${targetCode}" yazılı düğmeye tek sol tıkla. Başka hiçbir düğmeye tıklama, sonra done çağır.`;
+      await runAiCheck(1, "ai.random_target_click", "Rastgele hedef düğmeyi görerek bulma ve tıklama", task, async () => {
+        const r = await runTask(task, 4, 6);
+        const ok = targetClicked && wrongClicks === 0;
+        return {
+          ok,
+          detail: `hedef=${targetCode}, tıklandı=${targetClicked}, yanlış=${wrongClicks}, durum=${r.status}`,
+          metric: `${r.turns} tur · ${r.executed} adım`,
+        };
+      });
+    }
+
+    // 2. Random double-click and right-click on shuffled labeled cards.
+    {
+      const cA = randInt(rng, 10, 99);
+      const cB = randInt(rng, 10, 99);
+      const cC = randInt(rng, 10, 99);
+      const cD = randInt(rng, 10, 99);
+      const cards = shuffle(
+        [
+          { key: "dbl", label: `ÇİFT-${cA}` },
+          { key: "rgt", label: `SAĞ-${cB}` },
+          { key: "d1", label: `BEKLE-${cC}` },
+          { key: "d2", label: `BOŞ-${cD}` },
+        ],
+        rng,
+      );
+      const dblLabel = cards.find((c) => c.key === "dbl")!.label;
+      const rgtLabel = cards.find((c) => c.key === "rgt")!.label;
+      const pos: Array<[number, number]> = [
+        [26, 30],
+        [74, 30],
+        [26, 72],
+        [74, 72],
+      ];
+      let gotDbl = false;
+      let gotRight = false;
+      let wrongEvent = 0;
+      aiArena.replaceChildren();
+      cards.forEach((card, i) => {
+        const [cx, cy] = pos[i]!;
+        const elCard = mk("div", "cal-ai-card", card.label);
+        elCard.style.setProperty("--ai-x", `${cx + randInt(rng, -5, 5)}%`);
+        elCard.style.setProperty("--ai-y", `${cy + randInt(rng, -6, 6)}%`);
+        elCard.addEventListener("dblclick", () => {
+          if (card.key === "dbl") {
+            gotDbl = true;
+            elCard.classList.add("cal-ai-card-hit");
+          } else {
+            wrongEvent++;
+          }
+        });
+        elCard.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          if (card.key === "rgt") {
+            gotRight = true;
+            elCard.classList.add("cal-ai-card-hit");
+          } else {
+            wrongEvent++;
+          }
+        });
+        aiArena.append(elCard);
+      });
+      const task = `Ekrandaki test alanında "${dblLabel}" kartına çift tıkla (double_click) ve "${rgtLabel}" kartına sağ tıkla (right_click). Diğer kartlara dokunma, sonra done çağır.`;
+      await runAiCheck(2, "ai.random_double_right", "Rastgele çift tıklama ve sağ tıklama", task, async () => {
+        const r = await runTask(task, 5, 8);
+        const ok = gotDbl && gotRight && wrongEvent === 0;
+        return {
+          ok,
+          detail: `çift=${gotDbl}, sağ=${gotRight}, yanlış=${wrongEvent}, durum=${r.status}`,
+          metric: `${r.turns} tur · ${r.executed} adım`,
+        };
+      });
+    }
+
+    // 3. Precision vertical scroll in a 24-row list.
+    {
+      const targetIdx = randInt(rng, 5, 14);
+      const code = randInt(rng, 100, 999);
+      const targetLabel = `HEDEF-${code}`;
+      let scrolled = false;
+      let targetClicked = false;
+      let wrongClicks = 0;
+      const list = mk("div", "cal-ai-vscroll");
+      list.id = "cal-ai-vscroll";
+      list.addEventListener("scroll", () => {
+        if (list.scrollTop > 12) scrolled = true;
+      });
+      for (let i = 1; i <= 24; i++) {
+        const isTarget = i === targetIdx;
+        const label = isTarget ? targetLabel : `Satır ${i} · Kayıt ${randInt(rng, 10, 99)}`;
+        const row = mk("button", isTarget ? "cal-ai-vrow cal-ai-vrow-target" : "cal-ai-vrow", label);
+        row.type = "button";
+        row.addEventListener("click", () => {
+          if (isTarget) {
+            targetClicked = true;
+            row.classList.add("cal-ai-vrow-hit");
+          } else {
+            wrongClicks++;
+          }
+        });
+        list.append(row);
+      }
+      aiArena.replaceChildren(list);
+      const task = `Dikey kaydırılabilir listenin içine fareyi getirip hassas biçimde (unit='pixels' veya 'lines') aşağı kaydırarak "${targetLabel}" satırını bul ve üzerine tıkla. Başka satıra tıklama, sonra done çağır.`;
+      await runAiCheck(3, "ai.precision_scroll_vertical", "Hassas dikey kaydırma ile gizli satırı bulma", task, async () => {
+        const r = await runTask(task, 7, 14, 60000);
+        const ok = scrolled && targetClicked && wrongClicks === 0;
+        return {
+          ok,
+          detail: `satır=${targetIdx}, kaydı=${scrolled} (${Math.round(list.scrollTop)}px), tıklandı=${targetClicked}, yanlış=${wrongClicks}`,
+          metric: `${r.turns} tur · ${r.executed} adım`,
+        };
+      });
+    }
+
+    // 4. Precision horizontal scroll in an 18-tile strip.
+    {
+      const targetCol = randInt(rng, 4, 11);
+      const code = randInt(rng, 100, 999);
+      const targetLabel = `YAN-${code}`;
+      let scrolled = false;
+      let targetClicked = false;
+      let wrongClicks = 0;
+      const strip = mk("div", "cal-ai-hscroll");
+      strip.id = "cal-ai-hscroll";
+      strip.addEventListener("scroll", () => {
+        if (strip.scrollLeft > 12) scrolled = true;
+      });
+      for (let i = 1; i <= 18; i++) {
+        const isTarget = i === targetCol;
+        const label = isTarget ? targetLabel : `Sütun ${i}`;
+        const tile = mk("button", isTarget ? "cal-ai-htile cal-ai-htile-target" : "cal-ai-htile", label);
+        tile.type = "button";
+        tile.addEventListener("click", () => {
+          if (isTarget) {
+            targetClicked = true;
+            tile.classList.add("cal-ai-htile-hit");
+          } else {
+            wrongClicks++;
+          }
+        });
+        strip.append(tile);
+      }
+      aiArena.replaceChildren(strip);
+      const task = `Yatay kaydırılabilir kutu şeridinin içine fareyi getirip hassas biçimde (direction='right', unit='pixels' veya 'lines') sağa kaydırarak "${targetLabel}" kutusunu bul ve üzerine tıkla. Sonra done çağır.`;
+      await runAiCheck(4, "ai.precision_scroll_horizontal", "Hassas yatay kaydırma ile gizli kutuyu bulma", task, async () => {
+        const r = await runTask(task, 7, 14, 60000);
+        const ok = scrolled && targetClicked && wrongClicks === 0;
+        return {
+          ok,
+          detail: `sütun=${targetCol}, kaydı=${scrolled} (${Math.round(strip.scrollLeft)}px), tıklandı=${targetClicked}, yanlış=${wrongClicks}`,
+          metric: `${r.turns} tur · ${r.executed} adım`,
+        };
+      });
+    }
+
+    // 5. Random visual slider drag.
+    {
+      const startHigh = rng() > 0.5;
+      const startVal = startHigh ? randInt(rng, 78, 92) : randInt(rng, 8, 22);
+      const targetVal = startHigh ? randInt(rng, 18, 42) : randInt(rng, 58, 86);
+      const wrap = mk("div", "cal-ai-slider-wrap");
+      const valBadge = mk("div", "cal-ai-slider-val", `%${startVal}`);
+      const range = mk("input", "cal-slider");
+      range.type = "range";
+      range.min = "0";
+      range.max = "100";
+      range.value = String(startVal);
+      range.setAttribute("aria-label", "AI Hedef Kaydırıcı");
+      range.addEventListener("input", () => {
+        valBadge.textContent = `%${range.value}`;
+      });
+      const ticks = mk("div", "cal-ai-slider-ticks");
+      for (const tk of ["0", "25", "50", "75", "100"]) ticks.append(mk("span", "", tk));
+      wrap.append(valBadge, range, ticks);
+      aiArena.replaceChildren(wrap);
+      const task = `Ekrandaki kaydırıcıyı (slider) sürükleyerek yaklaşık %${targetVal} değerine (±10 tolerans) getir. Sonra done çağır.`;
+      await runAiCheck(5, "ai.random_slider", "Rastgele slider değerine sürükleme", task, async () => {
+        const r = await runTask(task, 5, 10);
+        const actual = Number(range.value);
+        const ok = Math.abs(actual - targetVal) <= 10;
+        return {
+          ok,
+          detail: `başlangıç=%${startVal}, hedef=%${targetVal}, gerçek=%${actual}`,
+          metric: `${actual}/${targetVal} · ${r.turns} tur`,
+        };
+      });
+    }
+
+    // 6. Random drag & drop into one of 3 shuffled zones.
+    {
+      const code = randInt(rng, 100, 999);
+      const cardLabel = `KART-${code}`;
+      const zones = shuffle(["KUTU-A", "KUTU-B", "KUTU-C"], rng);
+      const targetZone = zones[randInt(rng, 0, zones.length - 1)]!;
+      const wrap = mk("div", "cal-ai-dnd-wrap");
+      const src = mk("div", "cal-ai-dnd-src", cardLabel);
+      const dropRow = mk("div", "cal-ai-drop-row");
+      let droppedTarget = false;
+      let droppedWrong = false;
+      let dragging = false;
+      const zoneEls: Array<{ name: string; el: HTMLElement }> = [];
+      for (const z of zones) {
+        const dz = mk("div", "cal-ai-drop-zone", z);
+        dropRow.append(dz);
+        zoneEls.push({ name: z, el: dz });
+      }
+      const onStart = () => {
+        dragging = true;
+      };
+      const onEnd = (e: PointerEvent) => {
+        if (!dragging) return;
+        dragging = false;
+        for (const z of zoneEls) {
+          const rect = z.el.getBoundingClientRect();
+          if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+            if (z.name === targetZone) {
+              droppedTarget = true;
+              z.el.textContent = `${z.name} ✓`;
+              z.el.classList.add("cal-ai-drop-ok");
+            } else {
+              droppedWrong = true;
+              z.el.classList.add("cal-ai-drop-wrong");
+            }
+          }
+        }
+      };
+      src.addEventListener("pointerdown", onStart);
+      window.addEventListener("pointerup", onEnd);
+      wrap.append(src, dropRow);
+      aiArena.replaceChildren(wrap);
+      const task = `"${cardLabel}" kartını fareyle basılı tutup "${targetZone}" kutusunun içine sürükle ve bırak. Başka kutuya bırakma, sonra done çağır.`;
+      try {
+        await runAiCheck(6, "ai.random_drag_drop", "Rastgele sürükle-bırak (3 hedef kutu)", task, async () => {
+          const r = await runTask(task, 5, 8);
+          const ok = droppedTarget && !droppedWrong;
+          return {
+            ok,
+            detail: `hedef=${targetZone}, bırakıldı=${droppedTarget}, yanlış=${droppedWrong}, durum=${r.status}`,
+            metric: `${r.turns} tur · ${r.executed} adım`,
+          };
+        });
+      } finally {
+        src.removeEventListener("pointerdown", onStart);
+        window.removeEventListener("pointerup", onEnd);
+      }
+    }
+
+    // 7. Random Turkish clear + type + submit form.
+    {
+      const labels = shuffle(["Ad", "Şehir", "Not"], rng);
+      const targetLabel = labels[randInt(rng, 0, labels.length - 1)]!;
+      const token = `GÜNEŞ-${randInt(rng, 100, 999)}`;
+      const submitLabel = `ONAYLA-${randInt(rng, 10, 99)}`;
+      const grid = mk("div", "cal-ai-form-grid");
+      const inputs = new Map<string, HTMLInputElement>();
+      for (const lbl of labels) {
+        const row = mk("div", "cal-ai-form-field");
+        const lEl = mk("label", "cal-ai-form-label", lbl);
+        const inp = mk("input", "cal-input");
+        inp.type = "text";
+        inp.value = lbl === targetLabel ? "ESKİ-METİN" : "";
+        inp.setAttribute("aria-label", lbl);
+        row.append(lEl, inp);
+        grid.append(row);
+        inputs.set(lbl, inp);
+      }
+      let submitted = false;
+      const submitRow = mk("div", "cal-ai-submit-row");
+      const submitBtn = mk("button", "btn btn-primary btn-sm", submitLabel);
+      submitBtn.type = "button";
+      submitBtn.addEventListener("click", () => {
+        submitted = true;
+      });
+      submitRow.append(submitBtn);
+      grid.append(submitRow);
+      aiArena.replaceChildren(grid);
+      const task = `"${targetLabel}" alanındaki eski metni temizle, tam olarak "${token}" yaz, diğer alanları boş bırak ve "${submitLabel}" düğmesine tıkla. Sonra done çağır.`;
+      await runAiCheck(7, "ai.random_type_form", "Rastgele formu temizle, Türkçe yaz ve gönder", task, async () => {
+        const r = await runTask(task, 5, 10);
+        const targetVal = inputs.get(targetLabel)?.value.trim() ?? "";
+        const othersClean = [...inputs.entries()].every(([k, v]) => k === targetLabel || v.value.trim() === "");
+        const ok = submitted && targetVal === token && othersClean;
+        return {
+          ok,
+          detail: `beklenen="${token}", gelen="${targetVal}", diğerleriBoş=${othersClean}, gönderildi=${submitted}`,
+          metric: `${r.turns} tur · ${r.executed} adım`,
+        };
+      });
+    }
+
+    // 8. Random checkbox toggle + dropdown selection.
+    {
+      const chkNames = shuffle(["Bildirim", "Otomatik", "Sesli Mod"], rng);
+      const targetChk = chkNames[randInt(rng, 0, chkNames.length - 1)]!;
+      const options = shuffle(["Kırmızı", "Mavi", "Yeşil", "Turuncu"], rng);
+      const targetOpt = options[randInt(rng, 0, options.length - 1)]!;
+      const grid = mk("div", "cal-ai-toggle-grid");
+      const checks = new Map<string, HTMLInputElement>();
+      for (const name of chkNames) {
+        const row = mk("label", "cal-ai-check-row");
+        const box = mk("input");
+        box.type = "checkbox";
+        box.setAttribute("aria-label", name);
+        row.append(box, mk("span", "", name));
+        grid.append(row);
+        checks.set(name, box);
+      }
+      const sel = mk("select", "cal-select");
+      sel.setAttribute("aria-label", "Renk seçimi");
+      const blank = mk("option", "", "Seçiniz…");
+      blank.value = "";
+      sel.append(blank);
+      for (const o of options) {
+        const opt = mk("option", "", o);
+        opt.value = o;
+        sel.append(opt);
+      }
+      sel.value = "";
+      grid.append(sel);
+      aiArena.replaceChildren(grid);
+      const task = `Sadece "${targetChk}" onay kutusunu işaretle (diğerlerini işaretleme) ve açılır listeden "${targetOpt}" seçeneğini seç. Sonra done çağır.`;
+      await runAiCheck(8, "ai.random_toggle_select", "Rastgele onay kutusu ve açılır liste seçimi", task, async () => {
+        const r = await runTask(task, 5, 10);
+        const chkOk = [...checks.entries()].every(([k, box]) => (k === targetChk ? box.checked : !box.checked));
+        const selOk = sel.value === targetOpt;
+        return {
+          ok: chkOk && selOk,
+          detail: `onay=${targetChk} (ok=${chkOk}), liste="${sel.value}" (hedef="${targetOpt}")`,
+          metric: `${r.turns} tur · ${r.executed} adım`,
+        };
+      });
+    }
+
+    const total = liveChecks.length;
+    const passed = liveChecks.filter((c) => c.ok).length;
+    const failed = total - passed;
+    const report: CalibrationSuiteReport = {
+      ok: failed === 0 && total > 0,
+      seed,
+      mode: "ai_vision",
+      total,
+      passed,
+      failed,
+      durationMs: Math.round(performance.now() - tStart),
+      fittedCalibration: null,
+      stats: null,
+      phases: [
+        {
+          id: "ai_vision",
+          title: PHASE_TITLES.ai_vision!,
+          passed,
+          failed,
+          total,
+        },
+      ],
+      checks: [...liveChecks],
+    };
+    lastReport = report;
+    setProgress(100, failed === 0 ? `AI Test Geçti · ${passed}/${total}` : `AI Test · ${failed} hata`);
+    showStage("idle");
+    return report;
+  };
+
   const placeSpatialTarget = (x: number, y: number, sizePx: number): void => {
     calTarget.style.setProperty("--cal-x", `${x.toFixed(1)}px`);
     calTarget.style.setProperty("--cal-y", `${y.toFixed(1)}px`);
@@ -582,6 +1101,10 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
 
       // Make sure Chromium UIA accessibility tree is active before any password/UIA checks.
       await probe({ op: "enable_accessibility" }).catch(() => {});
+
+      if (mode === "ai_vision") {
+        return await runAiVisionSuite(seed, rng, tStart);
+      }
 
       // ---------- FAZ 1: Rastgele Uzamsal Kalibrasyon & İnsanlaştırılmış Profiller ----------
       if (want("spatial")) {
@@ -1205,6 +1728,38 @@ export function createCalibrationController(deps: CalibrationControllerDeps): Ca
           await sleep(100);
           const leftLeft = scrollH.scrollLeft;
           return { ok: rightLeft > 20 && leftLeft < rightLeft, detail: `sağ=${Math.round(rightLeft)} → sol=${Math.round(leftLeft)}` };
+        });
+
+        await execCheck("scroll.vertical_micro", "drag", "Hassas dikey mikro kaydırma (40px)", async () => {
+          scrollV.scrollTop = 0;
+          const pt = rectFraction(scrollV);
+          await probe({ op: "pointer_scroll", ...pt, direction: "down", amount: 40, unit: "pixels" });
+          await sleep(120);
+          const downTop = scrollV.scrollTop;
+          await probe({ op: "pointer_scroll", ...pt, direction: "up", amount: 40, unit: "pixels" });
+          await sleep(120);
+          const upTop = scrollV.scrollTop;
+          return {
+            ok: downTop >= 8 && downTop <= 110 && upTop < downTop,
+            detail: `40px aşağı=${Math.round(downTop)}px → 40px yukarı=${Math.round(upTop)}px`,
+            metric: `${Math.round(downTop)}px`,
+          };
+        });
+
+        await execCheck("scroll.horizontal_micro", "drag", "Hassas yatay mikro kaydırma (40px)", async () => {
+          scrollH.scrollLeft = 0;
+          const pt = rectFraction(scrollH);
+          await probe({ op: "pointer_scroll", ...pt, direction: "right", amount: 40, unit: "pixels" });
+          await sleep(120);
+          const rightLeft = scrollH.scrollLeft;
+          await probe({ op: "pointer_scroll", ...pt, direction: "left", amount: 40, unit: "pixels" });
+          await sleep(120);
+          const leftLeft = scrollH.scrollLeft;
+          return {
+            ok: rightLeft >= 8 && rightLeft <= 110 && leftLeft < rightLeft,
+            detail: `40px sağ=${Math.round(rightLeft)}px → 40px sol=${Math.round(leftLeft)}px`,
+            metric: `${Math.round(rightLeft)}px`,
+          };
         });
       }
 

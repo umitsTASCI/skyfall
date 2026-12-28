@@ -8,6 +8,7 @@ import {
   applyPointerCorrection,
   type PointerCorrection,
 } from "./calibration.ts";
+import type { ScrollUnit } from "../protocol/actions.ts";
 
 // Skyfall Pointer: a TS orchestration layer over the helper's physical-pixel
 // pointer primitives. It borrows the real OS pointer for clicks and restores
@@ -49,6 +50,12 @@ export interface SkyfallPointerOptions {
   guardUserDrag?: boolean;
   takeoverDistancePx?: number;
   wheelRestMs?: number;
+  /** High-resolution sub-notch wheel pulses for exact vertical/horizontal distances. */
+  precisionScroll?: boolean;
+  /** Vertical scroll multiplier (0.2x - 3.0x). */
+  scrollSensitivity?: number;
+  /** Horizontal scroll multiplier (0.2x - 3.0x). */
+  horizontalScrollSensitivity?: number;
   sleep?: (ms: number) => Promise<void>;
   /**
    * True while the helper holds the OS mouse lock. Physical mouse input is
@@ -83,6 +90,11 @@ export interface PointerDragOptions {
   waypoints?: PointerPoint[];
 }
 
+export interface PointerScrollOptions {
+  unit?: ScrollUnit;
+  modifiers?: string[];
+}
+
 export type AnyPointerButton = PointerButtonName | "x1" | "x2";
 
 export interface MoveOptions {
@@ -111,7 +123,32 @@ const DEFAULT_OPTIONS: Required<
   guardUserDrag: true,
   takeoverDistancePx: 200,
   wheelRestMs: 100,
+  precisionScroll: true,
+  scrollSensitivity: 1,
+  horizontalScrollSensitivity: 1,
 };
+
+const SCROLL_UNIT_DELTA: Record<ScrollUnit, number> = {
+  pixels: 1.2,
+  lines: 40,
+  notches: 120,
+  pages: 720,
+};
+
+export function computeScrollDelta(
+  amount: number,
+  unit: ScrollUnit = "notches",
+  sensitivity = 1,
+): number {
+  const clampedAmount = Number.isFinite(amount)
+    ? Math.max(0.1, Math.min(10000, amount))
+    : 1;
+  const clampedSens = Number.isFinite(sensitivity)
+    ? Math.max(0.2, Math.min(3, sensitivity))
+    : 1;
+  const factor = SCROLL_UNIT_DELTA[unit] ?? SCROLL_UNIT_DELTA.notches;
+  return Math.max(10, Math.min(120000, Math.round(clampedAmount * factor * clampedSens)));
+}
 
 const MAX_MOVE_DURATION_MS = 10000;
 
@@ -201,6 +238,12 @@ export class SkyfallPointer {
         Math.min(2000, options.takeoverDistancePx ?? DEFAULT_OPTIONS.takeoverDistancePx),
       ),
       wheelRestMs: Math.max(0, Math.min(2000, options.wheelRestMs ?? DEFAULT_OPTIONS.wheelRestMs)),
+      precisionScroll: options.precisionScroll ?? DEFAULT_OPTIONS.precisionScroll,
+      scrollSensitivity: Math.max(0.2, Math.min(3, options.scrollSensitivity ?? DEFAULT_OPTIONS.scrollSensitivity)),
+      horizontalScrollSensitivity: Math.max(
+        0.2,
+        Math.min(3, options.horizontalScrollSensitivity ?? DEFAULT_OPTIONS.horizontalScrollSensitivity),
+      ),
     };
     this.sleep =
       options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -550,41 +593,54 @@ export class SkyfallPointer {
     direction: "up" | "down" | "left" | "right",
     amount: number,
     at?: PointerPoint,
-  ): Promise<void> {
+    options?: PointerScrollOptions,
+  ): Promise<{ totalDelta: number }> {
     if (at) {
       const origin = this.options.restoreCursor ? await this.state() : null;
       let restore = origin !== null;
       try {
         await this.moveTo(at);
-        await this.wheel(direction, amount);
+        return await this.wheel(direction, amount, options);
       } catch (error) {
         if (error instanceof PointerError && error.code === "user_takeover") restore = false;
         throw error;
       } finally {
         if (restore && origin) await this.restoreOrigin(origin);
       }
-      return;
     }
-    await this.wheel(direction, amount);
+    return await this.wheel(direction, amount, options);
   }
 
-  async wheel(direction: "up" | "down" | "left" | "right", amount: number): Promise<void> {
+  async wheel(
+    direction: "up" | "down" | "left" | "right",
+    amount: number,
+    options?: PointerScrollOptions,
+  ): Promise<{ totalDelta: number }> {
     const count = Math.max(1, Math.min(10000, Math.round(amount)));
-    if (this.nativeSmoothSupported !== false && this.options.humanized) {
+    const horizontal = direction === "left" || direction === "right";
+    const sensitivity = horizontal
+      ? this.options.horizontalScrollSensitivity
+      : this.options.scrollSensitivity;
+    const unit: ScrollUnit = options?.unit ?? "notches";
+    const totalDelta = computeScrollDelta(amount, unit, sensitivity);
+    const modifiers = options?.modifiers?.length ? options.modifiers : undefined;
+    if (this.nativeSmoothSupported !== false && (this.options.precisionScroll || this.options.humanized)) {
       try {
         await this.call(
           "pointer_wheel_smooth",
           {
             direction,
             amount: Math.min(100, count),
-            humanized: true,
-            stepDelayMs: this.options.speedProfile === "slow" ? 42 : this.options.speedProfile === "fast" ? 12 : 22,
+            totalDelta,
+            humanized: this.options.humanized,
+            stepDelayMs: this.options.speedProfile === "slow" ? 36 : this.options.speedProfile === "fast" ? 10 : 18,
+            ...(modifiers ? { modifiers } : {}),
           },
-          5000,
+          Math.max(5000, Math.min(15000, totalDelta * 2)),
         );
         this.nativeSmoothSupported = true;
         if (this.options.wheelRestMs > 0) await this.sleep(this.stretched(this.options.wheelRestMs));
-        return;
+        return { totalDelta };
       } catch (error) {
         const code = (error as { code?: unknown })?.code;
         if (code === "unknown_command" || code === "invalid_action" || code === "pointer_unavailable") {
@@ -594,8 +650,19 @@ export class SkyfallPointer {
         }
       }
     }
-    await this.call("pointer_wheel", { direction, amount: count }, 3000);
+    const customScroll = options?.unit !== undefined || !Number.isInteger(amount) || sensitivity !== 1;
+    await this.call(
+      "pointer_wheel",
+      {
+        direction,
+        amount: count,
+        ...(customScroll ? { totalDelta } : {}),
+        ...(modifiers ? { modifiers } : {}),
+      },
+      3000,
+    );
     if (this.options.wheelRestMs > 0) await this.sleep(this.stretched(this.options.wheelRestMs));
+    return { totalDelta };
   }
 
   // Speed profile scales durations automatically so users can pick fast/human/slow

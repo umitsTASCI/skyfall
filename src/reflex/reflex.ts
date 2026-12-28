@@ -483,6 +483,65 @@ export function planReflex(task: string, world: WorldState | null): ReflexPlan |
     return sliceFolded(end - group.length, end);
   };
 
+  // Precision / unit scroll:
+  // "biraz aşağı kaydır", "azıcık yukarı kaydır", "hafif sağa kaydır", "scroll down slightly"
+  // "aşağı 40px kaydır", "40 px sağa kaydır", "2 satır aşağı kaydır", "yarım sayfa aşağı kaydır", "scroll right 60px"
+  const tinyTr = /^(?:biraz|azicik|az|hafif|cok\s+az)\s+(yukari|asagi|saga|sola)\s+kaydir$/.exec(folded);
+  const tinyEn = /^scroll\s+(up|down|left|right)\s+(?:slightly|a\s+bit|a\s+little)$/.exec(folded);
+  const tiny = tinyTr ?? tinyEn;
+  if (tiny) {
+    const direction = SCROLL_DIRECTIONS[tiny[1] ?? ""];
+    if (direction) {
+      return {
+        rule: "scroll",
+        actions: [{ action: "scroll", direction, amount: 45, unit: "pixels" }],
+        message: `Yerel refleks · ${direction} hassas kaydırma (45 px)`,
+      };
+    }
+  }
+
+  const unitMatch =
+    /^(yukari|asagi|saga|sola)\s+(\d+(?:\.\d+)?)\s*(px|pixel|pixels|satir|line|lines|sayfa|page|pages)\s+kaydir$/.exec(folded) ??
+    /^(\d+(?:\.\d+)?)\s*(px|pixel|pixels|satir|line|lines|sayfa|page|pages)\s+(yukari|asagi|saga|sola)\s+kaydir$/.exec(folded) ??
+    /^scroll\s+(up|down|left|right)\s+(\d+(?:\.\d+)?)\s*(px|pixel|pixels|line|lines|page|pages)$/.exec(folded);
+  if (unitMatch) {
+    const firstIsNum = /^\d/.test(unitMatch[1] ?? "");
+    const dirKey = firstIsNum ? unitMatch[3] : unitMatch[1];
+    const numStr = firstIsNum ? unitMatch[1] : unitMatch[2];
+    const unitRaw = (firstIsNum ? unitMatch[2] : unitMatch[3]) ?? "";
+    const direction = SCROLL_DIRECTIONS[dirKey ?? ""];
+    const rawNum = Number(numStr);
+    const unit =
+      unitRaw.startsWith("px") || unitRaw.startsWith("pixel")
+        ? "pixels"
+        : unitRaw.startsWith("satir") || unitRaw.startsWith("line")
+          ? "lines"
+          : "pages";
+    if (direction && Number.isFinite(rawNum) && rawNum >= 0.1) {
+      const amount = Math.min(unit === "pixels" ? 10000 : 100, rawNum);
+      return {
+        rule: "scroll",
+        actions: [{ action: "scroll", direction, amount, unit }],
+        message: `Yerel refleks · ${direction} kaydırma (${amount} ${unit})`,
+      };
+    }
+  }
+
+  const halfPage =
+    /^yarim\s+sayfa\s+(yukari|asagi|saga|sola)\s+kaydir$/.exec(folded) ??
+    /^(yukari|asagi|saga|sola)\s+yarim\s+sayfa\s+kaydir$/.exec(folded) ??
+    /^scroll\s+(up|down|left|right)\s+half\s+page$/.exec(folded);
+  if (halfPage) {
+    const direction = SCROLL_DIRECTIONS[halfPage[1] ?? ""];
+    if (direction) {
+      return {
+        rule: "scroll",
+        actions: [{ action: "scroll", direction, amount: 0.5, unit: "pages" }],
+        message: `Yerel refleks · ${direction} yarım sayfa kaydırma`,
+      };
+    }
+  }
+
   // Scroll: "aşağı kaydır 3", "kaydır aşağı", "scroll down 3"
   let match = /^(yukari|asagi|saga|sola)\s+kaydir(?:\s+(\d{1,3}))?$/.exec(folded);
   if (!match) match = /^kaydir\s+(yukari|asagi|saga|sola)(?:\s+(\d{1,3}))?$/.exec(folded);

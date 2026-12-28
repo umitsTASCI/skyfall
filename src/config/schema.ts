@@ -1,6 +1,8 @@
 import { ACTION_KINDS, type ActionKind } from "../protocol/actions.ts";
 import type { SafetyDecision } from "../core/safety.ts";
 
+export const SUPPORTED_LANGUAGES = ["tr", "en", "de", "es", "fr", "ru"] as const;
+export type AppLanguage = (typeof SUPPORTED_LANGUAGES)[number];
 export const AGENT_MODES = ["dry_run", "guide", "background", "drive", "live"] as const;
 export type AgentMode = (typeof AGENT_MODES)[number];
 export const CONFIG_LEVELS = ["basic", "advanced", "expert"] as const;
@@ -24,7 +26,7 @@ export interface ProviderProfile {
 export interface SkyfallConfig {
   version: 1;
   general: {
-    language: "tr" | "en";
+    language: AppLanguage;
     theme: "dark" | "light" | "system";
     configLevel: ConfigLevel;
     startOnLogin: boolean;
@@ -132,6 +134,9 @@ export interface SkyfallConfig {
     guardUserDrag: boolean;
     takeoverDistancePx: number;
     wheelRestMs: number;
+    precisionScroll: boolean;
+    scrollSensitivity: number;
+    horizontalScrollSensitivity: number;
   };
   memory: {
     enabled: boolean;
@@ -430,6 +435,9 @@ export function createDefaultConfig(): SkyfallConfig {
       guardUserDrag: true,
       takeoverDistancePx: 200,
       wheelRestMs: 100,
+      precisionScroll: true,
+      scrollSensitivity: 1,
+      horizontalScrollSensitivity: 1,
     },
     memory: {
       enabled: true,
@@ -549,7 +557,7 @@ const providerProfileSpec = obj({
 const CONFIG_SPEC = obj({
   version: num(1, 1, true),
   general: obj({
-    language: str(["tr", "en"]),
+    language: str(SUPPORTED_LANGUAGES),
     theme: str(["dark", "light", "system"]),
     configLevel: str(CONFIG_LEVELS),
     startOnLogin: bool(),
@@ -642,6 +650,9 @@ const CONFIG_SPEC = obj({
     guardUserDrag: bool(),
     takeoverDistancePx: num(20, 2000, true),
     wheelRestMs: num(0, 2000, true),
+    precisionScroll: bool(),
+    scrollSensitivity: num(0.2, 3),
+    horizontalScrollSensitivity: num(0.2, 3),
   }),
   memory: obj({
     enabled: bool(),

@@ -154,6 +154,15 @@ function actionSignature(action: Action, target: Point | null): string {
     "target" in action && typeof action.target === "object" && action.target !== null && "id" in action.target
       ? String(action.target.id)
       : "";
+  if (action.action === "scroll") {
+    return `scroll:${action.direction}:${p}`;
+  }
+  if (action.action === "press") {
+    return `press:${action.key.toLowerCase()}`;
+  }
+  if (action.action === "hotkey") {
+    return `hotkey:${action.keys.map((k) => k.toLowerCase()).join("+")}`;
+  }
   return `${action.action}:${p}:${id}`;
 }
 
@@ -345,6 +354,7 @@ export class AgentSession {
     let lastSig = "";
     let lastHash = "";
     let repeatedCount = 0;
+    let lastTurnScroll: { direction: string; preHash: string } | null = null;
     let turns = 0;
 
     for (let turn = 1; turn <= maxTurns; turn++) {
@@ -372,12 +382,16 @@ export class AgentSession {
           ...(attachFrames && frame ? { images: [frame] } : {}),
         });
       } else {
-        const note = activeZoom
+        let note = activeZoom
           ? `Close-up of region (${activeZoom.x},${activeZoom.y},${activeZoom.w},${activeZoom.h}). Coordinates 0-1000 now map inside THIS close-up image. Send ONE action inside it, or call look to return to full screen.`
           : `Updated screen state (turn ${turn}):\n${buildWorldSummaryText(
               world,
               screenshotRejected ? { screenshotUnavailable: true } : null,
             )}`;
+        if (lastTurnScroll && world?.frameHash && world.frameHash === lastTurnScroll.preHash) {
+          note += `\nNOTE: Previous scroll (${lastTurnScroll.direction}) produced no visible screen change — you likely reached the scroll boundary or 'at' was outside the scrollable container. Try moving 'at' inside the scrollable pane, scrolling the opposite direction, or using a different route.`;
+        }
+        lastTurnScroll = null;
         messages.push({
           role: "user",
           content: note,
@@ -492,6 +506,11 @@ export class AgentSession {
                 repeatedCount = 0;
                 lastSig = sig;
                 lastHash = hash;
+              }
+              if (lastRec.executed && lastRec.action.action === "scroll") {
+                lastTurnScroll = { direction: lastRec.action.direction, preHash: hash };
+              } else if (lastRec.executed) {
+                lastTurnScroll = null;
               }
             }
             if (stepResult.kind === "zoom") {

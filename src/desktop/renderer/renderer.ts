@@ -13,6 +13,15 @@ import { VoiceAudioEngine, type VoiceAudioSettings } from "./audio.ts";
 import { LivePcmPlayer } from "./playback.ts";
 import { installCursorLayer } from "./cursor-layer.ts";
 import { createCalibrationController } from "./calibration-ui.ts";
+import {
+  LANGUAGE_NAMES,
+  SUPPORTED_LANGUAGES,
+  applyDomTranslations,
+  normalizeLanguage,
+  t,
+  trPhrase,
+  type AppLanguage,
+} from "./i18n.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -321,6 +330,11 @@ let geminiKeyNotice: { text: string; tone: "ok" | "error" } | null = null;
 let geminiKeyBusy = false;
 let authorityNotice: { text: string; tone: "ok" | "error" } | null = null;
 let authoritySignatureCache = "";
+let appliedLang: AppLanguage | null = null;
+
+function activeLang(): AppLanguage {
+  return normalizeLanguage(state?.config.general.language);
+}
 
 const ONBOARDING_STEPS = [
   {
@@ -792,17 +806,18 @@ function renderTitlebar(): void {
   }`;
 
   const helper: HelperSummary = state.helper;
+  const lang = activeLang();
   if (helper.running) {
-    helperPill.textContent = helper.dryRun ? "HELPER · DRY" : "HELPER · AKTİF";
+    helperPill.textContent = t(lang, helper.dryRun ? "helper.dry" : "helper.active");
     helperPill.className = `pill ${helper.dryRun ? "pill-amber" : "pill-mint"}`;
-    helperPill.title = `PID ${helper.pid ?? "?"} · hook ${helper.hookActive ? "açık" : "kapalı"} · v${helper.version ?? "?"}`;
+    helperPill.title = `PID ${helper.pid ?? "?"} · hook ${helper.hookActive ? "on" : "off"} · v${helper.version ?? "?"}`;
   } else {
-    helperPill.textContent = "HELPER KAPALI";
+    helperPill.textContent = t(lang, "helper.off");
     helperPill.className = "pill pill-danger";
-    helperPill.title = helper.lastError ?? "Yardımcı çalışmıyor.";
+    helperPill.title = helper.lastError ?? "";
   }
 
-  const closeLabel = state.config.general.showTray ? "Tepsiye gizle" : "Kapat";
+  const closeLabel = t(lang, state.config.general.showTray ? "win.close_tray" : "win.close");
   if (closeButton.title !== closeLabel) {
     closeButton.title = closeLabel;
     closeButton.setAttribute("aria-label", closeLabel);
@@ -810,7 +825,7 @@ function renderTitlebar(): void {
 
   const panelOn = state.config.general.floatingPanel === true;
   panelButton.setAttribute("aria-pressed", String(panelOn));
-  const panelLabel = panelOn ? "Yüzen panel: açık" : "Yüzen panel: kapalı";
+  const panelLabel = t(lang, panelOn ? "win.panel_on" : "win.panel_off");
   if (panelButton.title !== panelLabel) {
     panelButton.title = panelLabel;
     panelButton.setAttribute("aria-label", panelLabel);
@@ -819,26 +834,28 @@ function renderTitlebar(): void {
 
 function renderModes(): void {
   if (!state) return;
+  const lang = activeLang();
   modeRail.replaceChildren();
   for (const mode of MODES) {
     const info = MODE_INFO[mode];
+    const desc = t(lang, `mode.${mode}.desc`);
     const btn = h("button", "mode-btn");
     btn.type = "button";
     btn.dataset.mode = mode;
     const active = state.config.agent.mode === mode;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-pressed", String(active));
-    btn.title = info.desc;
-    btn.append(h("span", "mode-name", info.label), h("span", "mode-desc", info.desc));
+    btn.title = desc;
+    btn.append(h("span", "mode-name", info.label), h("span", "mode-desc", desc));
     btn.addEventListener("click", () => requestMode(mode));
     modeRail.append(btn);
   }
   const modeInfo = MODE_INFO[state.config.agent.mode];
-  modeDesc.textContent = `${modeInfo.label} · ${modeInfo.desc}`;
+  modeDesc.textContent = `${modeInfo.label} · ${t(lang, `mode.${state.config.agent.mode}.desc`)}`;
   composerModeNote.textContent = `${modeInfo.label.toUpperCase()} · ${
     currentRunDry || state.config.agent.mode === "dry_run" || state.config.agent.mode === "guide"
-      ? "GİRDİ ENJEKTE EDİLMEZ"
-      : "GİRDİ ETKİN"
+      ? t(lang, "mode.input_disabled")
+      : t(lang, "mode.input_enabled")
   }`;
 }
 
@@ -847,11 +864,15 @@ function openConfirm(
   text: string,
   okLabel: string,
   action?: () => void,
+  opts?: { danger?: boolean; cancelLabel?: string },
 ): void {
   pendingConfirmAction = action ?? null;
   confirmTitle.textContent = title;
   confirmText.textContent = text;
   confirmOk.textContent = okLabel;
+  confirmOk.classList.toggle("btn-danger", opts?.danger === true);
+  confirmOk.classList.toggle("btn-primary", opts?.danger !== true);
+  confirmCancel.textContent = opts?.cancelLabel ?? t(activeLang(), "confirm.cancel");
   confirmModal.hidden = false;
   confirmCancel.focus();
 }
@@ -859,9 +880,14 @@ function openConfirm(
 function requestMode(mode: AgentMode): void {
   if (!state || mode === state.config.agent.mode) return;
   const info = MODE_INFO[mode];
+  const lang = activeLang();
   if (info.confirm) {
     pendingMode = mode;
-    openConfirm(`${info.label} moduna geçilsin mi?`, info.confirm, "Etkinleştir");
+    openConfirm(
+      t(lang, "mode.confirm_title", { mode: info.label }),
+      t(lang, `mode.${mode}.confirm`),
+      t(lang, "mode.enable"),
+    );
     return;
   }
   void savePatch({ agent: { mode } });
@@ -870,7 +896,42 @@ function requestMode(mode: AgentMode): void {
 function closeConfirm(): void {
   pendingMode = null;
   pendingConfirmAction = null;
+  confirmOk.classList.remove("btn-danger");
+  confirmOk.classList.add("btn-primary");
+  confirmCancel.textContent = t(activeLang(), "confirm.cancel");
   confirmModal.hidden = true;
+}
+
+function promptUninstall(): void {
+  const lang = activeLang();
+  openConfirm(
+    t(lang, "uninstall.confirm_title"),
+    t(lang, "uninstall.confirm_body"),
+    t(lang, "uninstall.confirm_yes"),
+    () => {
+      void (async () => {
+        try {
+          const res = await skyfall.uninstallApp({ confirmed: true });
+          if (!res.ok) {
+            setSaveStatus(
+              res.code === "uac_cancelled"
+                ? t(lang, "uninstall.uac_cancelled")
+                : res.message || t(lang, "uninstall.failed"),
+              "error",
+            );
+            return;
+          }
+          setSaveStatus(t(lang, "uninstall.running"), "ok");
+        } catch (error) {
+          setSaveStatus(
+            error instanceof Error ? error.message : t(lang, "uninstall.failed"),
+            "error",
+          );
+        }
+      })();
+    },
+    { danger: true, cancelLabel: t(lang, "uninstall.confirm_cancel") },
+  );
 }
 
 /* ---------- Composer ---------- */
@@ -1402,6 +1463,12 @@ function applyTheme(): void {
 
 function applyState(next: HostState): void {
   state = next;
+  const lang = activeLang();
+  const langChanged = appliedLang !== lang;
+  if (langChanged) {
+    appliedLang = lang;
+    applyDomTranslations(document, lang);
+  }
   applyTheme();
   busy = next.agent.running;
   liveCaption = next.voice.live.partial ?? "";
@@ -1417,10 +1484,10 @@ function applyState(next: HostState): void {
   }
   configPath.textContent = next.configPath;
   keyStorageNote.textContent = next.vault.persistent
-    ? "API anahtarları DPAPI ile şifrelenmiş yerel kasada tutulur."
+    ? t(lang, "settings.vault_note")
     : "Kasa kullanılamıyor: API anahtarları yalnızca oturum belleğinde tutulur.";
   keyStorageNote.title = next.vault.error ?? "";
-  renderAll();
+  renderAll(langChanged);
   if (
     !next.killSwitch.armed &&
     next.killSwitch.lastTriggeredAt !== undefined &&
@@ -1430,7 +1497,7 @@ function applyState(next: HostState): void {
   }
 }
 
-function renderAll(): void {
+function renderAll(forceLang = false): void {
   renderTitlebar();
   renderModes();
   renderSession();
@@ -1440,10 +1507,10 @@ function renderAll(): void {
   renderComposer();
   renderRail();
   renderKillBanner();
-  renderSettingsTab(false);
+  renderSettingsTab(forceLang);
   calibration.render();
-  renderAuthority();
-  renderOnboarding(false);
+  renderAuthority(forceLang);
+  renderOnboarding(forceLang);
   renderPaletteIfVisible();
 }
 
@@ -1746,10 +1813,11 @@ function fToggle(
   path: string,
   opts: { help?: string; locked?: boolean; level?: ConfigLevel } = {},
 ): FieldDef {
+  const lang = activeLang();
   return {
-    label,
+    label: trPhrase(lang, label),
     type: "toggle",
-    ...(opts.help ? { help: opts.help } : {}),
+    ...(opts.help ? { help: trPhrase(lang, opts.help) } : {}),
     ...(opts.locked ? { locked: true } : {}),
     ...(opts.level ? { level: opts.level } : {}),
     get: () => (state ? readPath(state.config, path) === true : false),
@@ -1769,10 +1837,12 @@ function fNumber(
     level?: ConfigLevel;
   },
 ): FieldDef {
+  const lang = activeLang();
   return {
-    label,
+    label: trPhrase(lang, label),
     type: "number",
     ...opts,
+    ...(opts.help ? { help: trPhrase(lang, opts.help) } : {}),
     get: () => {
       const value = state ? readPath(state.config, path) : undefined;
       return typeof value === "number" ? value : 0;
@@ -1786,10 +1856,12 @@ function fText(
   path: string,
   opts: { help?: string; placeholder?: string; level?: ConfigLevel } = {},
 ): FieldDef {
+  const lang = activeLang();
   return {
-    label,
+    label: trPhrase(lang, label),
     type: "text",
     ...opts,
+    ...(opts.help ? { help: trPhrase(lang, opts.help) } : {}),
     get: () => {
       const value = state ? readPath(state.config, path) : undefined;
       return typeof value === "string" ? value : "";
@@ -1804,11 +1876,13 @@ function fSelect(
   options: SelectOption[],
   opts: { help?: string; level?: ConfigLevel } = {},
 ): FieldDef {
+  const lang = activeLang();
   return {
-    label,
+    label: trPhrase(lang, label),
     type: "select",
-    options,
+    options: options.map((opt) => ({ value: opt.value, label: trPhrase(lang, opt.label) })),
     ...opts,
+    ...(opts.help ? { help: trPhrase(lang, opts.help) } : {}),
     get: () => {
       const value = state ? readPath(state.config, path) : undefined;
       return typeof value === "string" ? value : "";
@@ -1822,10 +1896,12 @@ function fLines(
   path: string,
   opts: { help?: string; placeholder?: string; level?: ConfigLevel } = {},
 ): FieldDef {
+  const lang = activeLang();
   return {
-    label,
+    label: trPhrase(lang, label),
     type: "lines",
     ...opts,
+    ...(opts.help ? { help: trPhrase(lang, opts.help) } : {}),
     get: () => {
       const value = state ? readPath(state.config, path) : undefined;
       return Array.isArray(value) ? value.map(String) : [];
@@ -1835,7 +1911,8 @@ function fLines(
 }
 
 function fInfo(label: string, value: string): FieldDef {
-  return { label, type: "readonly", get: () => value, patch: () => ({}) };
+  const lang = activeLang();
+  return { label: trPhrase(lang, label), type: "readonly", get: () => trPhrase(lang, value), patch: () => ({}) };
 }
 
 function renderFieldDef(def: FieldDef): HTMLElement {
@@ -1856,7 +1933,7 @@ function renderFieldDef(def: FieldDef): HTMLElement {
   labelEl.htmlFor = id;
   if (level !== "basic") {
     const labelRow = h("span", "field-label-row");
-    labelRow.append(labelEl, h("span", "field-level-tag", CONFIG_LEVEL_LABELS[level]));
+    labelRow.append(labelEl, h("span", "field-level-tag", t(activeLang(), `level.${level}`)));
     info.append(labelRow);
   } else {
     info.append(labelEl);
@@ -1951,12 +2028,12 @@ function renderFieldDef(def: FieldDef): HTMLElement {
 
 function addIntro(panel: HTMLElement, text: string, level: ConfigLevel = "basic"): void {
   if (!levelAtLeast(effectiveSettingsLevel(), level)) return;
-  panel.append(h("p", "tab-intro", text));
+  panel.append(h("p", "tab-intro", trPhrase(activeLang(), text)));
 }
 
 function addNote(panel: HTMLElement, text: string, level: ConfigLevel = "basic"): void {
   if (!levelAtLeast(effectiveSettingsLevel(), level)) return;
-  panel.append(h("p", "tab-note", text));
+  panel.append(h("p", "tab-note", trPhrase(activeLang(), text)));
 }
 
 function addGroup(
@@ -1969,9 +2046,10 @@ function addGroup(
   if (opts.level && !levelAtLeast(active, opts.level)) return;
   const visible = fields.filter((field) => levelAtLeast(active, fieldLevel(field)));
   if (visible.length === 0) return;
+  const localizedTitle = trPhrase(activeLang(), title);
   const group = h("section", "settings-group");
-  group.dataset.groupTitle = title;
-  group.append(h("div", "settings-group-title", title));
+  group.dataset.groupTitle = localizedTitle;
+  group.append(h("div", "settings-group-title", localizedTitle));
   for (const field of visible) group.append(renderFieldDef(field));
   panel.append(group);
 }
@@ -2024,7 +2102,7 @@ function openSettings(tab?: string): void {
   settingsBackdrop.hidden = false;
   settingsDrawer.hidden = false;
   configPath.textContent = state?.configPath ?? "";
-  setSaveStatus("Değişiklikler anında kaydedilir.", null);
+  setSaveStatus(t(activeLang(), "settings.save_status"), null);
   syncConfigUxControls();
   renderSettingsTab(true, true);
 }
@@ -2181,9 +2259,12 @@ function authorityEffectiveRule(kind: ActionKind): AuthorityDecision {
 }
 
 function authorityRuleHelp(kind: ActionKind): string {
-  const base = `Varsayılan: ${AUTHORITY_DECISION_LABELS[DEFAULT_RULES[kind]]}`;
-  if (kind === "hotkey") return `${base} · Yıkıcı kısayollar her zaman onay ister; şifre alanında her zaman engellenir.`;
-  if (kind === "window") return `${base} · Pencere kapatma her zaman onay ister.`;
+  const lang = activeLang();
+  const base = `${t(lang, `authority.decision.${DEFAULT_RULES[kind]}`)}`;
+  if (lang !== "tr") return base;
+  const trBase = `Varsayılan: ${AUTHORITY_DECISION_LABELS[DEFAULT_RULES[kind]]}`;
+  if (kind === "hotkey") return `${trBase} · Yıkıcı kısayollar her zaman onay ister; şifre alanında her zaman engellenir.`;
+  if (kind === "window") return `${trBase} · Pencere kapatma her zaman onay ister.`;
   if (
     kind === "type" ||
     kind === "press" ||
@@ -2191,9 +2272,9 @@ function authorityRuleHelp(kind: ActionKind): string {
     kind === "clipboard_read" ||
     kind === "clipboard_write"
   ) {
-    return `${base} · Şifre alanı odaktayken her zaman engellenir.`;
+    return `${trBase} · Şifre alanı odaktayken her zaman engellenir.`;
   }
-  return base;
+  return trBase;
 }
 
 function authorityGroup(title: string, note: string | null, rows: HTMLElement[]): HTMLElement {
@@ -2282,26 +2363,28 @@ function authorityToggleRow(
 }
 
 function authorityRuleRow(kind: ActionKind): HTMLElement {
-  const label = AUTHORITY_KIND_LABELS[kind];
+  const lang = activeLang();
+  const label = t(lang, `action.${kind}`);
   const row = h("div", "authority-row");
   const info = h("div", "authority-row-info");
   info.append(h("span", "authority-row-label", label), h("span", "authority-row-help", authorityRuleHelp(kind)));
   const seg = h("div", "authority-seg");
   seg.setAttribute("role", "group");
-  seg.setAttribute("aria-label", `${label} kuralı`);
+  seg.setAttribute("aria-label", `${label}`);
   const current = authorityEffectiveRule(kind);
   for (const decision of ["allow", "ask", "deny"] as const) {
-    const button = h("button", "authority-choice", AUTHORITY_DECISION_LABELS[decision]);
+    const decLabel = t(lang, `authority.decision.${decision}`);
+    const button = h("button", "authority-choice", decLabel);
     button.type = "button";
     button.dataset.decision = decision;
     button.dataset.authorityKey = `rule:${kind}:${decision}`;
     button.setAttribute("aria-pressed", String(current === decision));
-    button.setAttribute("aria-label", `${label}: ${AUTHORITY_DECISION_LABELS[decision]}`);
+    button.setAttribute("aria-label", `${label}: ${decLabel}`);
     button.addEventListener("click", () => {
       if (authorityEffectiveRule(kind) === decision) return;
       void applyAuthorityPatch(
         buildPatch(`safety.rules.${kind}`, decision),
-        `${label}: ${AUTHORITY_DECISION_LABELS[decision]} olarak kaydedildi.`,
+        `${label}: ${decLabel}`,
       );
     });
     seg.append(button);
@@ -2687,7 +2770,7 @@ function renderAuthority(force = false): void {
   authoritySummary.replaceChildren(...authoritySummaryBadges(s));
 
   const ruleGroup = (title: string, kindList: ActionKind[]): HTMLElement =>
-    authorityGroup(title, null, kindList.map((kind) => authorityRuleRow(kind)));
+    authorityGroup(trPhrase(activeLang(), title), null, kindList.map((kind) => authorityRuleRow(kind)));
 
   const groups: HTMLElement[] = [];
 
@@ -2721,7 +2804,7 @@ function renderAuthority(force = false): void {
   ];
   groups.push(
     authorityGroup(
-      "FARE VE İŞARETÇİ",
+      trPhrase(activeLang(), "FARE VE İŞARETÇİ"),
       "Her eylem türü için yerel kural geçerlidir. 'Engelle' seçilen eylem model ne isterse istesin çalışmaz.",
       mouseRows,
     ),
@@ -2742,14 +2825,14 @@ function renderAuthority(force = false): void {
     ),
   ];
   groups.push(
-    authorityGroup("KLAVYE", "Klavye girdisi gerçek yardımcı üzerinden gönderilir; dry-run modunda uygulanmaz.", keyboardRows),
+    authorityGroup(trPhrase(activeLang(), "KLAVYE"), "Klavye girdisi gerçek yardımcı üzerinden gönderilir; dry-run modunda uygulanmaz.", keyboardRows),
   );
 
   // 3. Apps, windows, clipboard, UIA
   const appRows: HTMLElement[] = AUTHORITY_RULE_GROUPS[2]!.kinds.map((kind) => authorityRuleRow(kind));
   groups.push(
     authorityGroup(
-      "UYGULAMALAR, PENCERELER, PANO VE ARAYÜZ",
+      trPhrase(activeLang(), "UYGULAMALAR, PENCERELER, PANO VE ARAYÜZ"),
       "Pencere kapatma her zaman onay ister. UIA invoke/set_value erişilebilirlik ağacı üzerinden tıklama ve değer yazma yetkisidir; şifre alanlarında engellenir.",
       appRows,
     ),
@@ -2834,7 +2917,7 @@ function renderAuthority(force = false): void {
   ];
   groups.push(
     authorityGroup(
-      "EKRAN, ALGI VE BULUT PAYLAŞIMI",
+      trPhrase(activeLang(), "EKRAN, ALGI VE BULUT PAYLAŞIMI"),
       "Yerel algı 45–60 FPS hedefiyle bu bilgisayarda çalışır. Bulut paylaşımı varsayılan kapalıdır ve her sağlayıcı için ayrı izin ister.",
       shareRows,
     ),
@@ -3094,8 +3177,11 @@ function canShowLevel(level: ConfigLevel): boolean {
 
 function syncConfigUxControls(): void {
   const level = currentConfigLevel();
+  const lang = activeLang();
   for (const btn of settingsLevelSwitch.querySelectorAll<HTMLButtonElement>("[data-config-level]")) {
-    btn.setAttribute("aria-pressed", String(btn.dataset.configLevel === level));
+    const btnLevel = btn.dataset.configLevel;
+    if (btnLevel) btn.textContent = t(lang, `level.${btnLevel}`);
+    btn.setAttribute("aria-pressed", String(btnLevel === level));
   }
   if (settingsSearchInput.value !== settingsSearch) settingsSearchInput.value = settingsSearch;
   settingsSearchClear.hidden = settingsSearch.length === 0;
@@ -3179,7 +3265,8 @@ function buildSearchResults(tokens: string[]): SearchResults {
         groups.push(filtered);
         hitCount += matched.length;
       }
-      if (groups.length === 0 && matchesSettingsQuery(tab.label, tokens)) {
+      const localizedTabLabel = t(activeLang(), `tab.${tab.id}`);
+      if (groups.length === 0 && (matchesSettingsQuery(tab.label, tokens) || matchesSettingsQuery(localizedTabLabel, tokens))) {
         for (const group of Array.from(temp.querySelectorAll<HTMLElement>(".settings-group"))) {
           groups.push(group);
           hitCount += Math.max(1, group.querySelectorAll(".field").length);
@@ -3194,16 +3281,17 @@ function buildSearchResults(tokens: string[]): SearchResults {
     settingsBuildAllLevels = previousAll;
   }
 
+  const lang = activeLang();
   const element = h("div", "settings-results");
   if (entries.length === 0) {
     const empty = h("div", "search-empty");
-    const title = h("p", "search-empty-title", "Eşleşen ayar bulunamadı.");
+    const title = h("p", "search-empty-title", t(lang, "settings.search_empty"));
     const help = h(
       "p",
       "search-empty-help",
-      "Farklı bir kelime deneyin ya da aramayı temizleyip bölümlere göz atın.",
+      t(lang, "settings.search_empty_help"),
     );
-    const clearButton = h("button", "btn btn-sm", "Aramayı temizle");
+    const clearButton = h("button", "btn btn-sm", t(lang, "settings.search_clear"));
     clearButton.type = "button";
     clearButton.addEventListener("click", () => {
       clearSettingsSearch();
@@ -3219,7 +3307,7 @@ function buildSearchResults(tokens: string[]): SearchResults {
     h(
       "p",
       "search-summary",
-      `${totalHits} eşleşme · ${entries.length} bölüm · Tüm düzeylerde arandı`,
+      `${totalHits} · ${entries.length}`,
     ),
   );
   for (const entry of entries) {
@@ -3227,15 +3315,15 @@ function buildSearchResults(tokens: string[]): SearchResults {
     const head = h("button", "search-result-tab-head");
     head.type = "button";
     head.append(
-      h("span", "search-result-tab-name", entry.tab.label),
-      h("span", "search-result-tab-count", `${entry.hitCount} eşleşme`),
+      h("span", "search-result-tab-name", t(lang, `tab.${entry.tab.id}`)),
+      h("span", "search-result-tab-count", String(entry.hitCount)),
     );
     if (entry.minLevel !== "basic") {
       head.append(
-        h("span", "search-result-tab-level", CONFIG_LEVEL_LABELS[entry.minLevel]),
+        h("span", "search-result-tab-level", t(lang, `level.${entry.minLevel}`)),
       );
     }
-    head.append(h("span", "search-result-tab-go", "Bölümü aç →"));
+    head.append(h("span", "search-result-tab-go", t(lang, "settings.open_tab")));
     head.addEventListener("click", () => {
       clearSettingsSearch();
       clearIntegrationView();
@@ -3253,11 +3341,14 @@ function renderSettingsSidebar(
   currentLevel: ConfigLevel,
   searchResults: SearchResults | null,
 ): void {
+  const lang = activeLang();
   settingsTabs.replaceChildren();
   SETTINGS_TABS.forEach((tab, index) => {
     const minLevel = tabMinLevel(tab.id);
     const hits = searchResults?.counts.get(tab.id) ?? 0;
     const locked = !searchResults && !levelAtLeast(currentLevel, minLevel);
+    const tabLabel = t(lang, `tab.${tab.id}`);
+    const levelLabel = t(lang, `level.${minLevel}`);
     const btn = h("button", "settings-tab");
     if (locked) btn.classList.add("tab-locked");
     if (searchResults && hits > 0) btn.classList.add("has-search-hits");
@@ -3265,17 +3356,15 @@ function renderSettingsSidebar(
     btn.setAttribute("role", "tab");
     btn.dataset.settingsTab = tab.id;
     btn.setAttribute("aria-selected", String(!searchResults && tab.id === activeTab));
-    btn.title = locked
-      ? `${tab.label} · ${CONFIG_LEVEL_LABELS[minLevel]} düzeyde açılır`
-      : tab.label;
+    btn.title = locked ? `${tabLabel} · ${levelLabel}` : tabLabel;
     btn.append(
       h("span", "idx", String(index + 1).padStart(2, "0")),
-      h("span", "settings-tab-label", tab.label),
+      h("span", "settings-tab-label", tabLabel),
     );
     if (searchResults) {
       if (hits > 0) btn.append(h("span", "tab-hit-count", String(hits)));
     } else if (minLevel !== "basic") {
-      btn.append(h("span", "tab-level-tag", CONFIG_LEVEL_LABELS[minLevel]));
+      btn.append(h("span", "tab-level-tag", levelLabel));
     }
     btn.addEventListener("click", () => {
       if (activeTab === tab.id && !settingsSearch) return;
@@ -3289,21 +3378,15 @@ function renderSettingsSidebar(
 }
 
 function renderLevelGate(panel: HTMLElement, tabId: string, required: ConfigLevel): void {
-  const tab = SETTINGS_TABS.find((item) => item.id === tabId);
+  const lang = activeLang();
+  const tabLabel = t(lang, `tab.${tabId}`);
+  const levelLabel = t(lang, `level.${required}`);
   const gate = h("section", "level-gate");
   gate.append(
-    h(
-      "h3",
-      "level-gate-title",
-      `${tab?.label ?? tabId} · ${CONFIG_LEVEL_LABELS[required]} düzey`,
-    ),
-    h(
-      "p",
-      "level-gate-text",
-      `${CONFIG_LEVEL_DESCRIPTIONS[required]} Bu bölümü açmak için ayar düzeyini ${CONFIG_LEVEL_LABELS[required]} yapın. Dilediğiniz ayarı üstteki arama alanından düzey fark etmeksizin bulabilirsiniz.`,
-    ),
+    h("h3", "level-gate-title", `${tabLabel} · ${levelLabel}`),
+    h("p", "level-gate-text", t(lang, `level.${required}.desc`)),
   );
-  const upgrade = h("button", "btn btn-primary btn-sm", `${CONFIG_LEVEL_LABELS[required]} düzeye geç ve aç`);
+  const upgrade = h("button", "btn btn-primary btn-sm", levelLabel);
   upgrade.type = "button";
   upgrade.addEventListener("click", () => {
     void savePatch({ general: { configLevel: required } });
@@ -3392,11 +3475,8 @@ function buildGeneralTab(panel: HTMLElement): void {
     fSelect(
       "Dil",
       "general.language",
-      [
-        { value: "tr", label: "Türkçe" },
-        { value: "en", label: "English" },
-      ],
-      { help: "Arayüz dili; İngilizce metinler P1'de tamamlanır." },
+      SUPPORTED_LANGUAGES.map((code) => ({ value: code, label: LANGUAGE_NAMES[code] })),
+      { help: t(activeLang(), "general.lang.help") },
     ),
     fSelect(
       "Tema",
@@ -3520,6 +3600,24 @@ function buildGeneralTab(panel: HTMLElement): void {
     );
   }
   panel.append(backupGroup);
+
+  const lang = activeLang();
+  const uninstallGroup = h("section", "settings-group uninstall-group");
+  uninstallGroup.dataset.groupTitle = t(lang, "general.group.uninstall");
+  uninstallGroup.append(h("div", "settings-group-title", t(lang, "general.group.uninstall")));
+  const uninstallRow = h("div", "field");
+  const uninstallInfo = h("div", "field-info");
+  uninstallInfo.append(
+    h("span", "field-label", t(lang, "uninstall.label")),
+    h("span", "field-help", t(lang, "uninstall.help")),
+  );
+  const uninstallBtn = h("button", "btn btn-danger btn-sm", t(lang, "uninstall.button"));
+  uninstallBtn.type = "button";
+  uninstallBtn.id = "uninstall-app-button";
+  uninstallBtn.addEventListener("click", () => promptUninstall());
+  uninstallRow.append(uninstallInfo, uninstallBtn);
+  uninstallGroup.append(uninstallRow);
+  panel.append(uninstallGroup);
 }
 
 async function exportConfigThroughDialog(): Promise<void> {
@@ -5580,6 +5678,23 @@ function buildAgentTab(panel: HTMLElement): void {
       unit: "ms",
       help: "Tekerlek kaydırmasından sonra arayüzün oturması için beklenen süre.",
     }),
+    fToggle("Hassas kaydırma (mikro adım)", "mouse.precisionScroll", {
+      help: "Tekerlek kaydırmasını tek seferde büyük sıçrama yerine yüksek çözünürlüklü mikro adımlara böler; dikey ve yatayda tam gerektiği kadar kaydırır.",
+    }),
+    fNumber("Dikey kaydırma hassasiyeti", "mouse.scrollSensitivity", {
+      min: 0.2,
+      max: 3,
+      step: 0.1,
+      unit: "x",
+      help: "Yukarı/aşağı tekerlek kaydırma mesafesi çarpanı (1.0x varsayılan; daha az kaydırmak için 0.5x–0.8x yapın).",
+    }),
+    fNumber("Yatay kaydırma hassasiyeti", "mouse.horizontalScrollSensitivity", {
+      min: 0.2,
+      max: 3,
+      step: 0.1,
+      unit: "x",
+      help: "Sola/sağa yatay kaydırma mesafesi çarpanı (1.0x varsayılan; tablolar ve yan kaydırma için bağımsız ayarlanır).",
+    }),
   ]);
   appendCalibrationControls(panel);
   addGroup(panel, "HAFIZA VE SÜREKLİ OTURUM", [
@@ -6093,7 +6208,26 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
   if (!state) return;
   const cfg = state.config;
   if (step === 0) {
+    const lang = activeLang();
+    const langRow = h("div", "onboarding-lang-row");
+    const langLabel = h("label", "onboarding-lang-label", t(lang, "onboarding.lang_label"));
+    const langSelect = h("select", "inp inp-select");
+    langSelect.id = "onboarding-language-select";
+    langLabel.htmlFor = langSelect.id;
+    for (const code of SUPPORTED_LANGUAGES) {
+      const opt = h("option");
+      opt.value = code;
+      opt.textContent = LANGUAGE_NAMES[code];
+      if (code === lang) opt.selected = true;
+      langSelect.append(opt);
+    }
+    langSelect.value = lang;
+    langSelect.addEventListener("change", () => {
+      void applyOnboardingPatch({ general: { language: langSelect.value } });
+    });
+    langRow.append(langLabel, langSelect);
     body.append(
+      langRow,
       statRow([
         ["%100", "Yerel veri"],
         ["0", "Telemetri"],
@@ -6577,28 +6711,29 @@ function renderOnboarding(force: boolean): void {
   const info = ONBOARDING_STEPS[step];
   if (!info) return;
 
+  const lang = activeLang();
   onboardingCard.replaceChildren();
   const top = h("div", "onboarding-top");
   top.append(
     h(
       "span",
       "onboarding-kicker",
-      `İLK KURULUM · ${step + 1}/${ONBOARDING_STEPS.length}`,
+      t(lang, "onboarding.kicker", { step: step + 1, total: ONBOARDING_STEPS.length }),
     ),
   );
-  const skipButton = h("button", "btn btn-ghost btn-sm", "Atla");
+  const skipButton = h("button", "btn btn-ghost btn-sm", t(lang, "onboarding.skip"));
   skipButton.type = "button";
   skipButton.id = "onboarding-skip";
-  skipButton.title = "Kurulumu tamamlamadan ana ekrana geç";
+  skipButton.title = t(lang, "onboarding.skip");
   skipButton.addEventListener("click", () => {
     onboardingNotice = null;
     void applyOnboardingPatch({ general: { onboardingComplete: true } });
   });
   top.append(skipButton);
 
-  const title = h("h2", "onboarding-title", info.title);
+  const title = h("h2", "onboarding-title", t(lang, `onboarding.step${step + 1}.title`));
   title.id = "onboarding-title";
-  const lead = h("p", "onboarding-lead", info.lead);
+  const lead = h("p", "onboarding-lead", t(lang, `onboarding.step${step + 1}.lead`));
   const body = h("div", "onboarding-body");
   renderOnboardingStepBody(body, step);
 
@@ -6609,7 +6744,7 @@ function renderOnboarding(force: boolean): void {
     const dot = h("span", `onboarding-dot${index === step ? " active" : index < step ? " done" : ""}`);
     dots.append(dot);
   }
-  const backButton = h("button", "btn btn-sm", "Geri");
+  const backButton = h("button", "btn btn-sm", t(lang, "onboarding.back"));
   backButton.type = "button";
   backButton.id = "onboarding-back";
   backButton.disabled = step === 0;
@@ -6622,7 +6757,7 @@ function renderOnboarding(force: boolean): void {
   const primary = h(
     "button",
     "btn btn-primary btn-sm",
-    step === ONBOARDING_STEPS.length - 1 ? "Kurulumu tamamla" : "İleri",
+    t(lang, step === ONBOARDING_STEPS.length - 1 ? "onboarding.finish" : "onboarding.next"),
   );
   primary.type = "button";
   if (step === ONBOARDING_STEPS.length - 1) primary.id = "onboarding-finish";
@@ -7492,6 +7627,9 @@ function wireEvents(): void {
     const action = pendingConfirmAction;
     pendingMode = null;
     pendingConfirmAction = null;
+    confirmOk.classList.remove("btn-danger");
+    confirmOk.classList.add("btn-primary");
+    confirmCancel.textContent = t(activeLang(), "confirm.cancel");
     confirmModal.hidden = true;
     if (action) action();
     else if (mode) void savePatch({ agent: { mode } });
@@ -7564,7 +7702,10 @@ async function init(): Promise<void> {
   skyfall.onKillSwitch((payload) => showKillBanner(payload.ts));
   skyfall.onOpenSettings((tab) => {
     if (tab === "authority") openAuthority();
-    else openSettings(tab);
+    else if (tab === "__uninstall__") {
+      openSettings("general");
+      promptUninstall();
+    } else openSettings(tab);
   });
   skyfall.onVoiceCaptureCommand((command) => handleVoiceCaptureCommand(command));
   skyfall.onVoiceLevel((level) => applyVoiceLevel(level));

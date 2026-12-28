@@ -244,6 +244,9 @@ test("main renderer: required smoke and UI hook IDs are present", () => {
     "calibration-board",
     "cal-target",
     "cal-stage-uia",
+    "cal-stage-ai",
+    "cal-ai-banner",
+    "cal-ai-arena",
     "calibration-result",
     "calibration-reset",
     "calibration-start",
@@ -274,6 +277,7 @@ test("main renderer: required smoke and UI hook IDs are present", () => {
     "voice-gemini-key-input",
     "voice-gemini-key-save",
     "voice-gemini-key-clear",
+    "uninstall-app-button",
   ];
   const missingRuntime = requiredRuntime.filter((id) => !runtimeIds.has(id));
   assert.deepEqual(missingRuntime, []);
@@ -369,6 +373,24 @@ test("old 15-dot calibration is removed and full 14-domain calibration suite is 
   assert.match(calibrationUiTs, /generateStratifiedCalibrationTargets\(/);
   assert.match(calibrationUiTs, /calibrationProbe\(/);
   assert.match(calibrationUiTs, /__skyfallRunCalibrationSuite/);
+  assert.match(mainHtml, /value="ai_vision"/);
+  assert.match(calibrationUiTs, /ai_vision_task/);
+  assert.match(readFileSync(join(ROOT, "src", "desktop", "host.ts"), "utf8"), /case "ai_vision_task"/);
+});
+
+test("multilingual i18n and confirmed uninstall are wired across preload, main and renderers", () => {
+  const preloadSrc = readFileSync(join(ROOT, "src", "desktop", "preload.cts"), "utf8");
+  const mainSrc = readFileSync(join(ROOT, "src", "desktop", "main.ts"), "utf8");
+  assert.match(preloadSrc, /uninstallApp/);
+  assert.match(preloadSrc, /skyfall:uninstall-app/);
+  assert.match(mainSrc, /skyfall:uninstall-app/);
+  assert.match(rendererTs, /SUPPORTED_LANGUAGES/);
+  assert.match(rendererTs, /applyDomTranslations/);
+  assert.match(rendererTs, /promptUninstall/);
+  assert.match(rendererTs, /uninstallApp\(\{\s*confirmed:\s*true\s*\}\)/);
+  assert.match(panelTs, /applyDomTranslations/);
+  assert.match(mainHtml, /data-i18n=/);
+  assert.match(panelHtml, /data-i18n=/);
 });
 
 /* ---------- Main window stylesheet contracts ---------- */

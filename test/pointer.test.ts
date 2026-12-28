@@ -4,6 +4,7 @@ import {
   PointerError,
   SkyfallPointer,
   clampNormalized,
+  computeScrollDelta,
   easeInOutCubic,
   normalizedToPixel,
   trajectoryPoints,
@@ -530,6 +531,46 @@ test("SkyfallPointer wheel clamps amounts and omits cursor moves when no point i
   assert.deepEqual(wheel?.payload, { direction: "up", amount: 1 });
   assert.equal(client.calls.filter((call) => call.cmd === "pointer_state").length, 0);
   assert.equal(sleeps.length, 0);
+});
+
+test("SkyfallPointer computeScrollDelta and smooth wheel honor units, sensitivities and modifiers", async () => {
+  assert.equal(computeScrollDelta(40, "pixels", 1), 48);
+  assert.equal(computeScrollDelta(40, "pixels", 0.5), 24);
+  assert.equal(computeScrollDelta(2, "lines", 1), 80);
+  assert.equal(computeScrollDelta(0.5, "pages", 1), 360);
+  assert.equal(computeScrollDelta(0.25, "notches", 1), 30);
+  assert.equal(computeScrollDelta(1, "notches", 2), 240);
+
+  const client = new FakePointerClient();
+  const originalRequest = client.request.bind(client);
+  client.request = async <T,>(
+    cmd: string,
+    payload?: Record<string, unknown>,
+    timeout?: number,
+  ): Promise<T> => {
+    if (cmd === "pointer_wheel_smooth") {
+      client.calls.push({ cmd, ...(payload === undefined ? {} : { payload }) });
+      return { performed: true, totalDelta: payload?.totalDelta } as T;
+    }
+    return originalRequest<T>(cmd, payload, timeout);
+  };
+  const { pointer } = makePointer(client, {
+    precisionScroll: true,
+    scrollSensitivity: 0.5,
+    horizontalScrollSensitivity: 1.5,
+    wheelRestMs: 0,
+  });
+  const vRes = await pointer.wheel("down", 100, { unit: "pixels", modifiers: ["ctrl"] });
+  assert.equal(vRes.totalDelta, 60);
+  const hRes = await pointer.wheel("right", 100, { unit: "pixels" });
+  assert.equal(hRes.totalDelta, 180);
+
+  const smoothCalls = client.calls.filter((call) => call.cmd === "pointer_wheel_smooth");
+  assert.equal(smoothCalls.length, 2);
+  assert.equal(smoothCalls[0]?.payload?.totalDelta, 60);
+  assert.deepEqual(smoothCalls[0]?.payload?.modifiers, ["ctrl"]);
+  assert.equal(smoothCalls[1]?.payload?.totalDelta, 180);
+  assert.equal(smoothCalls[1]?.payload?.direction, "right");
 });
 
 test("SkyfallPointer maps helper availability and kill-switch errors", async () => {

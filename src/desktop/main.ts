@@ -17,9 +17,10 @@ import {
   type IpcMainInvokeEvent,
   type WebContents,
 } from "electron";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { setDefaultResultOrder } from "node:dns";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { setDefaultAutoSelectFamily } from "node:net";
 import { tmpdir } from "node:os";
@@ -51,6 +52,13 @@ import type {
   HostChannel,
   HostState,
 } from "./bridge.ts";
+import { normalizeLanguage, t } from "./renderer/i18n.ts";
+import {
+  buildUninstallScript,
+  isSafeSkyfallTargetPath,
+  needsElevationForUninstall,
+  resolveUninstallTargets,
+} from "./uninstall.ts";
 import {
   AgentHost,
   MAX_CONFIG_IMPORT_BYTES,
@@ -363,12 +371,13 @@ function quitApplication(): void {
 }
 
 function buildTrayMenu(state: HostState | null) {
+  const lang = normalizeLanguage(state?.config.general.language);
   return Menu.buildFromTemplate([
-    { label: "Skyfall'u göster", click: () => showMainWindow() },
-    { label: "Gizle", click: () => hideMainWindow() },
+    { label: t(lang, "tray.show"), click: () => showMainWindow() },
+    { label: t(lang, "tray.hide"), click: () => hideMainWindow() },
     { type: "separator" },
     {
-      label: "Yüzen panel",
+      label: t(lang, "tray.panel"),
       type: "checkbox",
       checked: state?.config.general.floatingPanel === true,
       enabled: state?.config.general.onboardingComplete === true,
@@ -377,7 +386,8 @@ function buildTrayMenu(state: HostState | null) {
       },
     },
     { type: "separator" },
-    { label: "Çıkış", click: () => quitApplication() },
+    { label: t(lang, "tray.uninstall"), click: () => openSettingsInMain("__uninstall__") },
+    { label: t(lang, "tray.quit"), click: () => quitApplication() },
   ]);
 }
 
@@ -1757,6 +1767,88 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
     // "open settings on that tab" from a panel shortcut.
     if (safeTab) openSettingsInMain(safeTab);
     else showMainWindow();
+  });
+  ipcMain.handle("skyfall:uninstall-app", async (event, payload: unknown) => {
+    assertSender(event);
+    const lang = normalizeLanguage(host?.getState().config.general.language);
+    if (SMOKE) {
+      return { ok: false, code: "smoke_blocked", message: "Smoke test mode." };
+    }
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      (payload as { confirmed?: unknown }).confirmed !== true
+    ) {
+      return { ok: false, code: "not_confirmed", message: t(lang, "uninstall.failed") };
+    }
+    const targets = resolveUninstallTargets();
+    if (
+      !isSafeSkyfallTargetPath(targets.installDir) ||
+      (targets.localDataDir && !isSafeSkyfallTargetPath(targets.localDataDir)) ||
+      (targets.roamingDataDir && !isSafeSkyfallTargetPath(targets.roamingDataDir))
+    ) {
+      return { ok: false, code: "unsafe_target", message: t(lang, "uninstall.failed") };
+    }
+    const scriptPath = join(tmpdir(), `skyfall-uninstall-${randomUUID()}.ps1`);
+    const script = buildUninstallScript(targets, {
+      parentPid: process.pid,
+      selfDelete: true,
+    });
+    try {
+      await writeFile(scriptPath, script, "utf8");
+    } catch (error) {
+      return {
+        ok: false,
+        code: "script_write_failed",
+        message: error instanceof Error ? error.message : t(lang, "uninstall.failed"),
+      };
+    }
+
+    try {
+      if (needsElevationForUninstall(targets)) {
+        const quoted = scriptPath.replace(/'/g, "''");
+        const trigger = `Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','${quoted}')`;
+        const res = spawnSync(
+          "powershell.exe",
+          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", trigger],
+          { windowsHide: true, timeout: 60000 },
+        );
+        if (res.status !== 0) {
+          try {
+            unlinkSync(scriptPath);
+          } catch {
+            // Best effort cleanup.
+          }
+          return { ok: false, code: "uac_cancelled", message: t(lang, "uninstall.uac_cancelled") };
+        }
+      } else {
+        const child = spawn(
+          "powershell.exe",
+          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
+          { detached: true, stdio: "ignore", windowsHide: true },
+        );
+        child.unref();
+      }
+    } catch {
+      try {
+        unlinkSync(scriptPath);
+      } catch {
+        // Best effort cleanup.
+      }
+      return { ok: false, code: "uac_cancelled", message: t(lang, "uninstall.uac_cancelled") };
+    }
+
+    try {
+      app.setLoginItemSettings({ openAtLogin: false });
+    } catch {
+      // Login item cleanup is best effort.
+    }
+    setTimeout(() => {
+      isQuitting = true;
+      host?.dispose();
+      app.exit(0);
+    }, 150);
+    return { ok: true };
   });
   ipcMain.handle("skyfall:ui-ready", (event) => {
     assertSender(event);

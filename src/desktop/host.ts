@@ -20,7 +20,8 @@ import {
 import { VaultDecryptError, type SecretVault } from "../config/vault.ts";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
-import { SafetyGate } from "../core/safety.ts";
+import { SafetyGate, type SafetyDecision } from "../core/safety.ts";
+import type { ActionKind } from "../protocol/actions.ts";
 import { AgentSession, type ActionRecord, type CaptureFrameRequest } from "../core/session.ts";
 import {
   buildMemoryPromptContext,
@@ -2578,6 +2579,9 @@ export class AgentHost {
       guardUserDrag: mouse.guardUserDrag,
       takeoverDistancePx: mouse.takeoverDistancePx,
       wheelRestMs: mouse.wheelRestMs,
+      precisionScroll: mouse.precisionScroll,
+      scrollSensitivity: mouse.scrollSensitivity,
+      horizontalScrollSensitivity: mouse.horizontalScrollSensitivity,
       isUserInputLocked: () => this.pointerLockActive,
       onPressChange: (pressed) => {
         this.cursorOverlayPressed = pressed;
@@ -2929,6 +2933,9 @@ export class AgentHost {
       guardUserDrag: false,
       takeoverDistancePx: mouse.takeoverDistancePx,
       wheelRestMs: 20,
+      precisionScroll: true,
+      scrollSensitivity: 1,
+      horizontalScrollSensitivity: 1,
       isUserInputLocked: () => this.pointerLockActive,
       onPressChange: (pressed) => {
         this.cursorOverlayPressed = pressed;
@@ -3300,8 +3307,11 @@ export class AgentHost {
         case "pointer_scroll": {
           const { target } = await resolvePoint(req.fx, req.fy);
           const pointer = this.createCalibrationPointer(helper, { speedProfile: "fast" });
-          await pointer.scroll(req.direction, req.amount, target);
-          return { ok: true, data: { scrolled: true } };
+          const res = await pointer.scroll(req.direction, req.amount, target, {
+            ...(req.unit ? { unit: req.unit } : {}),
+            ...(req.modifiers && req.modifiers.length > 0 ? { modifiers: req.modifiers } : {}),
+          });
+          return { ok: true, data: { scrolled: true, totalDelta: res.totalDelta } };
         }
         case "key_press": {
           await helper.input({ action: "press", key: req.key });
@@ -3418,6 +3428,12 @@ export class AgentHost {
           );
           return { ok: true, data: { checks } };
         }
+        case "ai_vision_check": {
+          return { ok: true, data: this.checkAiVisionReadiness() };
+        }
+        case "ai_vision_task": {
+          return await this.runAiVisionArenaTask(helper, req, refocus);
+        }
         default:
           return { ok: false, code: "invalid_request", message: "Bilinmeyen kalibrasyon komutu." };
       }
@@ -3433,6 +3449,271 @@ export class AgentHost {
         code,
         message: error instanceof Error ? error.message : "Kalibrasyon adımı başarısız.",
       };
+    }
+  }
+
+  private checkAiVisionReadiness(): {
+    ready: boolean;
+    providerId: string;
+    model: string;
+    local: boolean;
+    framesAllowed: boolean;
+    reason?: string;
+  } {
+    const config = this.config;
+    const providerId = config.providers.active;
+    const profile = config.providers.profiles[providerId];
+    if (!profile) {
+      return {
+        ready: false,
+        providerId,
+        model: "",
+        local: false,
+        framesAllowed: false,
+        reason: "Etkin sağlayıcı profili bulunamadı. Ayarlar → Sağlayıcı & Model bölümünden seçin.",
+      };
+    }
+    const checkConfig: SkyfallConfig = {
+      ...config,
+      agent: { ...config.agent, mode: "drive" },
+    };
+    const blockers = getRunBlockers(checkConfig, {
+      apiKeyConfigured: this.apiKeys.has(providerId),
+      helperReady: this.helperInfo.running && this.helperInfo.armed !== false,
+    });
+    if (blockers.length > 0) {
+      return {
+        ready: false,
+        providerId,
+        model: profile.model,
+        local: profile.local,
+        framesAllowed: false,
+        reason: blockers[0]!.message,
+      };
+    }
+    const modelBlocker = this.catalogModelBlocker(providerId, profile);
+    if (modelBlocker) {
+      return {
+        ready: false,
+        providerId,
+        model: profile.model,
+        local: profile.local,
+        framesAllowed: false,
+        reason: modelBlocker.message,
+      };
+    }
+    const framesAllowed = this.sessionFramesAllowed(providerId, config);
+    if (!profile.vision || !framesAllowed) {
+      return {
+        ready: false,
+        providerId,
+        model: profile.model,
+        local: profile.local,
+        framesAllowed,
+        reason:
+          "AI Görerek Test için görüntülü model ve ekran karesi paylaşım izni gerekir (Gizlilik → Bulutla ekran karesi paylaş + sağlayıcı kare izni).",
+      };
+    }
+    return {
+      ready: true,
+      providerId,
+      model: profile.model,
+      local: profile.local,
+      framesAllowed: true,
+    };
+  }
+
+  private async runAiVisionArenaTask(
+    helper: NativeHelperClient,
+    req: Extract<CalibrationProbeRequest, { op: "ai_vision_task" }>,
+    refocus: () => Promise<void>,
+  ): Promise<CalibrationProbeResponse> {
+    const task = typeof req.task === "string" ? req.task.trim() : "";
+    if (!task || task.length > 2000) {
+      return { ok: false, code: "invalid_request", message: "AI test görevi geçersiz." };
+    }
+    const readiness = this.checkAiVisionReadiness();
+    if (!readiness.ready) {
+      return {
+        ok: false,
+        code: "ai_vision_unavailable",
+        message: readiness.reason ?? "Görüntülü AI sağlayıcısı hazır değil.",
+      };
+    }
+    const config = this.config;
+    const providerId = readiness.providerId;
+    const profile = config.providers.profiles[providerId]!;
+    const apiKey = this.apiKeys.get(providerId);
+    let provider: PlannerProvider;
+    try {
+      provider = this.providerFactory({
+        id: providerId,
+        profile,
+        config,
+        ...(apiKey === undefined ? {} : { apiKey }),
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        code: "provider_error",
+        message: error instanceof Error ? error.message : "AI sağlayıcısı oluşturulamadı.",
+      };
+    }
+    const planner = this.wrapProviderWithFallback(providerId, provider, config);
+
+    // Sandbox: AI test arena allows ONLY in-window visual interaction; OS/shell/file/app actions are hard-denied.
+    const arenaRules: Partial<Record<ActionKind, SafetyDecision>> = {
+      look: "allow",
+      zoom: "allow",
+      move: "allow",
+      click: "allow",
+      double_click: "allow",
+      triple_click: "allow",
+      right_click: "allow",
+      middle_click: "allow",
+      mouse_down: "allow",
+      mouse_up: "allow",
+      drag: "allow",
+      scroll: "allow",
+      type: "allow",
+      press: "allow",
+      key_down: "allow",
+      key_up: "allow",
+      hotkey: "allow",
+      wait: "allow",
+      wait_for: "allow",
+      invoke: "allow",
+      set_value: "allow",
+      uia_action: "allow",
+      say: "allow",
+      done: "allow",
+      run_shell: "deny",
+      write_file: "deny",
+      file_ops: "deny",
+      read_file: "deny",
+      list_dir: "deny",
+      search_files: "deny",
+      launch_app: "deny",
+      open: "deny",
+      window: "deny",
+      focus_window: "deny",
+      list_windows: "deny",
+      clipboard_read: "deny",
+      clipboard_write: "deny",
+      system_info: "deny",
+      volume: "deny",
+    };
+
+    const controller = new AbortController();
+    const timeoutMs = Math.max(8000, Math.min(90000, req.timeoutMs ?? 45000));
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    const prevAbort = this.currentAbort;
+    this.currentAbort = controller;
+
+    const perception = this.createPerception();
+    perception?.start();
+    perception?.setOcrWaitMs(0);
+
+    const pointer = this.createConfiguredPointer(helper);
+    const executor = new NativeExecutor(helper, { pointer });
+    this.beginCursorOverlay("drive");
+
+    try {
+      await refocus();
+      const session = new AgentSession({
+        provider: planner,
+        executor,
+        safetyGate: new SafetyGate(arenaRules),
+        mode: "drive",
+        maxTurns: Math.max(1, Math.min(8, req.maxTurns ?? 5)),
+        maxSteps: Math.max(1, Math.min(20, req.maxSteps ?? 12)),
+        reflex: false, // Mandatory: zero reflex shortcuts during AI vision benchmark.
+        signal: controller.signal,
+        ...(perception
+          ? {
+              captureFrame: async (options?: CaptureFrameRequest): Promise<ProviderImage | null> => {
+                try {
+                  const quality = Math.round(Math.min(90, Math.max(35, config.capture.jpegQuality)));
+                  if (options?.crop) {
+                    const cropped = await helper.captureImage({
+                      scale: 1,
+                      quality,
+                      crop: options.crop,
+                      forceFresh: true,
+                      ruler: true,
+                    });
+                    if (!cropped || cropped.mimeType !== "image/jpeg" || !cropped.dataBase64) return null;
+                    return { mimeType: cropped.mimeType, dataBase64: cropped.dataBase64 };
+                  }
+                  const latest = perception.latestFrame();
+                  const previewScale = perception.getStats().previewScale;
+                  let scale = 1;
+                  if (latest && previewScale && previewScale > 0) {
+                    const sourceWidth = latest.width / previewScale;
+                    const sourceHeight = latest.height / previewScale;
+                    scale = Math.min(
+                      1,
+                      config.capture.maxWidth / Math.max(1, sourceWidth),
+                      config.capture.maxHeight / Math.max(1, sourceHeight),
+                    );
+                  }
+                  let somTargets: Array<{ id: string; x: number; y: number; width: number; height: number }> | undefined;
+                  if (config.vision.somEnabled && config.vision.somOverlay) {
+                    const world = options?.world !== undefined ? options.world : perception.latestWorld();
+                    if (world && world.targets.length > 0) {
+                      const cap = Math.min(64, Math.max(1, config.vision.somMaxTargets));
+                      somTargets = world.targets.slice(0, cap).map((t) => ({
+                        id: t.id,
+                        x: t.x,
+                        y: t.y,
+                        width: t.width,
+                        height: t.height,
+                      }));
+                    }
+                  }
+                  const image = await helper.captureImage({
+                    scale: Math.min(1, Math.max(0.05, scale)),
+                    quality,
+                    forceFresh: true,
+                    ruler: true,
+                    ...(somTargets && somTargets.length > 0 ? { somTargets } : {}),
+                  });
+                  if (!image || image.mimeType !== "image/jpeg" || !image.dataBase64) return null;
+                  return { mimeType: image.mimeType, dataBase64: image.dataBase64 };
+                } catch {
+                  return null;
+                }
+              },
+              getWorld: (options) => perception.getWorld(options),
+            }
+          : {}),
+        probeSecureField: async () => (await helper.probeSecureField()).secure === true,
+        approve: async () => false,
+      });
+
+      const result = await session.run(task);
+      const executedActions = result.records.filter((r) => r.executed).map((r) => r.action.action);
+      return {
+        ok: true,
+        data: {
+          status: result.status,
+          turns: result.turns,
+          executed: executedActions.length,
+          actions: executedActions,
+          message: result.message ?? "",
+          error: result.error ?? "",
+          provider: readiness.providerId,
+          model: readiness.model,
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+      perception?.stop();
+      if (this.currentAbort === controller) {
+        this.currentAbort = prevAbort;
+      }
+      this.endCursorOverlay();
     }
   }
 

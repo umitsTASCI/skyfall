@@ -229,3 +229,56 @@ test("redactAction masks sensitive text payloads only", () => {
     title: "Notepad",
   });
 });
+
+test("parses precision scroll units, fractional amounts and modifiers", () => {
+  assert.deepEqual(
+    parseActionLine('{"action":"scroll","direction":"down","amount":45,"unit":"pixels","at":{"x":500,"y":400}}'),
+    {
+      action: "scroll",
+      direction: "down",
+      amount: 45,
+      unit: "pixels",
+      at: { x: 500, y: 400 },
+    },
+  );
+  assert.deepEqual(
+    parseActionLine('{"action":"scroll","direction":"right","amount":0.5,"unit":"pages","modifiers":["shift"]}'),
+    {
+      action: "scroll",
+      direction: "right",
+      amount: 0.5,
+      unit: "pages",
+      modifiers: ["shift"],
+    },
+  );
+  assert.deepEqual(
+    parseActionLine('{"action":"scroll","direction":"up","amount":0.25}'),
+    { action: "scroll", direction: "up", amount: 0.25 },
+  );
+  assert.deepEqual(parseActionLine("scroll down 40px"), {
+    action: "scroll",
+    direction: "down",
+    amount: 40,
+    unit: "pixels",
+  });
+  assert.deepEqual(parseActionLine("scroll right 2 lines"), {
+    action: "scroll",
+    direction: "right",
+    amount: 2,
+    unit: "lines",
+  });
+  assert.deepEqual(parseActionLine("scroll up 0.5 pages"), {
+    action: "scroll",
+    direction: "up",
+    amount: 0.5,
+    unit: "pages",
+  });
+  assert.throws(
+    () => parseActionLine('{"action":"scroll","direction":"down","amount":10,"unit":"meters"}'),
+    ActionParseError,
+  );
+  assert.throws(
+    () => parseActionLine('{"action":"scroll","direction":"down","amount":0}'),
+    ActionParseError,
+  );
+});

@@ -4466,6 +4466,330 @@ textarea.inp {
   overflow: hidden;
 }
 
+.uninstall-group {
+  border-color: var(--danger-border, var(--border-strong));
+}
+
+.onboarding-lang-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-hover);
+  margin-bottom: 10px;
+}
+
+.onboarding-lang-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* ---------- AI Vision Randomized Zero-Cheat Arena ---------- */
+
+.cal-stage-ai {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  min-height: 280px;
+}
+
+.cal-ai-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+}
+
+.cal-ai-meta {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #2f8cff;
+}
+
+.cal-ai-prompt {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.cal-ai-arena {
+  position: relative;
+  flex: 1;
+  min-height: 224px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-hover);
+  padding: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+}
+
+.cal-ai-btn {
+  position: absolute;
+  left: var(--ai-x, 50%);
+  top: var(--ai-y, 50%);
+  transform: translate(-50%, -50%);
+  min-width: 118px;
+  padding: 9px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cal-ai-btn:hover {
+  border-color: #2f8cff;
+}
+
+.cal-ai-btn-hit {
+  border-color: #2f8cff;
+  background: rgba(47, 140, 255, 0.22);
+}
+
+.cal-ai-btn-wrong {
+  border-color: var(--danger, #e5534b);
+  background: rgba(229, 83, 75, 0.2);
+}
+
+.cal-ai-card {
+  position: absolute;
+  left: var(--ai-x, 50%);
+  top: var(--ai-y, 50%);
+  transform: translate(-50%, -50%);
+  width: 148px;
+  padding: 12px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  user-select: none;
+  cursor: pointer;
+}
+
+.cal-ai-card-hit {
+  border-color: #2f8cff;
+  background: rgba(47, 140, 255, 0.22);
+}
+
+.cal-ai-vscroll {
+  width: 100%;
+  height: 184px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cal-ai-vrow {
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-hover);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cal-ai-vrow-target {
+  border-color: var(--border-strong);
+}
+
+.cal-ai-vrow-hit {
+  border-color: #2f8cff;
+  background: rgba(47, 140, 255, 0.24);
+}
+
+.cal-ai-hscroll {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  padding: 12px;
+  display: flex;
+  flex-direction: row;
+  gap: 10px;
+}
+
+.cal-ai-htile {
+  flex: 0 0 116px;
+  height: 92px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-hover);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.cal-ai-htile-target {
+  border-color: var(--border-strong);
+}
+
+.cal-ai-htile-hit {
+  border-color: #2f8cff;
+  background: rgba(47, 140, 255, 0.24);
+}
+
+.cal-ai-slider-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.cal-ai-slider-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.cal-ai-slider-val {
+  align-self: center;
+  font-size: 18px;
+  font-weight: 700;
+  color: #2f8cff;
+}
+
+.cal-ai-dnd-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  align-items: center;
+  width: 100%;
+}
+
+.cal-ai-dnd-src {
+  padding: 12px 22px;
+  border-radius: 8px;
+  border: 2px solid #2f8cff;
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: grab;
+  user-select: none;
+}
+
+.cal-ai-drop-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+}
+
+.cal-ai-drop-zone {
+  height: 92px;
+  border-radius: 10px;
+  border: 2px dashed var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cal-ai-drop-ok {
+  border-style: solid;
+  border-color: #2f8cff;
+  background: rgba(47, 140, 255, 0.24);
+}
+
+.cal-ai-drop-wrong {
+  border-style: solid;
+  border-color: var(--danger, #e5534b);
+  background: rgba(229, 83, 75, 0.2);
+}
+
+.cal-ai-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  max-width: 440px;
+  margin: 0 auto;
+}
+
+.cal-ai-form-field {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  align-items: center;
+  gap: 10px;
+}
+
+.cal-ai-form-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cal-ai-submit-row {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+
+.cal-ai-toggle-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  max-width: 440px;
+  margin: 0 auto;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.cal-ai-check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
 .cal-stage-os {
   align-items: center;
   justify-content: center;

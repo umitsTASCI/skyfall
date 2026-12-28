@@ -350,3 +350,28 @@ test("reflex fast path stays under the 50 ms local command budget", async () => 
   const summary = tracker.summary();
   assert.ok(summary.p95 < 50, `reflex p95 ${summary.p95}ms`);
 });
+
+test("planReflex parses tiny, pixel, line and half-page scroll commands", () => {
+  const state = world();
+  assert.deepEqual(planReflex("biraz aşağı kaydır", state)?.actions, [
+    { action: "scroll", direction: "down", amount: 45, unit: "pixels" },
+  ]);
+  assert.deepEqual(planReflex("hafif sağa kaydır", state)?.actions, [
+    { action: "scroll", direction: "right", amount: 45, unit: "pixels" },
+  ]);
+  assert.deepEqual(planReflex("aşağı 40px kaydır", state)?.actions, [
+    { action: "scroll", direction: "down", amount: 40, unit: "pixels" },
+  ]);
+  assert.deepEqual(planReflex("2 satır yukarı kaydır", state)?.actions, [
+    { action: "scroll", direction: "up", amount: 2, unit: "lines" },
+  ]);
+  assert.deepEqual(planReflex("yarım sayfa aşağı kaydır", state)?.actions, [
+    { action: "scroll", direction: "down", amount: 0.5, unit: "pages" },
+  ]);
+  assert.deepEqual(planReflex("scroll right 60px", state)?.actions, [
+    { action: "scroll", direction: "right", amount: 60, unit: "pixels" },
+  ]);
+  assert.deepEqual(planReflex("scroll down slightly", state)?.actions, [
+    { action: "scroll", direction: "down", amount: 45, unit: "pixels" },
+  ]);
+});

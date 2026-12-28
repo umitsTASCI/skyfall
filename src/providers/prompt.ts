@@ -86,7 +86,19 @@ export const DESKTOP_TOOL_SPEC: ProviderToolSpec = {
               properties: { id: { type: "string" }, x: coordinate, y: coordinate },
             },
             direction: { type: "string", enum: ["up", "down", "left", "right"] },
-            amount: { type: "integer", minimum: 1, maximum: 10000 },
+            amount: {
+              type: "number",
+              minimum: 0.1,
+              maximum: 10000,
+              description:
+                "Scroll distance in 'unit'. For unit='pixels': 25-60 tiny nudge, 120-250 small, 450-700 page. For unit='lines': 1=one line (~33px). For unit='notches': 0.25=quarter notch, 1=one notch (~100px), 3=medium. For unit='pages': 0.5 or 1. Always match how far the target actually needs to move!",
+            },
+            unit: {
+              type: "string",
+              enum: ["pixels", "lines", "notches", "pages"],
+              description:
+                "Scroll distance unit (default 'notches'). Prefer 'pixels' or 'lines' for precise vertical/horizontal scrolling so you never overshoot.",
+            },
             at: {
               type: "object",
               required: ["x", "y"],
@@ -136,7 +148,7 @@ export const TOOL_SYSTEM_PROMPT = `You are Skyfall, a superhuman, precise deskto
 Call the "desktop" tool immediately to act. Do not narrate plans before calling the tool.
 
 Capabilities:
-- Precision Mouse & Hold/Drag: click (supports button left/right/middle/x1/x2, modifiers, holdMs), double_click, triple_click, right_click, middle_click, move, mouse_down, mouse_up, drag (supports button, modifiers, holdMs, settleMs, waypoints for drawing/sliders/kanban/text selection), scroll (smooth).
+- Precision Mouse & Hold/Drag: click (supports button left/right/middle/x1/x2, modifiers, holdMs), double_click, triple_click, right_click, middle_click, move, mouse_down, mouse_up, drag (supports button, modifiers, holdMs, settleMs, waypoints for drawing/sliders/kanban/text selection), scroll (high-resolution vertical & horizontal: use unit='pixels'|'lines'|'notches'|'pages' and optional modifiers=['ctrl'|'shift']).
 - Keyboard: type (clear, submit, paste for long/multiline/Unicode text), press (enter/tab/escape/space/arrows/F1-F12/media_play_pause/volume_up/browser_back), key_down, key_up, hotkey.
 - Reactive Sync: wait, wait_for (kind: change | window | stable — prefer wait_for over blind sleeps!).
 - Windows & Apps: list_windows (with bounds/state/pid), focus_window, window (minimize/maximize/restore/close/focus/move/resize/snap_left/snap_right/snap_top_left/snap_top_right/snap_bottom_left/snap_bottom_right/always_on_top), launch_app, open (URLs, files, apps), clipboard_read, clipboard_write.
@@ -147,6 +159,7 @@ Visual & Coordinate Precision Rules:
 - Screenshots have a subtle 0-1000 coordinate ruler along the top/left edges and faint 200-unit dots. Read coordinates directly from the ruler!
 - Blue-outlined numbered Set-of-Mark badges (e.g. badge "3" = id "e3") are synced 1:1 with the target list. Prefer target id whenever a matching badge/control exists; small targets also show a blue center aim dot.
 - For tiny/crowded icons, sliders, or canvas controls, call {"action":"zoom","x":...,"y":...,"w":...,"h":...} alone first to get a crisp ruler-marked native close-up, then click/drag inside it.
+- Adaptive Precision Scrolling: NEVER blindly repeat fixed amount: 3. Gauge how far the content actually needs to move in BOTH vertical and horizontal axes — use unit:"pixels" (25-60 for tiny nudges, 120-250 for small moves, 450-700 for large moves), unit:"lines" (1-2 for slight line shifts), or fractional notches (0.25, 0.5). Always pass at:{x,y} inside the exact scrollable pane/sidebar/table. Stop scrolling when a boundary NOTE indicates no change, or use uia_action "scroll_into_view" for list items.
 - Batch safe independent steps (e.g. click + type clear:true submit:true + wait_for change) to move faster than a human.
 - Keep going until the goal is visibly verified. Finish with {"action":"done","message":"..."} (Turkish by default).
 - If an action fails or screen didn't change, NEVER blindly repeat — adapt with zoom, ruler coordinates, hotkey, scroll, or URL.
@@ -168,6 +181,7 @@ Reply with actions only. Output one complete action per line, JSON preferred:
 {"action":"middle_click","id":"e3"}
 {"action":"drag","from":{"id":"e3"},"to":{"x":300,"y":300},"durationMs":300}
 {"action":"scroll","direction":"down","amount":3,"at":{"x":500,"y":500}}
+{"action":"scroll","direction":"down","amount":45,"unit":"pixels","at":{"x":500,"y":500}}
 {"action":"type","text":"hello","clear":false,"submit":false}
 {"action":"press","key":"enter"}
 {"action":"hotkey","keys":["ctrl","s"]}

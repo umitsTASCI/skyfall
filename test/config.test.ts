@@ -531,6 +531,9 @@ test("mouse pointer settings default safely, validate bounds and coerce legacy c
     guardUserDrag: true,
     takeoverDistancePx: 200,
     wheelRestMs: 100,
+    precisionScroll: true,
+    scrollSensitivity: 1,
+    horizontalScrollSensitivity: 1,
   });
 
   const legacy = coerceConfig({ version: 1, general: { language: "tr" } });
@@ -558,6 +561,10 @@ test("mouse pointer settings default safely, validate bounds and coerce legacy c
   assert.equal(validateConfig(tuned).ok, true);
 
   assert.throws(() => mergeConfig(base, { mouse: { moveDurationMs: 19 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { scrollSensitivity: 0.1 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { scrollSensitivity: 3.1 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { horizontalScrollSensitivity: 0.1 } }), ConfigError);
+  assert.throws(() => mergeConfig(base, { mouse: { horizontalScrollSensitivity: 3.1 } }), ConfigError);
   assert.throws(() => mergeConfig(base, { mouse: { moveDurationMs: 3001 } }), ConfigError);
   assert.throws(() => mergeConfig(base, { mouse: { takeoverDistancePx: 19 } }), ConfigError);
   assert.throws(() => mergeConfig(base, { mouse: { takeoverDistancePx: 2001 } }), ConfigError);

@@ -381,7 +381,7 @@ export type CalibrationClickResult =
     }
   | { ok: false; code: string; message: string };
 
-export type CalibrationSuiteMode = "full" | "pointer" | "quick";
+export type CalibrationSuiteMode = "ai_vision" | "full" | "pointer" | "quick";
 
 export interface CalibrationCheckResult {
   id: string;
@@ -401,6 +401,14 @@ export interface CalibrationViewportPoint {
 export type CalibrationProbeRequest =
   | { op: "enable_accessibility" }
   | { op: "reset_calibration" }
+  | { op: "ai_vision_check" }
+  | {
+      op: "ai_vision_task";
+      task: string;
+      maxTurns?: number;
+      maxSteps?: number;
+      timeoutMs?: number;
+    }
   | {
       op: "pointer_move";
       fx: number;
@@ -441,6 +449,8 @@ export type CalibrationProbeRequest =
       fy: number;
       direction: "up" | "down" | "left" | "right";
       amount: number;
+      unit?: import("../protocol/actions.ts").ScrollUnit;
+      modifiers?: string[];
     }
   | { op: "key_press"; key: string }
   | { op: "key_type"; text: string; clear?: boolean; submit?: boolean; paste?: boolean }
@@ -488,6 +498,10 @@ export type CalibrationProbeResponse =
   | { ok: true; data: Record<string, unknown> }
   | { ok: false; code: string; message: string };
 
+export type UninstallAppResult =
+  | { ok: true }
+  | { ok: false; code: string; message: string };
+
 export interface OverlayCursorState {
   active: boolean;
 }
@@ -515,6 +529,7 @@ export interface SkyfallBridge {
   calibrateClick(point: { x: number; y: number }): Promise<CalibrationClickResult>;
   setCalibrationLock(active: boolean): Promise<CalibrationLockResult>;
   calibrationProbe(request: CalibrationProbeRequest): Promise<CalibrationProbeResponse>;
+  uninstallApp(options: { confirmed: boolean }): Promise<UninstallAppResult>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;
   startListening(): Promise<VoiceActionResult>;

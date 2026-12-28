@@ -44,6 +44,8 @@ export type ActionKind = (typeof ACTION_KINDS)[number];
 export type Point = { x: number; y: number };
 export type TargetRef = { id: string } | Point;
 export type ScrollDirection = "up" | "down" | "left" | "right";
+export const SCROLL_UNITS = ["pixels", "lines", "notches", "pages"] as const;
+export type ScrollUnit = (typeof SCROLL_UNITS)[number];
 export type MouseButton = "left" | "right" | "middle" | "x1" | "x2";
 export const WINDOW_OPS = [
   "minimize",
@@ -106,7 +108,9 @@ export type Action =
       action: "scroll";
       direction: ScrollDirection;
       amount: number;
+      unit?: ScrollUnit;
       at?: Point;
+      modifiers?: string[];
     }
   | { action: "type"; text: string; clear?: boolean; submit?: boolean; paste?: boolean }
   | { action: "press"; key: string }
@@ -242,6 +246,42 @@ function integerInRange(
   )
     fail(`${name} must be an integer between ${min} and ${max}.`);
   return value;
+}
+
+function numberInRange(
+  value: unknown,
+  name: string,
+  min: number,
+  max: number,
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < min ||
+    value > max
+  )
+    fail(`${name} must be a number between ${min} and ${max}.`);
+  return value;
+}
+
+function parseScrollUnit(value: string): ScrollUnit | null {
+  switch (value.trim().toLowerCase()) {
+    case "px":
+    case "pixel":
+    case "pixels":
+      return "pixels";
+    case "line":
+    case "lines":
+      return "lines";
+    case "notch":
+    case "notches":
+      return "notches";
+    case "page":
+    case "pages":
+      return "pages";
+    default:
+      return null;
+  }
 }
 
 function coordinate(value: unknown, name: string): number {
@@ -423,14 +463,31 @@ function normalizeJsonAction(input: unknown): Action {
       const amount =
         obj.amount === undefined
           ? 3
-          : integerInRange(obj.amount, "amount", 1, 10000);
+          : numberInRange(obj.amount, "amount", 0.1, 10000);
+      let unit: ScrollUnit | undefined;
+      if (obj.unit !== undefined) {
+        if (typeof obj.unit !== "string") fail("unit must be pixels, lines, notches or pages.");
+        const normalized = obj.unit.trim().toLowerCase();
+        if (!(SCROLL_UNITS as readonly string[]).includes(normalized)) {
+          fail("unit must be pixels, lines, notches or pages.");
+        }
+        unit = normalized as ScrollUnit;
+      }
+      const modifiers =
+        obj.modifiers === undefined
+          ? undefined
+          : Array.isArray(obj.modifiers)
+            ? obj.modifiers.filter((m): m is string => typeof m === "string" && m.trim().length > 0).slice(0, 4)
+            : fail("modifiers must be an array of strings.");
       const at =
         obj.at === undefined ? undefined : parsePointObject(obj.at, "at");
       return {
         action: "scroll",
         direction: direction as ScrollDirection,
         amount,
+        ...(unit === undefined ? {} : { unit }),
         ...(at === undefined ? {} : { at }),
+        ...(modifiers && modifiers.length > 0 ? { modifiers } : {}),
       };
     }
     case "type": {
@@ -717,15 +774,31 @@ function parseDslLine(line: string): Action {
       const direction = (parts[0] ?? "").toLowerCase();
       if (!["up", "down", "left", "right"].includes(direction))
         fail("scroll direction must be up, down, left or right.");
-      const amount =
-        parts[1] === undefined
-          ? 3
-          : integerInRange(Number(parts[1]), "amount", 1, 10000);
-      if (parts.length > 2) fail("scroll takes direction and optional amount.");
+      if (parts.length > 3) fail("scroll takes direction, optional amount and optional unit.");
+      let amount = 3;
+      let unit: ScrollUnit | undefined;
+      if (parts[1] !== undefined) {
+        const suffixMatch = /^(-?\d+(?:\.\d+)?)([a-z]+)$/i.exec(parts[1]);
+        if (suffixMatch) {
+          amount = numberInRange(Number(suffixMatch[1]), "amount", 0.1, 10000);
+          const parsedUnit = parseScrollUnit(suffixMatch[2] ?? "");
+          if (!parsedUnit) fail("scroll unit must be pixels, lines, notches or pages.");
+          unit = parsedUnit;
+          if (parts[2] !== undefined) fail("scroll unit already specified.");
+        } else {
+          amount = numberInRange(Number(parts[1]), "amount", 0.1, 10000);
+          if (parts[2] !== undefined) {
+            const parsedUnit = parseScrollUnit(parts[2]);
+            if (!parsedUnit) fail("scroll unit must be pixels, lines, notches or pages.");
+            unit = parsedUnit;
+          }
+        }
+      }
       return {
         action: "scroll",
         direction: direction as ScrollDirection,
         amount,
+        ...(unit === undefined ? {} : { unit }),
       };
     }
     case "type": {

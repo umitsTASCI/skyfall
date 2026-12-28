@@ -1,4 +1,5 @@
 import { installCursorLayer } from "./cursor-layer.ts";
+import { applyDomTranslations, normalizeLanguage, t, type AppLanguage } from "./i18n.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -85,30 +86,36 @@ let liveReplyText = "";
 let smoothedVoiceLevel = 0;
 let sheetOpen = false;
 
+function panelLang(): AppLanguage {
+  return normalizeLanguage(state?.config.general.language);
+}
+
 function setSheetOpen(open: boolean): void {
   sheetOpen = open;
   sheet.hidden = !open;
   shell.dataset.expanded = String(open);
   moreButton.setAttribute("aria-expanded", String(open));
   moreButton.classList.toggle("is-open", open);
-  moreButton.title = open ? "Kontrolleri kapat" : "Kontrolleri aç";
+  const lang = panelLang();
+  moreButton.title = t(lang, open ? "panel.controls_close" : "panel.controls_open");
   moreButton.setAttribute("aria-label", moreButton.title);
 }
 
 function livePhaseShortLabel(phase: VoicePhase): string {
+  const lang = panelLang();
   switch (phase) {
     case "starting":
-      return "Hazırlanıyor";
+      return t(lang, "panel.voice.starting");
     case "listening":
-      return "Dinliyor";
+      return t(lang, "panel.voice.listening");
     case "hearing":
-      return "Sizi duyuyorum";
+      return t(lang, "panel.voice.hearing");
     case "thinking":
-      return "Düşünüyor";
+      return t(lang, "panel.voice.thinking");
     case "speaking":
-      return "Yanıtlıyor";
+      return t(lang, "panel.voice.speaking");
     default:
-      return "Hazır";
+      return t(lang, "panel.ready");
   }
 }
 
@@ -191,47 +198,50 @@ function render(): void {
   modeLabel.dataset.mode = mode;
 
   // Pill
+  const lang = panelLang();
   let pillTone: "idle" | "active" | "warn" | "danger" | "ok" = "idle";
-  let pillLabel = "Hazır";
+  let pillLabel = t(lang, "panel.ready");
   if (killShowing) {
     pillTone = "danger";
-    pillLabel = "Durduruldu";
+    pillLabel = t(lang, "panel.pill.stopped");
   } else if (pendingApproval) {
     pillTone = "warn";
-    pillLabel = "Onay";
+    pillLabel = t(lang, "panel.pill.approval");
   } else if (voice.listening) {
     pillTone = voice.live.active && voice.live.muted ? "warn" : "active";
     pillLabel = voice.live.active
       ? voice.live.muted
-        ? "Sessiz"
+        ? t(lang, "panel.pill.muted")
         : livePhaseShortLabel(voice.live.phase)
-      : "Dinliyor";
+      : t(lang, "panel.voice.listening");
   } else if (busy) {
     pillTone = "active";
-    pillLabel = "Çalışıyor";
+    pillLabel = t(lang, "panel.pill.running");
   } else if (lastOutcome?.tone === "ok") {
     pillTone = "ok";
-    pillLabel = "Tamam";
+    pillLabel = t(lang, "panel.pill.done");
   }
   statusText.textContent = pillLabel;
   statusPill.dataset.tone = pillTone;
 
   // Status line
-  let line = "Hazır — bir görev yazın.";
+  let line = t(lang, "panel.status_idle");
   let lineTone: "idle" | "active" | "warn" | "danger" | "ok" = "idle";
   const blockers = active?.blockers ?? [];
   if (killShowing) {
-    line = "Acil durdurma tetiklendi — tüm eylemler kesildi.";
+    line = t(lang, "panel.line.kill");
     lineTone = "danger";
   } else if (pendingApproval) {
-    line = "Onay bekleniyor — eylem askıda.";
+    line = t(lang, "panel.line.approval");
     lineTone = "warn";
   } else if (busy) {
     if (lastLiveStep) {
       line = lastLiveStep;
     } else {
       const task = state.agent.currentTask ?? lastSubmittedTask;
-      line = task ? `Çalışıyor: ${truncate(task, 96)}` : "Görev çalışıyor…";
+      line = task
+        ? t(lang, "panel.line.running_task", { task: truncate(task, 96) })
+        : t(lang, "panel.line.running");
     }
     lineTone = "active";
   } else if (lastOutcome) {
@@ -239,17 +249,17 @@ function render(): void {
     lineTone = lastOutcome.tone;
   } else if (voice.listening) {
     if (voice.live.active && voice.live.muted) {
-      line = "Mikrofon sessiz — konuşma gönderilmiyor.";
+      line = t(lang, "panel.line.muted");
       lineTone = "warn";
     } else {
-      line = "Dinleniyor — konuşun.";
+      line = t(lang, "panel.line.listening");
       lineTone = "active";
     }
   } else if (!active) {
-    line = "Etkin sağlayıcı yok — Ayarlar'dan bir profil seçin.";
+    line = t(lang, "panel.line.no_provider");
     lineTone = "warn";
   } else if (blockers.length > 0) {
-    line = "Hazır değil — engelleri gidermek için Ayarlar'a gidin.";
+    line = t(lang, "panel.line.blocked");
     lineTone = "warn";
   }
   statusLine.textContent = line;
@@ -273,9 +283,9 @@ function render(): void {
   }
 
   // Composer state
-  runButton.textContent = busy ? "Durdur" : "Çalıştır";
+  runButton.textContent = t(lang, busy ? "panel.stop" : "panel.run");
   runButton.classList.toggle("is-busy", busy);
-  runButton.title = busy ? "Çalışan görevi durdur" : "Görevi çalıştır";
+  runButton.title = busy ? t(lang, "panel.stop") : t(lang, "panel.run");
   runButton.disabled = !busy && !active;
   taskInput.disabled = busy;
 
@@ -338,7 +348,7 @@ function render(): void {
   const speak = state.config.voice.speakReplies === true;
   const ttsOff = state.config.voice.tts === "off";
   const replySpoken = speak && !ttsOff;
-  replyModeValue.textContent = replySpoken ? "Sesli" : "Yazılı";
+  replyModeValue.textContent = t(panelLang(), replySpoken ? "panel.voice_mode" : "panel.text_mode");
   replyModeButton.setAttribute("aria-pressed", String(replySpoken));
   replyModeButton.disabled = ttsOff;
   replyModeButton.title = ttsOff
@@ -357,9 +367,9 @@ function render(): void {
           ? "Yerel Whisper"
           : "Otomatik";
   menuVoiceValue.textContent = !voice.enabled
-    ? "Kapalı"
+    ? t(lang, "panel.off")
     : live.active
-      ? `${backendLabel} · ${live.muted ? "Sessiz" : livePhaseShortLabel(live.phase)}`
+      ? `${backendLabel} · ${live.muted ? t(lang, "panel.pill.muted") : livePhaseShortLabel(live.phase)}`
       : backendLabel;
   menuHotkey.textContent = voice.hotkey || "—";
 
@@ -368,15 +378,15 @@ function render(): void {
   const memoryCount = memory.facts.length + memory.preferences.length;
   const sessionCount = memory.session.entries.length;
   if (!memory.enabled) {
-    memoryLabel.textContent = "Hafıza kapalı";
-    memoryLabel.title = "Hafıza kapalı (Ayarlar → Ajan Davranışı)";
+    memoryLabel.textContent = t(lang, "panel.memory_off");
+    memoryLabel.title = t(lang, "panel.memory_off");
   } else {
     memoryLabel.textContent =
       memoryCount > 0
-        ? `Hafıza · ${memoryCount}`
+        ? `${t(lang, "panel.memory")} · ${memoryCount}`
         : memory.persistent
-          ? "Hafıza · yerel"
-          : "Hafıza · oturum";
+          ? t(lang, "panel.memory_local")
+          : t(lang, "panel.memory_session");
     memoryLabel.title = `${memory.persistent ? "Şifreli yerel hafıza" : "Oturum belleği"} · ${memoryCount} öğretilen${
       sessionCount > 0 ? ` · ${sessionCount} mesaj` : ""
     }`;
@@ -411,11 +421,18 @@ function tickApproval(): void {
 
 /* ---------- State + events ---------- */
 
+let appliedPanelLang: AppLanguage | null = null;
+
 function applyState(next: HostState): void {
   state = next;
   busy = next.agent.running;
   liveCaption = next.voice.live.active ? (next.voice.live.partial ?? "") : "";
   document.documentElement.dataset.theme = resolveTheme(next.config.general.theme);
+  const lang = normalizeLanguage(next.config.general.language);
+  if (appliedPanelLang !== lang) {
+    appliedPanelLang = lang;
+    applyDomTranslations(document, lang);
+  }
   if (!next.agent.running) {
     pendingApproval = null;
     approveButton.disabled = false;

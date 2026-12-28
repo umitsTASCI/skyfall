@@ -7,6 +7,7 @@ import type {
   CalibrationLockResult,
   CalibrationProbeRequest,
   CalibrationProbeResponse,
+  UninstallAppResult,
   ConfigFileExportResult,
   ConfigFileImportResult,
   ConfigUpdateResult,
@@ -68,6 +69,8 @@ const api: SkyfallBridge = {
     invoke("skyfall:calibration-lock", active) as Promise<CalibrationLockResult>,
   calibrationProbe: (request: CalibrationProbeRequest) =>
     invoke("skyfall:calibration-probe", request) as Promise<CalibrationProbeResponse>,
+  uninstallApp: (options: { confirmed: boolean }) =>
+    invoke("skyfall:uninstall-app", options) as Promise<UninstallAppResult>,
   run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
   cancel: () => invoke("skyfall:cancel") as Promise<void>,
   startListening: () => invoke("skyfall:voice-listen") as Promise<VoiceActionResult>,

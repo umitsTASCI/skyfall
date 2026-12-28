@@ -178,6 +178,11 @@ export async function runGeminiActions(
             from,
             to,
             ...(action.durationMs === undefined ? {} : { durationMs: action.durationMs }),
+            ...(action.button === undefined ? {} : { button: action.button }),
+            ...(action.modifiers === undefined ? {} : { modifiers: action.modifiers }),
+            ...(action.holdMs === undefined ? {} : { holdMs: action.holdMs }),
+            ...(action.settleMs === undefined ? {} : { settleMs: action.settleMs }),
+            ...(action.waypoints === undefined ? {} : { waypoints: action.waypoints }),
           };
           break;
         }

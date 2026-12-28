@@ -1,7 +1,7 @@
 import type { Action, Point } from "../protocol/actions.ts";
 import type { ActionExecutor, ActionObservation, ExecutionContext } from "../core/executor.ts";
 import type { HelperInput, WindowListResult } from "./helper-client.ts";
-import { PointerError, type SkyfallPointer } from "./pointer.ts";
+import { PointerError, computeScrollDelta, type SkyfallPointer } from "./pointer.ts";
 
 function roundPoint(point: Point): { x: number; y: number } {
   return {
@@ -57,7 +57,11 @@ export class NativeExecutor implements ActionExecutor {
     context: ExecutionContext,
   ): Promise<ActionObservation | void> {
     if (context.dryRun) return;
-    if (this.pointer && (await this.tryPointer(this.pointer, action, target))) return;
+    if (this.pointer) {
+      const pointerOutcome = await this.tryPointer(this.pointer, action, target);
+      if (pointerOutcome === true) return;
+      if (pointerOutcome !== false) return pointerOutcome;
+    }
     let payload: HelperInput;
     switch (action.action) {
       case "move": {
@@ -91,6 +95,10 @@ export class NativeExecutor implements ActionExecutor {
           direction: action.direction,
           amount: action.amount,
           ...(action.at ? { at: roundPoint(action.at) } : {}),
+          ...(action.unit
+            ? { unit: action.unit, totalDelta: computeScrollDelta(action.amount, action.unit, 1) }
+            : {}),
+          ...(action.modifiers && action.modifiers.length > 0 ? { modifiers: action.modifiers } : {}),
         };
         break;
       case "mouse_down":
@@ -368,7 +376,7 @@ export class NativeExecutor implements ActionExecutor {
     pointer: SkyfallPointer,
     action: Action,
     target: Point | null,
-  ): Promise<boolean> {
+  ): Promise<boolean | ActionObservation> {
     try {
       switch (action.action) {
         case "move": {
@@ -433,12 +441,18 @@ export class NativeExecutor implements ActionExecutor {
           return true;
         }
         case "scroll": {
-          await pointer.scroll(
+          const res = await pointer.scroll(
             action.direction,
             action.amount,
             action.at ? asPoint(action.at, "scroll.at") : undefined,
+            {
+              ...(action.unit ? { unit: action.unit } : {}),
+              ...(action.modifiers && action.modifiers.length > 0 ? { modifiers: action.modifiers } : {}),
+            },
           );
-          return true;
+          return {
+            summary: `scrolled ${action.direction} ${action.amount} ${action.unit ?? "notches"} (delta ${res.totalDelta})`,
+          };
         }
         default:
           return false;

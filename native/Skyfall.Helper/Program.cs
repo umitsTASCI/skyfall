@@ -1055,36 +1055,123 @@ internal static class Program
         };
     }
 
+    private static List<int> BuildScrollPulses(int totalDelta, bool humanized, int stepDelayMs)
+    {
+        var pulses = new List<int>();
+        if (totalDelta <= 36)
+        {
+            if (humanized && totalDelta >= 28 && stepDelayMs > 0)
+            {
+                int first = totalDelta / 2;
+                pulses.Add(first);
+                pulses.Add(totalDelta - first);
+            }
+            else
+            {
+                pulses.Add(totalDelta);
+            }
+            return pulses;
+        }
+
+        int count;
+        if (humanized && stepDelayMs > 0)
+        {
+            int chunk = totalDelta <= 180 ? 24 : totalDelta <= 600 ? 48 : 96;
+            count = Math.Clamp((int)Math.Ceiling(totalDelta / (double)chunk), 2, 28);
+        }
+        else
+        {
+            count = totalDelta <= 120 ? 1 : Math.Clamp((int)Math.Ceiling(totalDelta / 120.0), 2, 24);
+        }
+
+        if (count <= 1)
+        {
+            pulses.Add(totalDelta);
+            return pulses;
+        }
+
+        if (count >= 4 && humanized)
+        {
+            var weights = new double[count];
+            double weightSum = 0;
+            for (int i = 0; i < count; i++)
+            {
+                weights[i] = 0.65 + 0.7 * Math.Sin(Math.PI * (i + 0.5) / count);
+                weightSum += weights[i];
+            }
+            int assigned = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int share = Math.Max(1, (int)Math.Floor((totalDelta * weights[i]) / weightSum));
+                pulses.Add(share);
+                assigned += share;
+            }
+            int diff = totalDelta - assigned;
+            int idx = count / 2;
+            while (diff != 0)
+            {
+                if (diff > 0)
+                {
+                    pulses[idx]++;
+                    diff--;
+                }
+                else if (pulses[idx] > 1)
+                {
+                    pulses[idx]--;
+                    diff++;
+                }
+                idx = (idx + 1) % count;
+            }
+            return pulses;
+        }
+
+        int baseShare = totalDelta / count;
+        int rem = totalDelta % count;
+        for (int i = 0; i < count; i++)
+        {
+            pulses.Add(baseShare + (i < rem ? 1 : 0));
+        }
+        return pulses;
+    }
+
     private static object PointerWheelSmooth(JsonElement payload)
     {
         if (!IsArmed())
             throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before scrolling.");
         string direction = RequiredString(payload, "direction").ToLowerInvariant();
-        int amount = (int)Math.Clamp(OptionalNumber(payload, "amount", 3), 1, 100);
-        bool humanized = OptionalBool(payload, "humanized", true);
-        int stepDelayMs = (int)Math.Clamp(OptionalNumber(payload, "stepDelayMs", humanized ? 24 : 0), 0, 500);
-        bool horizontal = direction is "left" or "right";
-        int sign = direction is "up" or "right" ? 1 : -1;
         if (direction is not ("up" or "down" or "left" or "right"))
             throw new HelperException("invalid_action", "direction must be up, down, left or right.");
+        int amount = (int)Math.Clamp(OptionalNumber(payload, "amount", 3), 1, 100);
+        int requestedTotal = (int)Math.Round(OptionalNumber(payload, "totalDelta", 0));
+        int totalDelta = requestedTotal > 0 ? Math.Clamp(requestedTotal, 10, 120000) : amount * 120;
+        bool humanized = OptionalBool(payload, "humanized", true);
+        int stepDelayMs = (int)Math.Clamp(OptionalNumber(payload, "stepDelayMs", humanized ? 18 : 0), 0, 500);
+        bool horizontal = direction is "left" or "right";
+        int sign = direction is "up" or "right" ? 1 : -1;
+        List<ushort> mods = ParseModifierVks(payload);
+        List<int> pulseList = BuildScrollPulses(totalDelta, humanized, stepDelayMs);
 
         if (!_dryRun)
         {
-            if (humanized && amount > 1 && stepDelayMs > 0)
+            try
             {
-                for (int i = 0; i < amount; i++)
+                if (mods.Count > 0) HoldModifiers(mods);
+                for (int i = 0; i < pulseList.Count; i++)
                 {
                     if (!IsArmed()) throw new HelperException("kill_switch_active", "Kill switch interrupted scroll.");
-                    RawSend(new[] { MouseWheel(sign * 120, horizontal) });
-                    if (i < amount - 1) Thread.Sleep(stepDelayMs + Random.Shared.Next(0, 8));
+                    RawSend(new[] { MouseWheel(sign * pulseList[i], horizontal) });
+                    if (i < pulseList.Count - 1 && stepDelayMs > 0)
+                    {
+                        Thread.Sleep(stepDelayMs + (humanized ? Random.Shared.Next(0, 6) : 0));
+                    }
                 }
             }
-            else
+            finally
             {
-                RawSend(new[] { MouseWheel(sign * 120 * amount, horizontal) });
+                if (mods.Count > 0) ReleaseModifiers(mods);
             }
         }
-        return new { performed = true, direction, amount, humanized, dryRun = _dryRun };
+        return new { performed = true, direction, amount, totalDelta, pulses = pulseList.Count, humanized, dryRun = _dryRun };
     }
 
     private static uint PointerButtonFlag(string button, bool down)
@@ -1162,17 +1249,25 @@ internal static class Program
         if (payload.ValueKind != JsonValueKind.Object)
             throw new HelperException("invalid_action", "pointer_wheel payload must be an object.");
         string direction = RequiredString(payload, "direction").ToLowerInvariant();
+        if (direction is not ("up" or "down" or "left" or "right"))
+            throw new HelperException("invalid_action", "direction must be up, down, left or right.");
         int amount = (int)Math.Clamp(OptionalNumber(payload, "amount", 3), 1, 10000);
-        INPUT wheel = direction switch
+        int requestedTotal = (int)Math.Round(OptionalNumber(payload, "totalDelta", 0));
+        int wheelDelta = requestedTotal > 0 ? Math.Clamp(requestedTotal, 10, 120000) : Math.Abs(120 * amount);
+        bool horizontal = direction is "left" or "right";
+        int sign = direction is "up" or "right" ? 1 : -1;
+        List<ushort> mods = ParseModifierVks(payload);
+        INPUT wheel = MouseWheel(sign * wheelDelta, horizontal);
+        try
         {
-            "up" => MouseWheel(Math.Abs(120 * amount)),
-            "down" => MouseWheel(-Math.Abs(120 * amount)),
-            "right" => MouseWheel(Math.Abs(120 * amount), horizontal: true),
-            "left" => MouseWheel(-Math.Abs(120 * amount), horizontal: true),
-            _ => throw new HelperException("invalid_action", "direction must be up, down, left or right."),
-        };
-        Emit(wheel);
-        return new { performed = true, direction, amount, dryRun = _dryRun };
+            if (!_dryRun && mods.Count > 0) HoldModifiers(mods);
+            Emit(wheel);
+        }
+        finally
+        {
+            if (!_dryRun && mods.Count > 0) ReleaseModifiers(mods);
+        }
+        return new { performed = true, direction, amount, totalDelta = wheelDelta, dryRun = _dryRun };
     }
 
     // ---------- System cursor visibility (desktop ring cursor) ----------
@@ -1350,21 +1445,28 @@ internal static class Program
             case "scroll":
             {
                 string direction = RequiredString(action, "direction").ToLowerInvariant();
+                if (direction is not ("up" or "down" or "left" or "right"))
+                    throw new HelperException("invalid_action", "direction must be up, down, left or right.");
                 int amount = (int)Math.Clamp(OptionalNumber(action, "amount", 3), 1, 10000);
+                int requestedTotal = (int)Math.Round(OptionalNumber(action, "totalDelta", 0));
+                int wheelDelta = requestedTotal > 0 ? Math.Clamp(requestedTotal, 10, 120000) : Math.Abs(120 * amount);
+                bool horizontal = direction is "left" or "right";
+                int sign = direction is "up" or "right" ? 1 : -1;
                 if (action.TryGetProperty("at", out JsonElement at) && at.ValueKind == JsonValueKind.Object)
                 {
                     Emit(MouseAbsMove(RequiredInt(at, "x", 0, 1000), RequiredInt(at, "y", 0, 1000)));
                 }
-                INPUT wheel = direction switch
+                List<ushort> mods = ParseModifierVks(action);
+                try
                 {
-                    "up" => MouseWheel(Math.Abs(120 * amount)),
-                    "down" => MouseWheel(-Math.Abs(120 * amount)),
-                    "right" => MouseWheel(Math.Abs(120 * amount), horizontal: true),
-                    "left" => MouseWheel(-Math.Abs(120 * amount), horizontal: true),
-                    _ => throw new HelperException("invalid_action", "direction must be up, down, left or right."),
-                };
-                Emit(wheel);
-                return new { performed = true, dryRun = _dryRun };
+                    if (!_dryRun && mods.Count > 0) HoldModifiers(mods);
+                    Emit(MouseWheel(sign * wheelDelta, horizontal));
+                }
+                finally
+                {
+                    if (!_dryRun && mods.Count > 0) ReleaseModifiers(mods);
+                }
+                return new { performed = true, totalDelta = wheelDelta, dryRun = _dryRun };
             }
             case "mouse_down":
             case "mouse_up":

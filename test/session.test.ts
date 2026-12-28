@@ -669,3 +669,80 @@ test("failed text-only retry reports the retry error", async () => {
   assert.equal(prompts.length, 2);
   assert.equal(prompts[1]?.images, undefined);
 });
+
+test("tool loop emits boundary note when scroll causes no frame change and distinguishes directions", async () => {
+  const seenUserNotes: string[] = [];
+  const seenToolResults: string[] = [];
+  let turnNum = 0;
+  const provider = {
+    id: "tool-scroll",
+    model: "tool-scroll",
+    supportsVision: true,
+    async *stream() {},
+    async turn(req: { messages: Array<{ role: string; content?: string | null }> }) {
+      turnNum++;
+      const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+      if (lastUser?.content) seenUserNotes.push(lastUser.content);
+      const lastTool = [...req.messages].reverse().find((m) => m.role === "tool");
+      if (lastTool?.content) seenToolResults.push(lastTool.content);
+      if (turnNum === 1) {
+        return {
+          text: "",
+          toolCalls: [
+            {
+              id: "c1",
+              name: "desktop",
+              argumentsJson: JSON.stringify({
+                steps: [{ action: "scroll", direction: "down", amount: 40, unit: "pixels" }],
+              }),
+            },
+          ],
+        };
+      }
+      if (turnNum === 2) {
+        return {
+          text: "",
+          toolCalls: [
+            {
+              id: "c2",
+              name: "desktop",
+              argumentsJson: JSON.stringify({
+                steps: [{ action: "scroll", direction: "up", amount: 40, unit: "pixels" }],
+              }),
+            },
+          ],
+        };
+      }
+      return {
+        text: "",
+        toolCalls: [
+          {
+            id: "c3",
+            name: "desktop",
+            argumentsJson: JSON.stringify({ steps: [{ action: "done", message: "ok" }] }),
+          },
+        ],
+      };
+    },
+  };
+
+  const result = await new AgentSession({
+    provider,
+    executor: new DryRunExecutor(),
+    mode: "live",
+    getWorld: () => world(),
+  }).run("kaydır");
+  assert.equal(result.status, "done");
+  assert.ok(
+    seenUserNotes[1]?.includes("Previous scroll (down) produced no visible screen change"),
+    `expected boundary note on turn 2, got: ${seenUserNotes[1]}`,
+  );
+  assert.ok(
+    seenUserNotes[2]?.includes("Previous scroll (up) produced no visible screen change"),
+    `expected boundary note for up on turn 3, got: ${seenUserNotes[2]}`,
+  );
+  assert.ok(
+    !seenToolResults[1]?.includes("WARNING: Screen did not change after repeating this action"),
+    `opposite scroll direction must not trigger duplicate-action warning: ${seenToolResults[1]}`,
+  );
+});
