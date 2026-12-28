@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="tr" data-theme="dark">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta
@@ -12,15 +12,15 @@
   </head>
   <body>
     <div id="panel-root" class="panel-root">
-      <section id="panel-shell" class="panel-shell" data-expanded="false" aria-label="Skyfall yüzen panel">
+      <section id="panel-shell" class="panel-shell" data-expanded="false" aria-label="Skyfall floating panel">
         <div id="panel-content" class="panel-content">
           <form id="panel-form" class="panel-form" autocomplete="off">
             <button
               id="panel-open-main"
               class="panel-brand"
               type="button"
-              title="Ana pencereyi aç"
-              aria-label="Ana pencereyi aç"
+              title="Open main window"
+              aria-label="Open main window"
             >
               <svg class="panel-mark" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M4.6 7.6 12 14.4l7.4-6.8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
@@ -33,18 +33,18 @@
               class="panel-input"
               type="text"
               maxlength="4000"
-              placeholder="Skyfall'a sor veya söyle…"
-              aria-label="Görev"
+              placeholder="Ask or tell Skyfall…"
+              aria-label="Task"
               data-i18n-placeholder="panel.placeholder"
               spellcheck="false"
             />
-            <button id="panel-run-button" class="panel-run" type="submit" title="Görevi çalıştır" data-i18n="panel.run">Çalıştır</button>
+            <button id="panel-run-button" class="panel-run" type="submit" title="Run task" data-i18n="panel.run">Run</button>
             <button
               id="panel-mic-button"
               class="panel-mic"
               type="button"
-              title="Sesli komut"
-              aria-label="Sesli komut"
+              title="Voice command"
+              aria-label="Voice command"
               aria-pressed="false"
             >
               <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -56,8 +56,8 @@
               id="panel-more"
               class="panel-more"
               type="button"
-              title="Kontrolleri aç"
-              aria-label="Kontrolleri aç"
+              title="Open controls"
+              aria-label="Open controls"
               aria-expanded="false"
             >
               <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -76,7 +76,7 @@
             <span class="panel-telemetry-spacer" aria-hidden="true"></span>
             <span id="panel-status-pill" class="panel-pill" data-tone="idle">
               <span class="panel-pill-dot" aria-hidden="true"></span>
-              <span id="panel-status-text" data-i18n="panel.ready">Hazır</span>
+              <span id="panel-status-text" data-i18n="panel.ready">Ready</span>
             </span>
           </div>
 
@@ -84,7 +84,7 @@
             <span class="panel-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
             <span class="panel-voice-body">
               <span class="panel-voice-head">
-                <span id="panel-voice-phase" class="panel-voice-phase">Dinliyor</span>
+                <span id="panel-voice-phase" class="panel-voice-phase">Listening</span>
                 <span id="panel-voice-partial" class="panel-voice-partial" hidden></span>
               </span>
               <span id="panel-voice-duck" class="panel-voice-duck" hidden></span>
@@ -95,8 +95,8 @@
               id="panel-voice-stop"
               class="panel-voice-stop"
               type="button"
-              title="Canlı dinlemeyi bitir"
-              aria-label="Canlı dinlemeyi bitir"
+              title="Stop live listening"
+              aria-label="Stop live listening"
             ></button>
           </div>
 
@@ -107,51 +107,51 @@
 
           <div id="panel-sheet" class="panel-sheet" hidden>
             <div class="panel-sheet-head">
-              <span class="panel-sheet-label" data-i18n="panel.status">DURUM</span>
+              <span class="panel-sheet-label" data-i18n="panel.status">STATUS</span>
               <span class="panel-sheet-rule" aria-hidden="true"></span>
             </div>
-            <div id="panel-status-line" class="panel-status-line" data-tone="idle">Hazır — bir görev yazın.</div>
+            <div id="panel-status-line" class="panel-status-line" data-tone="idle">Ready — type a task.</div>
 
             <div class="panel-menu">
-              <button id="panel-menu-provider" class="panel-row" type="button" title="Sağlayıcı ve model seç">
+              <button id="panel-menu-provider" class="panel-row" type="button" title="Choose provider and model">
                 <span class="panel-row-key" aria-hidden="true">01</span>
-                <span class="panel-row-label" data-i18n="panel.menu.ai">Yapay zekâ</span>
-                <span class="panel-row-value" data-i18n="panel.menu.change">Değiştir</span>
+                <span class="panel-row-label" data-i18n="panel.menu.ai">AI</span>
+                <span class="panel-row-value" data-i18n="panel.menu.change">Change</span>
                 <svg class="panel-chevron" viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
               </button>
-              <button id="panel-menu-voice" class="panel-row" type="button" title="Ses ayarları">
+              <button id="panel-menu-voice" class="panel-row" type="button" title="Voice settings">
                 <span class="panel-row-key" aria-hidden="true">02</span>
-                <span class="panel-row-label" data-i18n="panel.menu.voice">Ses</span>
-                <span id="panel-menu-voice-value" class="panel-row-value">Kapalı</span>
+                <span class="panel-row-label" data-i18n="panel.menu.voice">Voice</span>
+                <span id="panel-menu-voice-value" class="panel-row-value">Off</span>
                 <svg class="panel-chevron" viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
               </button>
-              <button id="panel-reply-mode" class="panel-row panel-row-action" type="button" title="Yanıtları yazılı göster" aria-pressed="false">
+              <button id="panel-reply-mode" class="panel-row panel-row-action" type="button" title="Show text replies" aria-pressed="false">
                 <span class="panel-row-key" aria-hidden="true">03</span>
-                <span class="panel-row-label" data-i18n="panel.menu.reply">Yanıt</span>
-                <span id="panel-reply-mode-value" class="panel-row-value">Yazılı</span>
+                <span class="panel-row-label" data-i18n="panel.menu.reply">Reply</span>
+                <span id="panel-reply-mode-value" class="panel-row-value">Text</span>
                 <span class="panel-toggle" aria-hidden="true"><i></i></span>
               </button>
               <div class="panel-row panel-row-static">
                 <span class="panel-row-key" aria-hidden="true">04</span>
-                <span class="panel-row-label" data-i18n="panel.menu.hotkey">Kısayol</span>
+                <span class="panel-row-label" data-i18n="panel.menu.hotkey">Hotkey</span>
                 <span id="panel-menu-hotkey" class="panel-row-value">Ctrl+Shift+Space</span>
               </div>
-              <button id="panel-settings" class="panel-row" type="button" title="Tüm ayarları aç">
+              <button id="panel-settings" class="panel-row" type="button" title="Open all settings">
                 <span class="panel-row-key" aria-hidden="true">05</span>
-                <span class="panel-row-label" data-i18n="panel.menu.settings">Ayarlar</span>
-                <span class="panel-row-value" data-i18n="panel.menu.all">Tümü</span>
+                <span class="panel-row-label" data-i18n="panel.menu.settings">Settings</span>
+                <span class="panel-row-value" data-i18n="panel.menu.all">All</span>
                 <svg class="panel-chevron" viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
               </button>
-              <button id="panel-menu-authority" class="panel-row" type="button" title="Tüm yetkileri ve izinleri göster">
+              <button id="panel-menu-authority" class="panel-row" type="button" title="Show all permissions and rules">
                 <span class="panel-row-key" aria-hidden="true">06</span>
-                <span class="panel-row-label" data-i18n="panel.menu.authority">Yetkiler</span>
-                <span class="panel-row-value" data-i18n="panel.menu.all">Tümü</span>
+                <span class="panel-row-label" data-i18n="panel.menu.authority">Permissions</span>
+                <span class="panel-row-value" data-i18n="panel.menu.all">All</span>
                 <svg class="panel-chevron" viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
@@ -159,10 +159,10 @@
             </div>
 
             <div class="panel-foot">
-              <span id="panel-memory" class="panel-memory" title="Yerel şifreli hafıza" data-i18n="panel.memory">Hafıza</span>
+              <span id="panel-memory" class="panel-memory" title="Local encrypted memory" data-i18n="panel.memory">Memory</span>
               <span class="panel-foot-spacer" aria-hidden="true"></span>
-              <button id="panel-new-session" class="panel-link" type="button" title="Yeni oturum başlat; önceki sohbet bağlamdan çıkar" data-i18n="panel.new_session">Yeni oturum</button>
-              <button id="panel-hide" class="panel-link panel-hide" type="button" title="Paneli gizle" aria-label="Paneli gizle" data-i18n="panel.hide">Gizle</button>
+              <button id="panel-new-session" class="panel-link" type="button" title="Start a new session; clears previous conversation context" data-i18n="panel.new_session">New session</button>
+              <button id="panel-hide" class="panel-link panel-hide" type="button" title="Hide panel" aria-label="Hide panel" data-i18n="panel.hide">Hide</button>
             </div>
           </div>
 
@@ -170,24 +170,24 @@
 
           <div id="panel-blocker" class="panel-banner panel-banner-warn" hidden>
             <span id="panel-blocker-text" class="panel-banner-text"></span>
-            <button id="panel-blocker-action" class="panel-banner-button" type="button">Ayarlar</button>
+            <button id="panel-blocker-action" class="panel-banner-button" type="button">Settings</button>
           </div>
 
-          <div id="panel-approval" class="panel-approval" hidden role="alertdialog" aria-label="Eylem onayı">
+          <div id="panel-approval" class="panel-approval" hidden role="alertdialog" aria-label="Action approval">
             <div class="panel-approval-head">
-              <span class="panel-approval-title">Onay gerekli</span>
+              <span class="panel-approval-title">Approval required</span>
               <span id="panel-approval-countdown" class="panel-approval-countdown"></span>
             </div>
             <div id="panel-approval-action" class="panel-approval-action"></div>
             <div class="panel-approval-actions">
-              <button id="panel-deny" class="panel-btn panel-btn-ghost" type="button">Reddet</button>
-              <button id="panel-approve" class="panel-btn panel-btn-primary" type="button">Onayla</button>
+              <button id="panel-deny" class="panel-btn panel-btn-ghost" type="button">Deny</button>
+              <button id="panel-approve" class="panel-btn panel-btn-primary" type="button">Approve</button>
             </div>
           </div>
 
           <div id="panel-kill" class="panel-banner panel-banner-danger" hidden role="alert">
-            <span class="panel-banner-text" data-i18n="panel.kill_banner">Acil durdurma tetiklendi — tüm eylemler durdu.</span>
-            <button id="panel-rearm" class="panel-banner-button" type="button" data-i18n="kill.rearm">Yeniden kur</button>
+            <span class="panel-banner-text" data-i18n="panel.kill_banner">Kill switch triggered — all actions stopped.</span>
+            <button id="panel-rearm" class="panel-banner-button" type="button" data-i18n="kill.rearm">Re-arm</button>
           </div>
         </div>
       </section>

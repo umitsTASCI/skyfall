@@ -1,4 +1,5 @@
-import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, copyFile, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export class VaultError extends Error {
@@ -33,6 +34,8 @@ export interface SecretVault {
   // Preserve an unreadable vault file as a backup and continue with a fresh
   // empty vault so later saves can succeed.
   recoverUnreadable?(): MaybePromise<string | null>;
+  // Permanently remove vault files (including rolling backups) for local data erasure.
+  clearAll?(): MaybePromise<void>;
 }
 
 const VAULT_FORMAT = "skyfall-vault";
@@ -146,6 +149,23 @@ export class FileSecretVault implements SecretVault {
     });
   }
 
+  async clearAll(): Promise<void> {
+    return this.enqueue(async () => {
+      for (const target of [this.path, `${this.path}.bak`]) {
+        try {
+          await unlink(target);
+        } catch (error) {
+          if (!isNotFound(error)) {
+            throw new VaultError("Encrypted vault could not be deleted.");
+          }
+        }
+      }
+      this.keys = {};
+      this.loaded = true;
+      this.loading = null;
+    });
+  }
+
   private async freeBackupPath(): Promise<string> {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const base = `${this.path}.unreadable-${stamp}`;
@@ -238,12 +258,36 @@ export class FileSecretVault implements SecretVault {
       alg: VAULT_ALG,
       data,
     })}\n`;
+    const temp = `${this.path}.${process.pid}.${randomUUID()}.tmp`;
+    let handle: Awaited<ReturnType<typeof open>> | null = null;
     try {
       await mkdir(dirname(this.path), { recursive: true });
-      const temp = `${this.path}.${process.pid}.tmp`;
-      await writeFile(temp, payload, { encoding: "utf8", mode: 0o600 });
+      handle = await open(temp, "w", 0o600);
+      await handle.writeFile(payload, { encoding: "utf8" });
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      try {
+        await copyFile(this.path, `${this.path}.bak`);
+      } catch (error) {
+        if (!isNotFound(error)) {
+          // Best-effort rolling backup; never fail a valid save.
+        }
+      }
       await rename(temp, this.path);
     } catch {
+      if (handle) {
+        try {
+          await handle.close();
+        } catch {
+          // Ignore close failure.
+        }
+      }
+      try {
+        await unlink(temp);
+      } catch {
+        // Ignore cleanup failure.
+      }
       throw new VaultError("Encrypted vault could not be saved.");
     }
   }

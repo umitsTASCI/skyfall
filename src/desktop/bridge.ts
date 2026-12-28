@@ -502,6 +502,10 @@ export type UninstallAppResult =
   | { ok: true }
   | { ok: false; code: string; message: string };
 
+export type WipeLocalDataResult =
+  | { ok: true; state: HostState }
+  | { ok: false; code: string; message: string };
+
 export interface OverlayCursorState {
   active: boolean;
 }
@@ -530,6 +534,7 @@ export interface SkyfallBridge {
   setCalibrationLock(active: boolean): Promise<CalibrationLockResult>;
   calibrationProbe(request: CalibrationProbeRequest): Promise<CalibrationProbeResponse>;
   uninstallApp(options: { confirmed: boolean }): Promise<UninstallAppResult>;
+  wipeLocalData(options: { confirmed: boolean }): Promise<WipeLocalDataResult>;
   run(task: string): Promise<RunAccepted>;
   cancel(): Promise<void>;
   startListening(): Promise<VoiceActionResult>;

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { basename, isAbsolute, normalize, join, resolve } from "node:path";
 
 export interface UninstallTargets {
@@ -45,6 +45,14 @@ export function isSafeSkyfallTargetPath(targetPath: string): boolean {
   if (!isDir && !isShortcut) return false;
   // Never allow deleting a developer git checkout.
   if (isDir && existsSync(join(stripped, ".git"))) return false;
+  // Never follow symlinks/junctions during deletion.
+  if (existsSync(stripped)) {
+    try {
+      if (lstatSync(stripped).isSymbolicLink()) return false;
+    } catch {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -121,6 +129,10 @@ export function buildUninstallScript(
     "  if ($parts.Count -lt 3) { return $false }",
     "  if ([IO.Path]::GetFileName($full) -ine 'Skyfall') { return $false }",
     "  if (Test-Path -LiteralPath (Join-Path $full '.git')) { return $false }",
+    "  if (Test-Path -LiteralPath $full) {",
+    "    $item = Get-Item -LiteralPath $full -Force",
+    "    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }",
+    "  }",
     "  return $true",
     "}",
     "",

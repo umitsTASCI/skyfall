@@ -58,13 +58,19 @@ Local-first, model-agnostic voice and screen desktop agent for Windows.
 
 ## Quick start
 
+- **English-first, multilingual UI** (`EN`, `TR`, `DE`, `ES`, `FR`, `RU`) — English is the default language; switch anytime in Settings or onboarding.
+- **Worldwide privacy compliance, zero accounts, zero developer servers, zero telemetry** (GDPR, UK GDPR, CCPA/CPRA, KVKK, LGPD, PIPEDA, APPI, FADP, APPs, PDPA) — see [PRIVACY.md](./PRIVACY.md), [SECURITY.md](./SECURITY.md), and [LICENSE](./LICENSE).
+- **Zero bundled API keys & zero-data-loss transactional setup** — `npm run setup` stages, verifies payload hygiene, swaps atomically, and rolls back automatically without touching `%LOCALAPPDATA%\Skyfall`.
+- **Pre-release hygiene check:** run `npm run check:release` before publishing to verify zero personal paths, API keys, or sensitive files are tracked in git.
+
 ```powershell
-cd C:\Users\hp\projects\skyfall
+cd skyfall
 npm install
 npm run build:helper
 npm run build
 npm test
 npm run smoke
+npm run check:release
 npm start
 ```
 
@@ -103,7 +109,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 | `npm run build:helper` | Builds `native/Skyfall.Helper` (Release, .NET 10, x64) |
 | `npm run build` | Type-checks and compiles `src/` to `dist/`, copies renderer assets |
 | `npm run typecheck` | Type-checks without emitting |
-| `npm test` | Runs all Node tests (222 tests) |
+| `npm test` | Runs all Node tests (420+ tests) |
+| `npm run check:release` | Verifies zero leaked API keys, personal paths, or sensitive tracked files before publishing |
+| `npm run uninstall:app` | Safely uninstalls Skyfall (supports `-DryRun` and `-KeepUserData`) |
 | `npm run cli -- status` | Runs the local CLI client against the bridge (`SKYFALL_TOKEN` required) |
 | `npm run smoke` | Boots hidden Electron with an isolated temp config in dry-run mode and prints `SKYFALL_SMOKE_OK`/`SKYFALL_SMOKE_FAIL` |
 | `npm start` | Builds and launches the Electron app |

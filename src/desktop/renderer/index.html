@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="tr" data-theme="dark">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta
@@ -12,7 +12,7 @@
   </head>
   <body>
     <div id="app" class="app">
-      <aside class="sidebar" aria-label="Kenar çubuğu">
+      <aside class="sidebar" aria-label="Sidebar">
         <div class="sidebar-head">
           <div class="brand">
             <span class="brand-mark-wrap" aria-hidden="true">
@@ -31,19 +31,19 @@
             id="new-session-button"
             class="side-btn side-btn-new"
             type="button"
-            title="Yeni oturum başlat; önceki sohbet bağlamdan çıkar"
+            title="Start a new session; clears previous conversation context"
           >
             <svg class="side-icon" viewBox="0 0 20 20" aria-hidden="true">
               <path d="M10 4.2v11.6M4.2 10h11.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
             </svg>
-            <span data-i18n="nav.new_session">Yeni oturum</span>
+            <span data-i18n="nav.new_session">New session</span>
           </button>
           <button
             id="palette-button"
             class="side-btn side-btn-search"
             type="button"
-            title="Komut paleti (Ctrl+K)"
-            aria-label="Komut paleti"
+            title="Command palette (Ctrl+K)"
+            aria-label="Command palette"
             aria-haspopup="dialog"
             aria-controls="command-palette"
             aria-expanded="false"
@@ -52,14 +52,14 @@
               <circle cx="9" cy="9" r="5.3" />
               <path d="M13.1 13.1 17 17" />
             </svg>
-            <span data-i18n="nav.search">Ara</span>
+            <span data-i18n="nav.search">Search</span>
             <kbd>Ctrl K</kbd>
           </button>
         </div>
 
         <div class="sidebar-group">
-          <div class="sidebar-label" data-i18n="nav.agent_mode">Ajan modu</div>
-          <div id="mode-rail" class="mode-rail" role="group" aria-label="Ajan modu"></div>
+          <div class="sidebar-label" data-i18n="nav.agent_mode">Agent mode</div>
+          <div id="mode-rail" class="mode-rail" role="group" aria-label="Agent mode"></div>
         </div>
 
         <div class="sidebar-spacer"></div>
@@ -69,44 +69,44 @@
             id="authority-button"
             class="side-btn side-btn-icon"
             type="button"
-            title="Tüm yetkileri ve izinleri göster"
+            title="Show all permissions and rules"
             data-i18n="nav.authority"
             data-i18n-title="nav.authority_title"
-          >Yetkiler</button>
+          >Permissions</button>
           <button
             id="calibration-button"
             class="side-btn side-btn-icon"
             type="button"
-            title="Fare tıklama doğruluğunu test et ve kalibre et"
+            title="Test and calibrate pointer accuracy"
             data-i18n="nav.calibration"
             data-i18n-title="nav.calibration_title"
-          >Kalibrasyon</button>
+          >Calibration</button>
           <button
             id="memory-button"
             class="side-btn side-btn-icon"
             type="button"
             aria-expanded="false"
             aria-controls="memory-strip"
-            title="Hafızayı ve öğretilenleri aç"
+            title="Open memory and learned facts"
             data-i18n="nav.memory"
             data-i18n-title="nav.memory_title"
-          >Hafıza</button>
+          >Memory</button>
           <button
             id="details-toggle"
             class="side-btn side-btn-icon"
             type="button"
             aria-expanded="false"
             aria-controls="activity-panel"
-            title="Adım adım ayrıntılı akışı göster"
+            title="Show step-by-step activity log"
             data-i18n="nav.details"
             data-i18n-title="nav.details_title"
-          >Ayrıntılar</button>
-          <button id="settings-button" class="side-btn" type="button" title="Ayarlar" aria-label="Ayarlar">
+          >Details</button>
+          <button id="settings-button" class="side-btn" type="button" title="Settings" aria-label="Settings">
             <svg class="side-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
               <circle cx="10" cy="10" r="2.5" />
               <path d="M10 2.6v1.9M10 15.5v1.9M2.6 10h1.9M15.5 10h1.9M4.8 4.8l1.3 1.3M13.9 13.9l1.3 1.3M15.2 4.8l-1.3 1.3M6.1 13.9l-1.3 1.3" />
             </svg>
-            <span class="side-label" data-i18n="nav.settings">Ayarlar</span>
+            <span class="side-label" data-i18n="nav.settings">Settings</span>
           </button>
         </div>
 
@@ -120,10 +120,10 @@
               type="button"
               aria-expanded="false"
               aria-controls="status-sheet"
-              title="Sistem durumu"
+              title="System status"
               data-i18n="nav.status"
               data-i18n-title="nav.status"
-            >Sistem durumu</button>
+            >System status</button>
           </div>
           <span id="status-summary" class="status-summary"></span>
         </footer>
@@ -139,49 +139,49 @@
             <span id="helper-pill" class="pill">Helper…</span>
           </div>
           <div class="window-controls">
-            <button id="panel-button" class="icon-btn" type="button" title="Yüzen panel" aria-label="Yüzen panel" aria-pressed="true" data-i18n-title="win.panel" data-i18n-aria="win.panel">
+            <button id="panel-button" class="icon-btn" type="button" title="Floating panel" aria-label="Floating panel" aria-pressed="true" data-i18n-title="win.panel" data-i18n-aria="win.panel">
               <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.6" width="12.4" height="10.8" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="7.3" y="7.2" width="5.4" height="4" rx="1.2" fill="currentColor"/></svg>
             </button>
-            <button id="pin-button" class="icon-btn" type="button" title="Her zaman üstte" aria-label="Her zaman üstte" aria-pressed="false" data-i18n-title="win.pin" data-i18n-aria="win.pin">
+            <button id="pin-button" class="icon-btn" type="button" title="Always on top" aria-label="Always on top" aria-pressed="false" data-i18n-title="win.pin" data-i18n-aria="win.pin">
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 2.5 13.5 6.5 11.8 6.9 9.4 9.3 9.8 11.6 8.7 12.7 6.1 10.1 3 13.2 2.8 13 5.9 9.9 3.3 7.3 4.4 6.2 6.7 6.6 9.1 4.2Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
             </button>
-            <button id="minimize-button" class="icon-btn" type="button" title="Küçült" aria-label="Küçült" data-i18n-title="win.minimize" data-i18n-aria="win.minimize">
+            <button id="minimize-button" class="icon-btn" type="button" title="Minimize" aria-label="Minimize" data-i18n-title="win.minimize" data-i18n-aria="win.minimize">
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             </button>
-            <button id="close-button" class="icon-btn icon-btn-danger" type="button" title="Kapat" aria-label="Kapat" data-i18n-title="win.close" data-i18n-aria="win.close">
+            <button id="close-button" class="icon-btn icon-btn-danger" type="button" title="Close" aria-label="Close" data-i18n-title="win.close" data-i18n-aria="win.close">
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             </button>
           </div>
         </header>
 
         <main class="workspace">
-          <section class="console" aria-label="Görev konsolu">
+          <section class="console" aria-label="Task console">
             <div id="kill-banner" class="kill-banner" hidden role="alert">
               <div class="kill-text">
-                <strong data-i18n="kill.title">Acil durdurma tetiklendi.</strong>
-                <span id="kill-banner-detail" data-i18n="kill.detail">Esc ×2 algılandı; tüm eylemler durduruldu ve yardımcı devre dışı bırakıldı.</span>
+                <strong data-i18n="kill.title">Kill switch triggered.</strong>
+                <span id="kill-banner-detail" data-i18n="kill.detail">Esc ×2 detected; all actions stopped and helper disarmed.</span>
               </div>
-              <button id="rearm-button" class="btn btn-sm" type="button" data-i18n="kill.rearm">Yeniden kur</button>
+              <button id="rearm-button" class="btn btn-sm" type="button" data-i18n="kill.rearm">Re-arm</button>
             </div>
 
-            <div id="approval-panel" class="approval-panel" hidden role="alertdialog" aria-label="Eylem onayı">
+            <div id="approval-panel" class="approval-panel" hidden role="alertdialog" aria-label="Action approval">
               <div class="approval-head">
-                <span data-i18n="approval.title">Onay gerekli</span>
+                <span data-i18n="approval.title">Approval required</span>
                 <span id="approval-countdown" class="mono"></span>
               </div>
               <div id="approval-action" class="approval-action"></div>
               <div class="approval-actions">
-                <button id="deny-button" class="btn btn-ghost btn-sm" type="button" data-i18n="approval.deny">Reddet</button>
-                <button id="approve-button" class="btn btn-primary btn-sm" type="button" data-i18n="approval.approve">Onayla ve çalıştır</button>
+                <button id="deny-button" class="btn btn-ghost btn-sm" type="button" data-i18n="approval.deny">Deny</button>
+                <button id="approve-button" class="btn btn-primary btn-sm" type="button" data-i18n="approval.approve">Approve and run</button>
               </div>
             </div>
 
-            <section id="session-panel" class="session-panel" aria-label="Skyfall oturumu">
+            <section id="session-panel" class="session-panel" aria-label="Skyfall session">
               <div class="panel-head session-head">
                 <h2>Skyfall</h2>
                 <span id="session-meta" class="session-meta"></span>
                 <span class="spacer"></span>
-                <button id="voice-reply-toggle" class="chip-toggle" type="button" aria-pressed="true" title="Otomatik sesli yanıt" data-i18n="session.voice_reply">Sesli yanıt</button>
+                <button id="voice-reply-toggle" class="chip-toggle" type="button" aria-pressed="true" title="Automatic voice reply" data-i18n="session.voice_reply">Voice reply</button>
               </div>
               <div id="memory-strip" class="memory-strip" hidden></div>
               <div id="session-timeline" class="session-timeline" aria-live="polite">
@@ -193,16 +193,16 @@
                       <circle cx="12" cy="21.2" r="1.05" fill="currentColor" />
                     </svg>
                   </div>
-                  <h1 class="session-empty-title" data-i18n="session.empty_title">Nereden başlayalım?</h1>
+                  <h1 class="session-empty-title" data-i18n="session.empty_title">Where should we start?</h1>
                   <p class="session-empty-lead" data-i18n="session.empty_lead">
-                    Skyfall bu bilgisayarda çalışır; ekranını görür, senin adına tıklar ve yazar.
-                    Görevi yaz, her adım güvenlik kapısından geçsin.
+                    Skyfall runs locally on this PC; it sees your screen, clicks and types for you.
+                    Write a task and every step passes the local safety gate.
                   </p>
                   <div class="session-empty-tips">
-                    <span class="session-empty-hint"><code>hatırla: …</code> bilgi ekle</span>
-                    <span class="session-empty-hint"><code>unut: …</code> kaydı sil</span>
-                    <span class="session-empty-hint"><code>güncelle: eski =&gt; yeni</code> düzelt</span>
-                    <span class="session-empty-hint"><code>yeni oturum</code> bağlamı temizle</span>
+                    <span class="session-empty-hint"><code>remember: …</code> save fact</span>
+                    <span class="session-empty-hint"><code>forget: …</code> remove fact</span>
+                    <span class="session-empty-hint"><code>update: old =&gt; new</code> edit</span>
+                    <span class="session-empty-hint"><code>new session</code> clear context</span>
                   </div>
                 </div>
                 <div id="session-entries" class="session-entries"></div>
@@ -214,9 +214,9 @@
                 <textarea
                   id="task-input"
                   rows="2"
-                  placeholder="Skyfall'a bir görev yaz…  Örn. hatırla: Sunucu 10.0.0.5"
+                  placeholder="Give Skyfall a task…  e.g. remember: Server 10.0.0.5"
                   spellcheck="false"
-                  aria-label="Görev"
+                  aria-label="Task"
                   data-i18n-placeholder="composer.placeholder"
                 ></textarea>
                 <div id="voice-live" class="voice-live" hidden aria-live="polite">
@@ -225,9 +225,9 @@
                   </span>
                   <span class="voice-live-body">
                     <span class="voice-live-head">
-                      <span id="voice-phase" class="voice-phase">Dinliyor</span>
-                      <span id="voice-mode-tag" class="voice-mode-tag">CANLI</span>
-                      <button id="voice-stop-button" class="voice-stop-btn" type="button" title="Canlı dinlemeyi bitir" aria-label="Canlı dinlemeyi bitir">Bitir</button>
+                      <span id="voice-phase" class="voice-phase">Listening</span>
+                      <span id="voice-mode-tag" class="voice-mode-tag">LIVE</span>
+                      <button id="voice-stop-button" class="voice-stop-btn" type="button" title="Finish live listening" aria-label="Finish live listening">Finish</button>
                     </span>
                     <span id="voice-partial" class="voice-partial" hidden></span>
                     <span id="voice-whisper" class="voice-whisper" hidden></span>
@@ -239,27 +239,27 @@
                 <div class="composer-foot">
                   <div class="composer-meta">
                     <span id="composer-mode-note"></span>
-                    <span class="composer-hint" data-i18n="composer.hint">Ctrl+Enter çalıştır · Ctrl+Shift+Space ses · Esc×2 durdur</span>
+                    <span class="composer-hint" data-i18n="composer.hint">Ctrl+Enter run · Ctrl+Shift+Space voice · Esc×2 stop</span>
                   </div>
                   <div class="composer-actions">
-                    <button id="mic-button" class="btn btn-ghost" type="button" aria-pressed="false" title="Sesli komut" data-i18n="composer.voice_cmd" data-i18n-title="composer.voice_cmd">Sesli komut</button>
-                    <button id="run-button" class="btn btn-primary" type="button" data-i18n="composer.run">Çalıştır</button>
+                    <button id="mic-button" class="btn btn-ghost" type="button" aria-pressed="false" title="Voice command" data-i18n="composer.voice_cmd" data-i18n-title="composer.voice_cmd">Voice command</button>
+                    <button id="run-button" class="btn btn-primary" type="button" data-i18n="composer.run">Run</button>
                   </div>
                 </div>
               </div>
-              <p class="composer-footnote" data-i18n="composer.footnote">Skyfall bilgisayarını senin adına kullanır; eylemler yerel güvenlik kapısından geçer.</p>
+              <p class="composer-footnote" data-i18n="composer.footnote">Skyfall operates your PC on your behalf; actions pass the local safety gate.</p>
             </div>
 
             <div id="activity-panel" class="activity-panel" hidden>
               <div class="panel-head">
-                <h2 data-i18n="activity.title">Akış</h2>
-                <span id="session-status" class="status-text" data-i18n="activity.ready">HAZIR</span>
+                <h2 data-i18n="activity.title">Activity</h2>
+                <span id="session-status" class="status-text" data-i18n="activity.ready">READY</span>
                 <span class="spacer"></span>
-                <button id="clear-log-button" class="text-btn" type="button" data-i18n="activity.clear">Temizle</button>
+                <button id="clear-log-button" class="text-btn" type="button" data-i18n="activity.clear">Clear</button>
               </div>
               <div id="activity-empty" class="activity-empty">
-                <strong data-i18n="activity.empty_title">Henüz bir çalıştırma yok.</strong>
-                <span data-i18n="activity.empty_body">Görevi yazın; her adım güvenlik kapısından geçer ve burada satır satır görünür.</span>
+                <strong data-i18n="activity.empty_title">No runs yet.</strong>
+                <span data-i18n="activity.empty_body">Enter a task; each step passes the safety gate and appears line by line here.</span>
               </div>
               <div id="activity" class="activity" aria-live="polite"></div>
             </div>
@@ -268,39 +268,39 @@
       </div>
 
       <div id="status-backdrop" class="sheet-backdrop" hidden></div>
-      <aside id="status-sheet" class="status-sheet" hidden aria-label="Sistem durumu">
+      <aside id="status-sheet" class="status-sheet" hidden aria-label="System status">
         <header class="sheet-head">
-          <h2 data-i18n="status.title">Sistem durumu</h2>
-          <button id="status-close" class="icon-btn" type="button" aria-label="Durumu kapat" data-i18n-aria="status.close">✕</button>
+          <h2 data-i18n="status.title">System status</h2>
+          <button id="status-close" class="icon-btn" type="button" aria-label="Close status" data-i18n-aria="status.close">✕</button>
         </header>
         <div class="status-sheet-body">
           <section class="rail-card">
-            <div class="rail-title"><span data-i18n="status.provider">Sağlayıcı</span><span id="rail-provider-badge"></span></div>
+            <div class="rail-title"><span data-i18n="status.provider">Provider</span><span id="rail-provider-badge"></span></div>
             <div id="rail-provider" class="rail-body"></div>
           </section>
           <section class="rail-card">
-            <div class="rail-title"><span data-i18n="status.privacy">Gizlilik</span><span class="badge badge-mint" data-i18n="status.local_first">Yerel önce</span></div>
+            <div class="rail-title"><span data-i18n="status.privacy">Privacy</span><span class="badge badge-mint" data-i18n="status.local_first">Local first</span></div>
             <div id="rail-privacy" class="rail-body"></div>
           </section>
           <section class="rail-card">
-            <div class="rail-title"><span data-i18n="status.capture">Yakalama</span><span id="rail-capture-badge"></span></div>
+            <div class="rail-title"><span data-i18n="status.capture">Capture</span><span id="rail-capture-badge"></span></div>
             <div id="rail-capture" class="rail-body"></div>
           </section>
           <section class="rail-card">
-            <div class="rail-title"><span data-i18n="status.kill_switch">Acil durdurma</span></div>
+            <div class="rail-title"><span data-i18n="status.kill_switch">Kill switch</span></div>
             <div id="rail-safety" class="rail-body"></div>
           </section>
         </div>
       </aside>
 
       <div id="settings-backdrop" class="sheet-backdrop" hidden></div>
-      <aside id="settings-drawer" class="drawer" hidden aria-label="Ayarlar">
+      <aside id="settings-drawer" class="drawer" hidden aria-label="Settings">
         <header class="drawer-head">
           <div class="drawer-head-text">
-            <h2 data-i18n="settings.title">Ayarlar</h2>
+            <h2 data-i18n="settings.title">Settings</h2>
             <p id="config-path" class="mono"></p>
           </div>
-          <button id="settings-close" class="icon-btn" type="button" aria-label="Ayarları kapat" data-i18n-aria="settings.close">✕</button>
+          <button id="settings-close" class="icon-btn" type="button" aria-label="Close settings" data-i18n-aria="settings.close">✕</button>
         </header>
         <div class="drawer-tools">
           <div class="settings-search">
@@ -314,25 +314,25 @@
               type="search"
               autocomplete="off"
               spellcheck="false"
-              placeholder="Ayarlarda ara…"
-              aria-label="Ayarlarda ara"
+              placeholder="Search settings…"
+              aria-label="Search settings"
               data-i18n-placeholder="settings.search_placeholder"
             />
-            <button id="settings-search-clear" class="settings-search-clear" type="button" aria-label="Aramayı temizle" data-i18n-aria="settings.search_clear" hidden>✕</button>
+            <button id="settings-search-clear" class="settings-search-clear" type="button" aria-label="Clear search" data-i18n-aria="settings.search_clear" hidden>✕</button>
           </div>
-          <div id="settings-level-switch" class="level-switch" role="group" aria-label="Ayar düzeyi">
-            <button type="button" data-config-level="basic" aria-pressed="true" data-i18n="level.basic">Temel</button>
-            <button type="button" data-config-level="advanced" aria-pressed="false" data-i18n="level.advanced">Gelişmiş</button>
-            <button type="button" data-config-level="expert" aria-pressed="false" data-i18n="level.expert">Uzman</button>
+          <div id="settings-level-switch" class="level-switch" role="group" aria-label="Settings level">
+            <button type="button" data-config-level="basic" aria-pressed="true" data-i18n="level.basic">Basic</button>
+            <button type="button" data-config-level="advanced" aria-pressed="false" data-i18n="level.advanced">Advanced</button>
+            <button type="button" data-config-level="expert" aria-pressed="false" data-i18n="level.expert">Expert</button>
           </div>
         </div>
         <div class="drawer-body">
-          <nav id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Ayar bölümleri"></nav>
+          <nav id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings sections"></nav>
           <div id="settings-panel" class="settings-panel" role="tabpanel"></div>
         </div>
         <footer class="drawer-foot">
-          <span id="save-status" class="muted" data-i18n="settings.save_status">Değişiklikler anında kaydedilir.</span>
-          <span id="key-storage-note" class="muted" data-i18n="settings.vault_note">API anahtarları DPAPI ile şifrelenmiş yerel kasada tutulur.</span>
+          <span id="save-status" class="muted" data-i18n="settings.save_status">Changes save immediately.</span>
+          <span id="key-storage-note" class="muted" data-i18n="settings.vault_note">API keys are stored in the local DPAPI-encrypted vault.</span>
         </footer>
       </aside>
 
@@ -343,7 +343,7 @@
           class="palette"
           role="dialog"
           aria-modal="true"
-          aria-label="Komut paleti"
+          aria-label="Command palette"
           hidden
         >
           <div class="palette-bar">
@@ -354,31 +354,31 @@
               type="text"
               autocomplete="off"
               spellcheck="false"
-              placeholder="Komut yaz… (örn. Mail app — Open)"
-              aria-label="Komut veya arama"
+              placeholder="Type a command… (e.g. Open Notepad)"
+              aria-label="Command or search"
               data-i18n-placeholder="palette.placeholder"
             />
             <div class="palette-tools">
-              <button id="palette-run" class="palette-tool palette-tool-primary" type="button" title="Çalıştır" aria-label="Çalıştır"></button>
-              <button id="palette-settings" class="palette-tool" type="button" title="Ayarlar" aria-label="Ayarlar"></button>
-              <button id="palette-close" class="palette-tool" type="button" title="Kapat" aria-label="Kapat"></button>
+              <button id="palette-run" class="palette-tool palette-tool-primary" type="button" title="Run" aria-label="Run"></button>
+              <button id="palette-settings" class="palette-tool" type="button" title="Settings" aria-label="Settings"></button>
+              <button id="palette-close" class="palette-tool" type="button" title="Close" aria-label="Close"></button>
             </div>
           </div>
-          <div id="palette-list" class="palette-list" role="listbox" aria-label="Komutlar ve sonuçlar"></div>
+          <div id="palette-list" class="palette-list" role="listbox" aria-label="Commands and results"></div>
           <footer class="palette-foot">
-            <span data-i18n="palette.hint_nav">↑↓ seç · Enter çalıştır</span>
-            <span data-i18n="palette.hint_esc">Esc kapat</span>
+            <span data-i18n="palette.hint_nav">↑↓ select · Enter run</span>
+            <span data-i18n="palette.hint_esc">Esc close</span>
           </footer>
         </section>
       </div>
 
       <div id="confirm-modal" class="modal-backdrop" hidden>
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-          <h3 id="confirm-title">Modu değiştir</h3>
+          <h3 id="confirm-title">Switch mode</h3>
           <p id="confirm-text"></p>
           <div class="modal-actions">
-            <button id="confirm-cancel" class="btn btn-ghost btn-sm" type="button">Vazgeç</button>
-            <button id="confirm-ok" class="btn btn-primary btn-sm" type="button">Etkinleştir</button>
+            <button id="confirm-cancel" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+            <button id="confirm-ok" class="btn btn-primary btn-sm" type="button">Enable</button>
           </div>
         </div>
       </div>
@@ -393,21 +393,20 @@
         >
           <header class="authority-head">
             <div>
-              <h3 id="authority-title" data-i18n="authority.title">Tüm yetkiler</h3>
+              <h3 id="authority-title" data-i18n="authority.title">All permissions</h3>
               <p class="authority-lead" data-i18n="authority.lead">
-                Skyfall'ın bu bilgisayarda neleri yapabileceğini ve her eylemin nasıl
-                denetlendiğini tek yerde gösterir. Kural ve izin değişiklikleri anında kaydedilir.
+                Shows everything Skyfall can do on this PC and how each action is controlled. Rule and permission changes save immediately.
               </p>
             </div>
-            <button id="authority-close" class="icon-btn" type="button" aria-label="Yetkileri kapat" data-i18n-aria="authority.close">✕</button>
+            <button id="authority-close" class="icon-btn" type="button" aria-label="Close permissions" data-i18n-aria="authority.close">✕</button>
           </header>
           <div id="authority-summary" class="authority-summary"></div>
           <div id="authority-notice" class="authority-notice" aria-live="polite" hidden></div>
           <div id="authority-body" class="authority-body"></div>
           <footer class="modal-actions authority-actions">
-            <button id="authority-settings" class="btn btn-ghost btn-sm" type="button" data-i18n="authority.settings">Güvenlik ayarları</button>
-            <button id="authority-calibration" class="btn btn-ghost btn-sm" type="button" data-i18n="authority.calibration">Kalibrasyonu aç</button>
-            <button id="authority-close-btn" class="btn btn-primary btn-sm" type="button" data-i18n="authority.close">Kapat</button>
+            <button id="authority-settings" class="btn btn-ghost btn-sm" type="button" data-i18n="authority.settings">Safety settings</button>
+            <button id="authority-calibration" class="btn btn-ghost btn-sm" type="button" data-i18n="authority.calibration">Open calibration</button>
+            <button id="authority-close-btn" class="btn btn-primary btn-sm" type="button" data-i18n="authority.close">Close</button>
           </footer>
         </section>
       </div>
@@ -422,31 +421,28 @@
         >
           <header class="calibration-head">
             <div>
-              <h3 id="calibration-title" data-i18n="cal.title">Tam Kalibrasyon ve Yetenek Doğrulama</h3>
+              <h3 id="calibration-title" data-i18n="cal.title">Full Calibration & Capability Verification</h3>
               <p class="calibration-lead" data-i18n="cal.lead">
-                Eski kalibrasyon sıfırlanır, rastgele tohumla yeni çok bölgeli koordinat kalibrasyonu
-                çıkarılır ve 14 alandaki (80+ test) tüm fare, sürükleme, klavye, pencere, dosya,
-                UIA, görsel/OCR, ses ve güvenlik özellikleri tek tek canlı doğrulanır. Test boyunca
-                fare kilitlenir; Esc ×2 anında durdurur.
+                Clears the old calibration, computes a fresh multi-zone randomized coordinate correction, and live-verifies all 14 domains (80+ checks): mouse, drag, keyboard, windows, files, UIA, vision/OCR, audio and safety. Pointer is locked during testing; Esc ×2 aborts immediately.
               </p>
             </div>
-            <button id="calibration-close" class="icon-btn" type="button" aria-label="Kalibrasyonu kapat">✕</button>
+            <button id="calibration-close" class="icon-btn" type="button" aria-label="Close calibration">✕</button>
           </header>
 
           <div class="cal-toolbar">
             <label class="cal-mode-wrap" for="calibration-mode">
-              <span class="cal-toolbar-label" data-i18n="cal.mode">Mod</span>
+              <span class="cal-toolbar-label" data-i18n="cal.mode">Mode</span>
               <select id="calibration-mode" class="cal-select">
-                <option value="ai_vision" data-i18n="cal.mode.ai_vision" selected>AI Görerek Test — Sıfır Ezber (8 Rastgele Görev)</option>
-                <option value="full" data-i18n="cal.mode.full">Donanım Kalibrasyonu — 14 Alan (87 Test)</option>
-                <option value="pointer" data-i18n="cal.mode.pointer">Rastgele Fare ve Sürükleme</option>
-                <option value="quick" data-i18n="cal.mode.quick">Hızlı Çekirdek Doğrulama</option>
+                <option value="ai_vision" data-i18n="cal.mode.ai_vision" selected>AI Vision Test — Zero-Cheat (8 Random Tasks)</option>
+                <option value="full" data-i18n="cal.mode.full">Hardware Calibration — 14 Domains (87 Tests)</option>
+                <option value="pointer" data-i18n="cal.mode.pointer">Randomized Pointer & Drag</option>
+                <option value="quick" data-i18n="cal.mode.quick">Quick Core Check</option>
               </select>
             </label>
             <div class="cal-seed-wrap">
-              <span class="cal-toolbar-label" data-i18n="cal.seed">Tohum</span>
+              <span class="cal-toolbar-label" data-i18n="cal.seed">Seed</span>
               <code id="calibration-seed-value" class="cal-seed-code">—</code>
-              <button id="calibration-reroll" class="btn btn-ghost btn-sm" type="button" data-i18n="cal.reroll">Yeni rastgele tohum</button>
+              <button id="calibration-reroll" class="btn btn-ghost btn-sm" type="button" data-i18n="cal.reroll">New random seed</button>
             </div>
           </div>
 
@@ -454,14 +450,14 @@
             <div class="cal-progress">
               <div id="calibration-progress-fill" class="cal-progress-fill"></div>
             </div>
-            <span id="calibration-progress-label" class="cal-progress-label">Hazır</span>
+            <span id="calibration-progress-label" class="cal-progress-label">Ready</span>
           </div>
 
           <div id="calibration-info" class="calibration-info"></div>
 
-          <div id="calibration-board" class="calibration-board" aria-label="Kalibrasyon ve yetenek test alanı">
+          <div id="calibration-board" class="calibration-board" aria-label="Calibration and capability test board">
             <div id="cal-stage-idle" class="cal-stage cal-stage-idle">
-              <div class="cal-idle-title">14 Alan · 13 Faz · Canlı Doğrulama</div>
+              <div class="cal-idle-title">14 Domains · 13 Phases · Live Verification</div>
               <div id="cal-idle-grid" class="cal-idle-grid"></div>
             </div>
 
@@ -608,17 +604,17 @@
             </div>
 
             <div id="cal-stage-os" class="cal-stage cal-stage-os" hidden>
-              <div id="cal-os-title" class="cal-os-title">Sistem Testi Çalışıyor</div>
-              <div id="cal-os-detail" class="cal-os-detail">Lütfen bekleyin…</div>
+              <div id="cal-os-title" class="cal-os-title">System Test Running</div>
+              <div id="cal-os-detail" class="cal-os-detail">Please wait…</div>
             </div>
           </div>
 
           <div id="calibration-result" class="calibration-result" aria-live="polite"></div>
 
           <footer class="modal-actions calibration-actions">
-            <button id="calibration-reset" class="btn btn-ghost btn-sm" type="button" data-i18n="cal.reset">Sıfırla</button>
-            <button id="calibration-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="cal.close">Kapat</button>
-            <button id="calibration-start" class="btn btn-primary btn-sm" type="button" data-i18n="cal.start">Tam testi başlat</button>
+            <button id="calibration-reset" class="btn btn-ghost btn-sm" type="button" data-i18n="cal.reset">Reset</button>
+            <button id="calibration-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="cal.close">Close</button>
+            <button id="calibration-start" class="btn btn-primary btn-sm" type="button" data-i18n="cal.start">Start full test</button>
           </footer>
         </section>
       </div>

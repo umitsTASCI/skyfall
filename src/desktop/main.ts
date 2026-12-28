@@ -1144,6 +1144,8 @@ function registerProtocol(): void {
           "content-type": mime,
           "cache-control": "no-store",
           "x-content-type-options": "nosniff",
+          "referrer-policy": "no-referrer",
+          "permissions-policy": "camera=(), geolocation=(), usb=(), bluetooth=()",
           "content-security-policy":
             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         },
@@ -1767,6 +1769,19 @@ async function runAutoCalibrationSuite(reportPath: string): Promise<void> {
     // "open settings on that tab" from a panel shortcut.
     if (safeTab) openSettingsInMain(safeTab);
     else showMainWindow();
+  });
+  ipcMain.handle("skyfall:wipe-local-data", async (event, payload: unknown) => {
+    assertSender(event);
+    const lang = normalizeLanguage(host?.getState().config.general.language);
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      (payload as { confirmed?: unknown }).confirmed !== true
+    ) {
+      return { ok: false, code: "not_confirmed", message: t(lang, "privacy_rights.wipe_failed") };
+    }
+    if (!host) return { ok: false, code: "host_unavailable", message: t(lang, "privacy_rights.wipe_failed") };
+    return await host.wipeLocalData();
   });
   ipcMain.handle("skyfall:uninstall-app", async (event, payload: unknown) => {
     assertSender(event);
@@ -2400,6 +2415,13 @@ const gotLock = SMOKE ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
+  app.on("web-contents-created", (_event, contents) => {
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+    contents.on("will-attach-webview", (event) => {
+      event.preventDefault();
+    });
+  });
+
   app.on("second-instance", () => {
     showMainWindow();
   });

@@ -173,6 +173,7 @@ import type {
   VoicePhase,
   VoiceSummary,
   WhisperSummary,
+  WipeLocalDataResult,
 } from "./bridge.ts";
 import {
   runAudioSystemSafetySuite,
@@ -958,6 +959,83 @@ export class AgentHost {
     const state = this.buildState();
     this.emit("skyfall:state", state);
     return { ok: true, state };
+  }
+
+  // Permanently erases all local personal data (API/voice keys, bridge token,
+  // encrypted memory & .bak backups), disables integrations, and revokes all
+  // cloud sharing consents so users can exercise global erasure rights locally.
+  async wipeLocalData(): Promise<WipeLocalDataResult> {
+    if (this.running) {
+      return {
+        ok: false,
+        code: "busy",
+        message: "Cannot delete personal data while a task is running.",
+      };
+    }
+    this.stopLiveSession("stopped");
+    try {
+      await this.memoryWrites.catch(() => {});
+      await this.ensureVaultLoaded();
+      if (this.vault) {
+        if (typeof this.vault.clearAll === "function") {
+          await this.vault.clearAll();
+        } else {
+          const keys = new Set<string>([
+            ...this.apiKeys.keys(),
+            ...Object.keys(this.config.providers.profiles),
+            VOICE_KEY_VAULT_ID,
+            INTEGRATION_TOKEN_VAULT_KEY,
+          ]);
+          for (const key of keys) {
+            await this.vault.clear(key);
+          }
+        }
+        this.vaultError = undefined;
+      }
+      this.apiKeys.clear();
+      this.voiceKey = undefined;
+      this.capabilityResults.clear();
+      this.fetchedModels.clear();
+      this.fetchedModelErrors.clear();
+      this.geminiError = undefined;
+      this.openaiRealtimeError = undefined;
+      this.lastFinished = undefined;
+      this.integrationToken = null;
+      this.integrationTokenPersisted = false;
+
+      if (this.memoryStore) {
+        await this.memoryStore.clearAll();
+        this.memoryError = undefined;
+      }
+
+      const previous = this.config;
+      const next = structuredClone(previous);
+      next.privacy.shareFramesWithCloud = false;
+      next.privacy.shareAudioWithCloud = false;
+      next.privacy.storeTypedText = false;
+      next.privacy.storeScreenshots = false;
+      for (const [id, profile] of Object.entries(next.providers.profiles)) {
+        if (!isLocalProfile(profile)) {
+          next.privacy.providerConsent[id] = false;
+          profile.consentToSendFrames = false;
+        }
+      }
+      next.integrations.mcp.enabled = false;
+      next.integrations.cli.enabled = false;
+      next.integrations.webhooks.enabled = false;
+
+      this.persistConfig(previous, next);
+      await this.integrationSync.catch(() => {});
+      const finalState = this.buildState();
+      this.emit("skyfall:state", finalState);
+      return { ok: true, state: finalState };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "wipe_failed",
+        message: error instanceof Error ? error.message : "Could not delete personal data.",
+      };
+    }
   }
 
   // Adds a user-defined OpenAI-compatible provider profile from the UI

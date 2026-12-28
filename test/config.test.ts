@@ -11,7 +11,7 @@ import {
   validateConfig,
   type SkyfallConfig,
 } from "../src/config/schema.ts";
-import { coerceConfig, loadConfig, saveConfig, updateConfig } from "../src/config/store.ts";
+import { coerceConfig, loadConfig, recoverConfigFromBackup, saveConfig, updateConfig } from "../src/config/store.ts";
 
 test("default config is valid and privacy-safe", () => {
   const config = createDefaultConfig();
@@ -28,6 +28,7 @@ test("default config is valid and privacy-safe", () => {
   assert.equal(config.safety.blockSecureFields, true);
   assert.equal(config.agent.mode, "dry_run");
   assert.equal(config.agent.stepTimeoutMs, 90000);
+  assert.equal(config.general.language, "en");
   assert.equal(config.general.configLevel, "basic");
   assert.equal(config.general.floatingPanel, true);
   assert.equal(config.integrations.mcp.enabled, false);
@@ -148,6 +149,29 @@ test("loadConfig rejects corrupt files instead of overwriting them", () => {
   saveConfig(createDefaultConfig(), path);
   const loaded = loadConfig(path) as SkyfallConfig;
   assert.equal(loaded.version, 1);
+});
+
+test("saveConfig maintains rolling .bak backup and recoverConfigFromBackup restores after corruption", () => {
+  const dir = join(process.env.TEMP ?? tmpdir(), "opencode", "skyfall-tests", "backup");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, `skyfall-config-bak-${process.pid}-${Date.now()}.json`);
+  const first = createDefaultConfig();
+  first.capture.targetFps = 45;
+  saveConfig(first, path);
+
+  const second = createDefaultConfig();
+  second.capture.targetFps = 30;
+  saveConfig(second, path);
+
+  assert.equal(existsSync(`${path}.bak`), true);
+  assert.equal(loadConfig(`${path}.bak`).capture.targetFps, 45);
+
+  writeFileSync(path, "{corrupt json", "utf8");
+  assert.throws(() => loadConfig(path), ConfigError);
+
+  const recovered = recoverConfigFromBackup(path);
+  assert.ok(recovered);
+  assert.equal(recovered?.capture.targetFps, 45);
 });
 
 function legacyConfigPath(label: string): string {

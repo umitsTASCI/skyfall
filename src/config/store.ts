@@ -1,4 +1,16 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -187,9 +199,48 @@ export function loadConfig(path = defaultConfigPath()): SkyfallConfig {
 export function saveConfig(config: SkyfallConfig, path = defaultConfigPath()): void {
   const validated = parseConfig(config);
   mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(validated, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  renameSync(temp, path);
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  const payload = `${JSON.stringify(validated, null, 2)}\n`;
+  let fd: number | null = null;
+  try {
+    fd = openSync(temp, "w", 0o600);
+    writeSync(fd, payload, null, "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    if (existsSync(path)) {
+      try {
+        copyFileSync(path, `${path}.bak`);
+      } catch {
+        // Best-effort rolling backup; never fail a valid save.
+      }
+    }
+    renameSync(temp, path);
+  } catch (error) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error during rollback.
+      }
+    }
+    try {
+      if (existsSync(temp)) unlinkSync(temp);
+    } catch {
+      // Ignore temp cleanup error.
+    }
+    throw error;
+  }
+}
+
+export function recoverConfigFromBackup(path = defaultConfigPath()): SkyfallConfig | null {
+  const backupPath = `${path}.bak`;
+  if (!existsSync(backupPath)) return null;
+  try {
+    return loadConfig(backupPath);
+  } catch {
+    return null;
+  }
 }
 
 export function updateConfig(patch: unknown, path = defaultConfigPath()): SkyfallConfig {

@@ -1,7 +1,7 @@
 import { ACTION_KINDS, type ActionKind } from "../protocol/actions.ts";
 import type { SafetyDecision } from "../core/safety.ts";
 
-export const SUPPORTED_LANGUAGES = ["tr", "en", "de", "es", "fr", "ru"] as const;
+export const SUPPORTED_LANGUAGES = ["en", "tr", "de", "es", "fr", "ru"] as const;
 export type AppLanguage = (typeof SUPPORTED_LANGUAGES)[number];
 export const AGENT_MODES = ["dry_run", "guide", "background", "drive", "live"] as const;
 export type AgentMode = (typeof AGENT_MODES)[number];
@@ -337,7 +337,7 @@ export function createDefaultConfig(): SkyfallConfig {
   return {
     version: 1,
     general: {
-      language: "tr",
+      language: "en",
       theme: "dark",
       configLevel: "basic",
       startOnLogin: false,

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { VaultCipher } from "../config/vault.ts";
 
@@ -421,12 +421,28 @@ export class FileMemoryStore implements MemoryStoreLike {
 
   async clearAll(): Promise<void> {
     await this.load();
-    await this.mutate((data) => {
-      if (data.facts.length === 0 && data.preferences.length === 0) return false;
-      data.facts = [];
-      data.preferences = [];
-      return true;
+    const run = this.mutations.then(async () => {
+      const now = this.now();
+      const empty = emptyData(now);
+      if (this.path) {
+        for (const target of [this.path, `${this.path}.bak`]) {
+          try {
+            await unlink(target);
+          } catch (error) {
+            if (!isNotFound(error)) {
+              throw new MemoryError("Şifreli hafıza silinemedi.");
+            }
+          }
+        }
+      }
+      this.data = empty;
+      this.loaded = true;
     });
+    this.mutations = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    await run;
   }
 
   async startNewSession(): Promise<void> {
@@ -559,12 +575,36 @@ export class FileMemoryStore implements MemoryStoreLike {
       alg: MEMORY_ALG,
       data: dataEncoded,
     })}\n`;
+    const temp = `${this.path}.${process.pid}.${randomUUID()}.tmp`;
+    let handle: Awaited<ReturnType<typeof open>> | null = null;
     try {
       await mkdir(dirname(this.path), { recursive: true });
-      const temp = `${this.path}.${process.pid}.tmp`;
-      await writeFile(temp, payload, { encoding: "utf8", mode: 0o600 });
+      handle = await open(temp, "w", 0o600);
+      await handle.writeFile(payload, { encoding: "utf8" });
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      try {
+        await copyFile(this.path, `${this.path}.bak`);
+      } catch (error) {
+        if (!isNotFound(error)) {
+          // Best-effort rolling backup; never fail a valid save.
+        }
+      }
       await rename(temp, this.path);
     } catch {
+      if (handle) {
+        try {
+          await handle.close();
+        } catch {
+          // Ignore close error.
+        }
+      }
+      try {
+        await unlink(temp);
+      } catch {
+        // Ignore cleanup error.
+      }
       throw new MemoryError("Şifreli hafıza kaydedilemedi.");
     }
   }

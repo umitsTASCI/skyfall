@@ -68,14 +68,15 @@ try {
   Write-Log "SKYFALL_SETUP source=$SourceRoot install=$InstallDir shortcut=$StartMenuDir"
   $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
 
-  # Only block when the installation being updated is the one currently running;
-  # an instance from another folder stays untouched.
-  $targetExe = Join-Path $InstallDir 'Skyfall.exe'
-  $running = Get-Process -Name 'Skyfall' -ErrorAction SilentlyContinue | Where-Object {
-    try { $_.Path -and ($_.Path -ieq $targetExe) } catch { $false }
+  # Only block when the installation being updated has Skyfall or its native
+  # helper currently running from inside $InstallDir; other folders stay untouched.
+  $installPrefix = $InstallDir.TrimEnd('\', '/') + '\'
+  $running = Get-Process -Name 'Skyfall', 'Skyfall.Helper' -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and ($_.Path.StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)) } catch { $false }
   }
   if ($running) {
-    throw "Skyfall is running from $InstallDir. Close it and run setup again."
+    $names = ($running | Select-Object -ExpandProperty Name -Unique) -join ', '
+    throw "Skyfall ($names) is running from $InstallDir. Close it and run setup again."
   }
 
   Set-Location -LiteralPath $SourceRoot

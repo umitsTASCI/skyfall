@@ -8,6 +8,7 @@ import type {
   CalibrationProbeRequest,
   CalibrationProbeResponse,
   UninstallAppResult,
+  WipeLocalDataResult,
   ConfigFileExportResult,
   ConfigFileImportResult,
   ConfigUpdateResult,
@@ -71,6 +72,8 @@ const api: SkyfallBridge = {
     invoke("skyfall:calibration-probe", request) as Promise<CalibrationProbeResponse>,
   uninstallApp: (options: { confirmed: boolean }) =>
     invoke("skyfall:uninstall-app", options) as Promise<UninstallAppResult>,
+  wipeLocalData: (options: { confirmed: boolean }) =>
+    invoke("skyfall:wipe-local-data", options) as Promise<WipeLocalDataResult>,
   run: (task: string) => invoke("skyfall:run", task) as Promise<RunAccepted>,
   cancel: () => invoke("skyfall:cancel") as Promise<void>,
   startListening: () => invoke("skyfall:voice-listen") as Promise<VoiceActionResult>,

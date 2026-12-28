@@ -226,3 +226,18 @@ test("vault: recoverUnreadable backs up an undecryptable file and allows fresh s
     "opencode-zen": newSecret,
   });
 });
+
+test("vault: creates rolling backup and clearAll erases both vault and backup", async () => {
+  const path = testVaultPath();
+  const cipher = createTestCipher();
+  const vault = new FileSecretVault(path, cipher);
+  await vault.set("openai", "sk-first-1");
+  await vault.set("openai", "sk-second-2");
+  assert.equal(existsSync(path), true);
+  assert.equal(existsSync(`${path}.bak`), true);
+
+  await vault.clearAll();
+  assert.equal(existsSync(path), false);
+  assert.equal(existsSync(`${path}.bak`), false);
+  assert.deepEqual(await vault.load(), {});
+});

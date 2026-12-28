@@ -8,15 +8,15 @@ export type { ConfigLevel };
 export const CONFIG_LEVEL_ORDER: readonly ConfigLevel[] = ["basic", "advanced", "expert"];
 
 export const CONFIG_LEVEL_LABELS: Record<ConfigLevel, string> = {
-  basic: "Temel",
-  advanced: "Gelişmiş",
-  expert: "Uzman",
+  basic: "Basic",
+  advanced: "Advanced",
+  expert: "Expert",
 };
 
 export const CONFIG_LEVEL_DESCRIPTIONS: Record<ConfigLevel, string> = {
-  basic: "Günlük kullanım için gerekli ayarlar.",
-  advanced: "Yakalama, görü, ağ, performans ve ayrıntılı sağlayıcı seçenekleri.",
-  expert: "Eylem kuralları, protokol alanları ve geliştirici tanılaması.",
+  basic: "Essential settings for everyday use.",
+  advanced: "Capture, vision, network, performance and detailed provider options.",
+  expert: "Action rules, protocol fields and developer diagnostics.",
 };
 
 export function isConfigLevel(value: unknown): value is ConfigLevel {

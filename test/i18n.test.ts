@@ -10,8 +10,9 @@ import {
   trPhrase,
 } from "../src/desktop/renderer/i18n.ts";
 
-test("i18n: supported languages match schema and have display names", () => {
-  assert.deepEqual([...SUPPORTED_LANGUAGES], ["tr", "en", "de", "es", "fr", "ru"]);
+test("i18n: supported languages match schema with English default and display names", () => {
+  assert.deepEqual([...SUPPORTED_LANGUAGES], ["en", "tr", "de", "es", "fr", "ru"]);
+  assert.equal(createDefaultConfig().general.language, "en");
   for (const lang of SUPPORTED_LANGUAGES) {
     assert.ok(LANGUAGE_NAMES[lang]?.trim().length > 0, `missing display name for ${lang}`);
   }
@@ -26,13 +27,13 @@ test("i18n: mergeConfig accepts all 6 languages and rejects unsupported codes", 
   assert.throws(() => mergeConfig(base, { general: { language: "zz" } }));
 });
 
-test("i18n: every TR translation key exists and is non-empty across all 6 languages", () => {
-  const trKeys = Object.keys(TRANSLATIONS.tr);
-  assert.ok(trKeys.length >= 150, `expected rich dictionary, got ${trKeys.length}`);
+test("i18n: every EN translation key exists and is non-empty across all 6 languages", () => {
+  const enKeys = Object.keys(TRANSLATIONS.en);
+  assert.ok(enKeys.length >= 200, `expected rich dictionary, got ${enKeys.length}`);
   for (const lang of SUPPORTED_LANGUAGES) {
     const dict = TRANSLATIONS[lang];
     assert.ok(dict, `missing dictionary for ${lang}`);
-    const missing = trKeys.filter((key) => {
+    const missing = enKeys.filter((key) => {
       const value = dict[key];
       return typeof value !== "string" || value.trim().length === 0;
     });
@@ -45,6 +46,10 @@ test("i18n: every TR translation key exists and is non-empty across all 6 langua
       dict["uninstall.confirm_yes"]?.trim().length > 0,
       `${lang} missing uninstall confirm button label`,
     );
+    assert.ok(
+      dict["privacy_rights.wipe_button"]?.trim().length > 0,
+      `${lang} missing privacy wipe button label`,
+    );
   }
 });
 
@@ -55,8 +60,8 @@ test("i18n: normalizeLanguage handles locale variants and unknown inputs", () =>
   assert.equal(normalizeLanguage("es-MX"), "es");
   assert.equal(normalizeLanguage("fr-FR"), "fr");
   assert.equal(normalizeLanguage("ru-RU"), "ru");
-  assert.equal(normalizeLanguage("unknown"), "tr");
-  assert.equal(normalizeLanguage(null), "tr");
+  assert.equal(normalizeLanguage("unknown"), "en");
+  assert.equal(normalizeLanguage(null), "en");
 });
 
 test("i18n: interpolation and trPhrase work across all languages", () => {

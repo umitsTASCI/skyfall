@@ -278,6 +278,7 @@ test("main renderer: required smoke and UI hook IDs are present", () => {
     "voice-gemini-key-save",
     "voice-gemini-key-clear",
     "uninstall-app-button",
+    "privacy-wipe-data-button",
   ];
   const missingRuntime = requiredRuntime.filter((id) => !runtimeIds.has(id));
   assert.deepEqual(missingRuntime, []);
@@ -391,6 +392,12 @@ test("multilingual i18n and confirmed uninstall are wired across preload, main a
   assert.match(panelTs, /applyDomTranslations/);
   assert.match(mainHtml, /data-i18n=/);
   assert.match(panelHtml, /data-i18n=/);
+  assert.match(preloadSrc, /wipeLocalData/);
+  assert.match(mainSrc, /skyfall:wipe-local-data/);
+  assert.match(mainSrc, /web-contents-created/);
+  assert.match(rendererTs, /promptWipeLocalData/);
+  assert.match(mainHtml, /<html lang="en"/);
+  assert.match(panelHtml, /<html lang="en"/);
 });
 
 /* ---------- Main window stylesheet contracts ---------- */

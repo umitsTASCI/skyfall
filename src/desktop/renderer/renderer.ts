@@ -934,6 +934,34 @@ function promptUninstall(): void {
   );
 }
 
+function promptWipeLocalData(): void {
+  const lang = activeLang();
+  openConfirm(
+    t(lang, "privacy_rights.wipe_confirm_title"),
+    t(lang, "privacy_rights.wipe_confirm_body"),
+    t(lang, "privacy_rights.wipe_confirm_yes"),
+    () => {
+      void (async () => {
+        try {
+          const res = await skyfall.wipeLocalData({ confirmed: true });
+          if (!res.ok) {
+            setSaveStatus(res.message || t(lang, "privacy_rights.wipe_failed"), "error");
+            return;
+          }
+          applyState(res.state);
+          setSaveStatus(t(lang, "privacy_rights.wipe_done"), "ok");
+        } catch (error) {
+          setSaveStatus(
+            error instanceof Error ? error.message : t(lang, "privacy_rights.wipe_failed"),
+            "error",
+          );
+        }
+      })();
+    },
+    { danger: true, cancelLabel: t(lang, "confirm.cancel") },
+  );
+}
+
 /* ---------- Composer ---------- */
 
 function computeBlockers(): { code: string; message: string }[] {
@@ -3493,7 +3521,7 @@ function buildGeneralTab(panel: HTMLElement): void {
       "general.configLevel",
       CONFIG_LEVEL_ORDER.map((level) => ({
         value: level,
-        label: CONFIG_LEVEL_LABELS[level],
+        label: t(activeLang(), `level.${level}`),
       })),
       {
         help: "Temel günlük ayarları, Gelişmiş yakalama/görü/ağ/seçenekleri, Uzman tanılama ve eylem kurallarını gösterir. Arama her düzeyde çalışır.",
@@ -3518,22 +3546,26 @@ function buildGeneralTab(panel: HTMLElement): void {
       help: "Kapalıyken kurulum sihirbazı açılır; kapatmak için sihirbazı tamamlayın veya atlayın.",
     }),
   ]);
+  const generalLang = activeLang();
   const wizardGroup = h("section", "settings-group");
-  wizardGroup.append(h("div", "settings-group-title", "KURULUM SİHİRBAZI"));
+  wizardGroup.dataset.groupTitle = t(generalLang, "general.wizard_group");
+  wizardGroup.append(h("div", "settings-group-title", t(generalLang, "general.wizard_group")));
   const wizardRow = h("div", "field");
   const wizardInfo = h("div", "field-info");
   wizardInfo.append(
-    h("span", "field-label", "Kurulum sihirbazını aç"),
+    h("span", "field-label", t(generalLang, "general.wizard_label")),
     h(
       "span",
       "field-help",
-      "Gizlilik, sağlayıcı izni, güvenlik ve yerel entegrasyon adımlarını baştan gösterir.",
+      t(generalLang, "general.wizard_help"),
     ),
   );
   const wizardButton = h(
     "button",
     "btn btn-sm",
-    state.config.general.onboardingComplete === true ? "Sihirbazı aç" : "Sihirbaz açık",
+    state.config.general.onboardingComplete === true
+      ? t(generalLang, "general.wizard_open")
+      : t(generalLang, "general.wizard_already_open"),
   );
   wizardButton.type = "button";
   wizardButton.id = "reopen-onboarding";
@@ -3556,31 +3588,31 @@ function buildGeneralTab(panel: HTMLElement): void {
   // Backup and migration is always visible; the exported JSON never contains
   // API keys or proxy credentials and imports are validated atomically.
   const backupGroup = h("section", "settings-group");
-  backupGroup.dataset.groupTitle = "YEDEKLEME VE TAŞIMA";
-  backupGroup.append(h("div", "settings-group-title", "YEDEKLEME VE TAŞIMA"));
+  backupGroup.dataset.groupTitle = t(generalLang, "general.backup_group");
+  backupGroup.append(h("div", "settings-group-title", t(generalLang, "general.backup_group")));
   const backupField = h("div", "field field-wide");
   const backupInfo = h("div", "field-info");
   backupInfo.append(
-    h("span", "field-label", "Yapılandırmayı dışa/içe aktar"),
+    h("span", "field-label", t(generalLang, "general.backup_label")),
     h(
       "span",
       "field-help",
-      "Dışa aktarılan JSON yalnızca ayarları içerir; API anahtarları kasada kalır, proxy URL kimlik bilgileri maskelenir. İçe aktarma eksik alanları varsayılanlarla tamamlar, şemayı doğrular ve görev çalışırken reddedilir.",
+      t(generalLang, "general.backup_help"),
     ),
   );
   const backupRow = h("div", "key-row config-transfer-row");
-  const exportButton = h("button", "btn btn-sm", "Dışa aktar");
+  const exportButton = h("button", "btn btn-sm", t(generalLang, "general.export"));
   exportButton.type = "button";
   exportButton.id = "config-export";
   exportButton.addEventListener("click", () => {
     void exportConfigThroughDialog();
   });
-  const importButton = h("button", "btn btn-ghost btn-sm", "İçe aktar");
+  const importButton = h("button", "btn btn-ghost btn-sm", t(generalLang, "general.import"));
   importButton.type = "button";
   importButton.id = "config-import";
   importButton.disabled = state.agent.running;
   importButton.title = state.agent.running
-    ? "Görev çalışırken yapılandırma içe aktarılamaz."
+    ? t(generalLang, "general.import_busy_title")
     : "";
   importButton.addEventListener("click", () => {
     void importConfigThroughDialog();
@@ -5795,7 +5827,8 @@ function buildSafetyTab(panel: HTMLElement): void {
 }
 
 function buildPrivacyTab(panel: HTMLElement): void {
-  addIntro(panel, "Veri akışı haritası: kareler RAM'de, yazılan metin maskeli, telemetri ve çökme raporları kilitli olarak kapalı.");
+  const lang = activeLang();
+  addIntro(panel, t(lang, "privacy.intro"));
   addGroup(panel, "YEREL MOD", [
     fToggle("Yalnızca yerel mod", "privacy.localOnly", {
       help: "Açıkken bulut sağlayıcılara hiçbir istek veya kare gönderilmez. Sağlayıcı izni ve anahtar olsa bile bulut profilleri engellenir; yalnızca loopback (127.0.0.1 / localhost) profilleri çalışır.",
@@ -5814,10 +5847,10 @@ function buildPrivacyTab(panel: HTMLElement): void {
 
   const consentFields: FieldDef[] = state
     ? state.providers.map((provider) => ({
-        label: `${provider.id} ${provider.local ? "(yerel)" : "(bulut)"}`,
+        label: `${provider.id} ${provider.local ? t(lang, "privacy.local_tag") : t(lang, "privacy.cloud_tag")}`,
         help: provider.local
-          ? "Yerel uç nokta; bulut izni gerekmez."
-          : "Bu sağlayıcıya metin istekleri gönderilmesine izin verir.",
+          ? t(lang, "privacy.local_consent_help")
+          : t(lang, "privacy.cloud_consent_help"),
         type: "toggle" as const,
         get: () =>
           state ? readPath(state.config, `privacy.providerConsent.${provider.id}`) === true : false,
@@ -5864,6 +5897,28 @@ function buildPrivacyTab(panel: HTMLElement): void {
       help: "0 = kareler yalnızca RAM'de.",
     }),
   ]);
+
+  const privacyGroup = h("section", "settings-group uninstall-group");
+  privacyGroup.dataset.groupTitle = t(lang, "privacy_rights.group");
+  privacyGroup.append(h("div", "settings-group-title", t(lang, "privacy_rights.group")));
+  privacyGroup.append(
+    renderFieldDef(fInfo(t(lang, "privacy_rights.account_label"), t(lang, "privacy_rights.account_val"))),
+    renderFieldDef(fInfo(t(lang, "privacy_rights.processing_label"), t(lang, "privacy_rights.processing_val"))),
+    renderFieldDef(fInfo(t(lang, "privacy_rights.rights_label"), t(lang, "privacy_rights.rights_val"))),
+  );
+  const wipeRow = h("div", "field");
+  const wipeInfo = h("div", "field-info");
+  wipeInfo.append(
+    h("span", "field-label", t(lang, "privacy_rights.wipe_label")),
+    h("span", "field-help", t(lang, "privacy_rights.wipe_help")),
+  );
+  const wipeBtn = h("button", "btn btn-danger btn-sm", t(lang, "privacy_rights.wipe_button"));
+  wipeBtn.type = "button";
+  wipeBtn.id = "privacy-wipe-data-button";
+  wipeBtn.addEventListener("click", () => promptWipeLocalData());
+  wipeRow.append(wipeInfo, wipeBtn);
+  privacyGroup.append(wipeRow);
+  panel.append(privacyGroup);
 }
 
 function buildNetworkTab(panel: HTMLElement): void {
@@ -6207,8 +6262,8 @@ function onboardingReadonlyRow(label: string, value: string | Node): HTMLDivElem
 function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
   if (!state) return;
   const cfg = state.config;
+  const lang = activeLang();
   if (step === 0) {
-    const lang = activeLang();
     const langRow = h("div", "onboarding-lang-row");
     const langLabel = h("label", "onboarding-lang-label", t(lang, "onboarding.lang_label"));
     const langSelect = h("select", "inp inp-select");
@@ -6229,15 +6284,15 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     body.append(
       langRow,
       statRow([
-        ["%100", "Yerel veri"],
-        ["0", "Telemetri"],
-        ["RAM", "Kareler"],
+        [t(lang, "onboarding.stat.local_val"), t(lang, "onboarding.stat.local_label")],
+        ["0", t(lang, "onboarding.stat.telemetry_label")],
+        ["RAM", t(lang, "onboarding.stat.frames_label")],
       ]),
       onboardingBullets([
-        "Ekran kareleri RAM halka tamponunda işlenir; varsayılan olarak diske yazılmaz.",
-        "API anahtarları Windows DPAPI ile şifrelenmiş yerel kasada (vault.bin) saklanır; düz metin diske yazılmaz.",
-        "Bulut planlayıcıya yalnızca görev metni ve metin durum gider; 45–60 FPS kare akışı asla bulut modele gönderilmez.",
-        "Her eylem yerel güvenlik kapısından geçer; Esc ×2 her yerde acil durdurma sağlar.",
+        t(lang, "onboarding.bullet.ram"),
+        t(lang, "onboarding.bullet.dpapi"),
+        t(lang, "onboarding.bullet.egress"),
+        t(lang, "onboarding.bullet.safety"),
       ]),
     );
     return;
@@ -6245,76 +6300,76 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
   if (step === 1) {
     body.append(
       onboardingToggleRow(
-        "Yalnızca yerel mod",
-        "Açıkken bulut sağlayıcıları ve kare çıkışı tamamen engellenir; yalnızca 127.0.0.1 / localhost üzerindeki yerel sağlayıcılar çalışır.",
+        t(lang, "onboarding.local_only.label"),
+        t(lang, "onboarding.local_only.help"),
         cfg.privacy.localOnly,
         async (checked) => {
           await applyOnboardingPatch(
             { privacy: { localOnly: checked } },
-            checked ? "Yalnızca yerel mod açıldı." : "Yalnızca yerel mod kapatıldı.",
+            t(lang, checked ? "onboarding.local_only.on" : "onboarding.local_only.off"),
           );
         },
       ),
       onboardingReadonlyRow(
-        "Telemetri",
-        badge("KAPALI · KİLİTLİ", "mint"),
+        t(lang, "onboarding.telemetry.label"),
+        badge(t(lang, "onboarding.telemetry.badge"), "mint"),
       ),
       onboardingReadonlyRow(
-        "Kareler",
-        `RAM halka tamponu · ${cfg.capture.ringBufferFrames} kare · ${cfg.capture.targetFps} FPS hedef`,
+        t(lang, "onboarding.frames.label"),
+        t(lang, "onboarding.frames.val", {
+          frames: cfg.capture.ringBufferFrames,
+          fps: cfg.capture.targetFps,
+        }),
       ),
       onboardingReadonlyRow(
-        "Yazılan metin",
-        cfg.privacy.storeTypedText ? "depolanır (isteğe bağlı açık)" : "maskeli (varsayılan)",
+        t(lang, "onboarding.typed.label"),
+        t(lang, cfg.privacy.storeTypedText ? "onboarding.typed.stored" : "onboarding.typed.masked"),
       ),
       onboardingReadonlyRow(
-        "Ekran görüntüleri",
-        cfg.privacy.storeScreenshots ? "kaydedilir (isteğe bağlı açık)" : "yalnızca RAM'de (varsayılan)",
+        t(lang, "onboarding.screenshots.label"),
+        t(
+          lang,
+          cfg.privacy.storeScreenshots
+            ? "onboarding.screenshots.stored"
+            : "onboarding.screenshots.ram",
+        ),
       ),
-      h(
-        "p",
-        "tab-note",
-        "Bulutla kare paylaşımı ve sağlayıcı izinleri varsayılan kapalıdır; sonraki adımda yalnızca seçtiğiniz sağlayıcı için ayrıca onay verirsiniz.",
-      ),
+      h("p", "tab-note", t(lang, "onboarding.consent_note")),
     );
     return;
   }
   if (step === 2) {
     const active = state.providers.find((provider) => provider.active);
     if (!active) {
-      body.append(h("p", "tab-note integration-error", "Etkin sağlayıcı profili bulunamadı."));
+      body.append(h("p", "tab-note integration-error", t(lang, "onboarding.provider.missing")));
       return;
     }
     const selectRow = h("div", "field onboarding-field");
     const selectInfo = h("div", "field-info");
     selectInfo.append(
-      h("span", "field-label", "Sağlayıcı profili"),
-      h(
-        "span",
-        "field-help",
-        "Yalnızca görüntü destekli modeli olan ve çevrimiçi sağlayıcılar seçilebilir.",
-      ),
+      h("span", "field-label", t(lang, "onboarding.provider.label")),
+      h("span", "field-help", t(lang, "onboarding.provider.help")),
     );
     const selectControl = h("div", "field-control");
     const select = h("select", "inp inp-select");
     select.id = "onboarding-provider-select";
-    select.setAttribute("aria-label", "Sağlayıcı profili");
+    select.setAttribute("aria-label", t(lang, "onboarding.provider.label"));
     for (const entry of buildProviderEntries()) {
       const summary = entry.summary;
       if (!summary) continue;
       const option = h("option");
       option.value = summary.id;
       const flags: string[] = [];
-      if (summary.active) flags.push("etkin");
-      if (summary.online === false) flags.push("çevrimdışı");
+      if (summary.active) flags.push(t(lang, "onboarding.provider.flag_active"));
+      if (summary.online === false) flags.push(t(lang, "onboarding.provider.flag_offline"));
       else if (entry.discovered) {
         flags.push(
           entry.discovered.models.length > 0
-            ? `${entry.discovered.models.length} görüntülü model`
-            : "görüntülü model yok",
+            ? t(lang, "onboarding.provider.flag_models", { count: entry.discovered.models.length })
+            : t(lang, "onboarding.provider.flag_no_vision"),
         );
-      } else if (summary.discovered) flags.push("görüntülü model yok");
-      else flags.push("katalog dışı özel profil");
+      } else if (summary.discovered) flags.push(t(lang, "onboarding.provider.flag_no_vision"));
+      else flags.push(t(lang, "onboarding.provider.flag_custom"));
       option.textContent = `${summary.name} · ${summary.id} · ${flags.join(" · ")}`;
       option.disabled = !summary.active && providerSelectDisabled(summary);
       if (summary.id === active.id) option.selected = true;
@@ -6327,14 +6382,14 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
         const result = await skyfall.selectProvider(providerId);
         if (!result.ok) {
           onboardingNotice = {
-            text: result.errors[0] ?? "Sağlayıcı seçilemedi.",
+            text: result.errors[0] ?? t(lang, "onboarding.provider.select_failed"),
             tone: "error",
           };
           renderOnboarding(true);
           return;
         }
         applyState(result.state);
-        onboardingNotice = { text: "Sağlayıcı seçildi.", tone: "ok" };
+        onboardingNotice = { text: t(lang, "onboarding.provider.selected"), tone: "ok" };
         renderOnboarding(true);
       })();
     });
@@ -6346,21 +6401,26 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     const providerTop = h("div", "provider-card-top");
     providerTop.append(
       h("span", "provider-name", `${active.id} · ${active.model}`),
-      badge(active.local ? "YEREL" : "BULUT", active.local ? "mint" : "amber"),
+      badge(
+        t(lang, active.local ? "onboarding.provider.local_badge" : "onboarding.provider.cloud_badge"),
+        active.local ? "mint" : "amber",
+      ),
     );
     providerCard.append(
       providerTop,
       h(
         "span",
         "provider-model mono",
-        active.baseUrl || (active.transport === "gateway" ? "OpenCode gateway" : "baseUrl yok"),
+        active.baseUrl || (active.transport === "gateway" ? "OpenCode gateway" : t(lang, "onboarding.provider.no_baseurl")),
       ),
       h(
         "span",
         "provider-model",
         active.blockers.length === 0
-          ? "Profil hazır."
-          : `Engel: ${active.blockers.map((blocker) => blocker.message).join(" · ")}`,
+          ? t(lang, "onboarding.provider.ready")
+          : t(lang, "onboarding.provider.blocker_prefix", {
+              msg: active.blockers.map((blocker) => blocker.message).join(" · "),
+            }),
       ),
     );
     body.append(providerCard);
@@ -6368,46 +6428,46 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     if (active.consentRequired) {
       body.append(
         onboardingToggleRow(
-          "Bu sağlayıcıya bulut isteği izni",
-          cfg.privacy.localOnly
-            ? "Yalnızca yerel mod açıkken bu izin etkisizdir; bulut sağlayıcı yine engellenir."
-            : "Görev metni ve metin durum bu sağlayıcıya gönderilir. Ekran kareleri ayrıca açılmadıkça gönderilmez.",
+          t(lang, "onboarding.provider.consent_label"),
+          t(
+            lang,
+            cfg.privacy.localOnly
+              ? "onboarding.provider.consent_help_local_only"
+              : "onboarding.provider.consent_help",
+          ),
           active.consentGiven,
           async (checked) => {
             await applyOnboardingPatch(
               { privacy: { providerConsent: { [active.id]: checked } } },
-              checked
-                ? `${active.id} için bulut izni verildi.`
-                : `${active.id} için bulut izni kaldırıldı.`,
+              t(lang, checked ? "onboarding.provider.consent_on" : "onboarding.provider.consent_off", {
+                id: active.id,
+              }),
             );
           },
         ),
       );
     } else {
-      body.append(
-        h("p", "tab-note", "Yerel sağlayıcı: bulut izni gerekmez. Yalnızca loopback adresine bağlanır."),
-      );
+      body.append(h("p", "tab-note", t(lang, "onboarding.provider.local_note")));
     }
 
     const keyRow = h("div", "onboarding-key");
     const keyInfo = h("div", "field-info");
     const keyStatus = h("div", "onboarding-key-status");
-    keyStatus.append(h("span", "field-label", "API anahtarı · DPAPI kasası"));
-    if (active.apiKeyConfigured) keyStatus.append(badge("KAYITLI", "mint"));
+    keyStatus.append(h("span", "field-label", t(lang, "onboarding.key.label")));
+    if (active.apiKeyConfigured) keyStatus.append(badge(t(lang, "onboarding.key.saved_badge"), "mint"));
     keyInfo.append(
       keyStatus,
       h(
         "span",
         "field-help",
         `${
-          active.transport === "gateway"
-            ? "Bu profil OpenCode gateway kullanır; Skyfall kasasında anahtar gerekmez. "
-            : ""
-        }${
+          active.transport === "gateway" ? t(lang, "onboarding.key.gateway_prefix") : ""
+        }${t(
+          lang,
           state.vault.persistent
-            ? "Anahtar DPAPI ile şifrelenmiş vault.bin içinde saklanır; config.json'a veya günlüklere yazılmaz."
-            : "Kasa kullanılamıyor; anahtar yalnızca bu oturumun belleğinde tutulur ve uygulama kapanınca silinir."
-        }`,
+            ? "onboarding.key.help_persistent"
+            : "onboarding.key.help_session",
+        )}`,
       ),
     );
     const keyControls = h("div", "key-row");
@@ -6416,16 +6476,16 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     keyInput.autocomplete = "off";
     keyInput.spellcheck = false;
     keyInput.id = "onboarding-api-key-input";
-    keyInput.setAttribute("aria-label", `${active.id} API anahtarı`);
+    keyInput.setAttribute("aria-label", t(lang, "onboarding.key.aria", { id: active.id }));
     keyInput.placeholder = active.apiKeyConfigured
-      ? "Yeni anahtar gir (mevcut anahtar gizli)"
+      ? t(lang, "onboarding.key.placeholder_replace")
       : state.vault.persistent
-        ? "API anahtarı (şifreli kasaya kaydedilir)"
-        : "Oturumluk anahtar (kaydedilmez)";
+        ? t(lang, "onboarding.key.placeholder_vault")
+        : t(lang, "onboarding.key.placeholder_session");
     const saveKeyButton = h(
       "button",
       "btn btn-sm",
-      active.apiKeyConfigured ? "Değiştir" : "Kaydet",
+      t(lang, active.apiKeyConfigured ? "onboarding.key.replace" : "onboarding.key.save"),
     );
     saveKeyButton.type = "button";
     saveKeyButton.id = "onboarding-save-key";
@@ -6439,7 +6499,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     });
     keyControls.append(keyInput, saveKeyButton);
     if (active.apiKeyConfigured) {
-      const clearButton = h("button", "btn btn-ghost btn-sm", "Anahtarı sil");
+      const clearButton = h("button", "btn btn-ghost btn-sm", t(lang, "onboarding.key.clear"));
       clearButton.type = "button";
       clearButton.addEventListener("click", () => {
         void clearOnboardingKey(active.id);
@@ -6449,13 +6509,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     keyRow.append(keyInfo, keyControls);
     body.append(keyRow);
     if (active.local) {
-      body.append(
-        h(
-          "p",
-          "tab-note",
-          "Yerel sağlayıcılar çoğunlukla anahtar istemez; yine de gerekiyorsa ekleyebilirsiniz.",
-        ),
-      );
+      body.append(h("p", "tab-note", t(lang, "onboarding.key.local_note")));
     }
 
     const discovered = catalogProviderFor(active);
@@ -6463,19 +6517,17 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       const modelField = h("div", "field onboarding-field");
       const modelInfo = h("div", "field-info");
       modelInfo.append(
-        h("span", "field-label", `Görüntü destekli model (${discovered.models.length})`),
+        h("span", "field-label", t(lang, "onboarding.model.label", { count: discovered.models.length })),
         h(
           "span",
           "field-help",
-          active.modelImageCapable === true
-            ? "Seçili model görüntü girdisini destekliyor."
-            : "Yalnızca görüntü girdisini destekleyen modeller listelenir.",
+          t(lang, active.modelImageCapable === true ? "onboarding.model.help_ok" : "onboarding.model.help_filter"),
         ),
       );
       const modelControl = h("div", "field-control");
       const modelSelect = h("select", "inp inp-select");
       modelSelect.id = "onboarding-model-select";
-      modelSelect.setAttribute("aria-label", "Görüntü destekli model");
+      modelSelect.setAttribute("aria-label", t(lang, "onboarding.model.aria"));
       const hasSelected =
         active.modelImageCapable === true &&
         discovered.models.some((model) => model.id === active.model);
@@ -6483,8 +6535,8 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
         const placeholder = h("option");
         placeholder.value = "";
         placeholder.textContent = active.model
-          ? `Seçili model uygun değil (${active.model}) — görüntülü model seçin`
-          : "Görüntülü model seçin";
+          ? t(lang, "onboarding.model.placeholder_bad", { model: active.model })
+          : t(lang, "onboarding.model.placeholder");
         placeholder.disabled = true;
         placeholder.selected = true;
         modelSelect.append(placeholder);
@@ -6492,7 +6544,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       for (const model of discovered.models) {
         const option = h("option");
         option.value = model.id;
-        option.textContent = `${model.name}${model.free ? " · ücretsiz" : ""}`;
+        option.textContent = `${model.name}${model.free ? t(lang, "onboarding.model.free_tag") : ""}`;
         if (hasSelected && model.id === active.model) option.selected = true;
         modelSelect.append(option);
       }
@@ -6504,14 +6556,14 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
           const result = await skyfall.selectModel(providerId, modelId);
           if (!result.ok) {
             onboardingNotice = {
-              text: result.errors[0] ?? "Model seçilemedi.",
+              text: result.errors[0] ?? t(lang, "onboarding.model.select_failed"),
               tone: "error",
             };
             renderOnboarding(true);
             return;
           }
           applyState(result.state);
-          onboardingNotice = { text: "Görüntü destekli model seçildi.", tone: "ok" };
+          onboardingNotice = { text: t(lang, "onboarding.model.selected"), tone: "ok" };
           renderOnboarding(true);
         })();
       });
@@ -6519,13 +6571,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       modelField.append(modelInfo, modelControl);
       body.append(modelField);
     } else if (discovered) {
-      body.append(
-        h(
-          "p",
-          "tab-note integration-error",
-          "Bu sağlayıcıda görüntü destekli model bulunmuyor; başka bir sağlayıcı seçin.",
-        ),
-      );
+      body.append(h("p", "tab-note integration-error", t(lang, "onboarding.model.none")));
     } else {
       const missingWrap = h("div", "onboarding-catalog-missing");
       missingWrap.append(
@@ -6533,14 +6579,14 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
           "p",
           "tab-note",
           state.catalog.error
-            ? `Katalog alınamadı: ${state.catalog.error}`
-            : "Sağlayıcı kataloğu henüz yüklenmedi; görüntülü modelleri listelemek için kataloğu yenileyin.",
+            ? t(lang, "onboarding.catalog.error", { error: state.catalog.error })
+            : t(lang, "onboarding.catalog.empty"),
         ),
       );
       const refreshBtn = h(
         "button",
         "btn btn-sm",
-        catalogRefreshing ? "Taranıyor…" : "Kataloğu yenile",
+        t(lang, catalogRefreshing ? "onboarding.catalog.refreshing" : "onboarding.catalog.refresh"),
       );
       refreshBtn.type = "button";
       refreshBtn.disabled = catalogRefreshing;
@@ -6556,20 +6602,23 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
     const ks = cfg.safety.killSwitch;
     body.append(
       onboardingReadonlyRow(
-        "Acil durdurma",
-        `Esc ×${ks.presses} · ${ks.windowMs} ms · ${state.killSwitch.armed ? "hazır" : "yardımcı beklemede/devre dışı"}`,
+        t(lang, "onboarding.safety.kill_label"),
+        `Esc ×${ks.presses} · ${ks.windowMs} ms · ${t(lang, state.killSwitch.armed ? "onboarding.safety.kill_armed" : "onboarding.safety.kill_disarmed")}`,
       ),
       onboardingReadonlyRow(
-        "Onay zaman aşımı",
-        `${Math.round(cfg.safety.approvalTimeoutMs / 1000)} sn · zaman aşımında eylem reddedilir`,
+        t(lang, "onboarding.safety.timeout_label"),
+        t(lang, "onboarding.safety.timeout_val", { sec: Math.round(cfg.safety.approvalTimeoutMs / 1000) }),
       ),
-      onboardingReadonlyRow("Güvenli alanlar", "parola alanlarına yazma engelli · kilitli"),
-      onboardingReadonlyRow("Etkin mod", MODE_INFO[cfg.agent.mode].label),
+      onboardingReadonlyRow(
+        t(lang, "onboarding.safety.secure_label"),
+        t(lang, "onboarding.safety.secure_val"),
+      ),
+      onboardingReadonlyRow(t(lang, "onboarding.safety.mode_label"), MODE_INFO[cfg.agent.mode].label),
       onboardingBullets([
-        "Dry run ve Guide modları hiçbir fare/klavye girdisi enjekte etmez.",
-        "Background, Drive ve Live modları yalnızca çalışan ve kurulu yardımcıyla eylem uygular; her eylem yerel güvenlik kapısından geçer.",
-        "Riski yüksek veya izin isteyen eylemler Skyfall penceresinde onay bekler; onaylanmazsa reddedilir.",
-        "Esc ×2 her yerde çalışır: tüm eylemleri keser ve yardımcıyı devre dışı bırakır.",
+        t(lang, "onboarding.safety.b1"),
+        t(lang, "onboarding.safety.b2"),
+        t(lang, "onboarding.safety.b3"),
+        t(lang, "onboarding.safety.b4"),
       ]),
     );
     return;
@@ -6577,69 +6626,62 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
 
   const integrations = state.integrations;
   body.append(
-    h(
-      "p",
-      "tab-note",
-      "Yerel köprü varsayılan kapalıdır. Açtığınızda yalnızca 127.0.0.1 üzerinde dinler; her istek bearer token ister. Onay istemleri bu uçlardan yanıtlanamaz; yalnızca Skyfall penceresinde yanıtlanır.",
-    ),
+    h("p", "tab-note", t(lang, "onboarding.bridge.note")),
     onboardingToggleRow(
-      "Yerel MCP köprüsü",
-      `HTTP JSON-RPC uç noktası: http://127.0.0.1:${cfg.integrations.mcp.port}/mcp`,
+      t(lang, "onboarding.bridge.mcp_label"),
+      t(lang, "onboarding.bridge.mcp_help", { port: cfg.integrations.mcp.port }),
       cfg.integrations.mcp.enabled,
       async (checked) => {
         await applyOnboardingPatch(
           { integrations: { mcp: { enabled: checked } } },
-          checked ? "MCP köprüsü açılıyor." : "MCP köprüsü kapatıldı.",
+          t(lang, checked ? "onboarding.bridge.mcp_on" : "onboarding.bridge.mcp_off"),
         );
       },
     ),
     onboardingToggleRow(
-      "Yerel CLI köprüsü",
-      `Komut satırı istemcisi /v1/status, /v1/run ve /v1/cancel uçlarını kullanır.`,
+      t(lang, "onboarding.bridge.cli_label"),
+      t(lang, "onboarding.bridge.cli_help"),
       cfg.integrations.cli.enabled,
       async (checked) => {
         await applyOnboardingPatch(
           { integrations: { cli: { enabled: checked } } },
-          checked ? "CLI köprüsü açılıyor." : "CLI köprüsü kapatıldı.",
+          t(lang, checked ? "onboarding.bridge.cli_on" : "onboarding.bridge.cli_off"),
         );
       },
     ),
   );
-  let bridgeStatus = "Kapalı";
-  if (integrations.error) bridgeStatus = `Hata: ${integrations.error}`;
-  else if (integrations.running) bridgeStatus = `Çalışıyor · ${integrations.cliBaseUrl}`;
-  else if (integrations.enabled) bridgeStatus = "Başlatılıyor…";
+  let bridgeStatus = t(lang, "onboarding.bridge.off");
+  if (integrations.error) bridgeStatus = t(lang, "onboarding.bridge.error", { error: integrations.error });
+  else if (integrations.running) bridgeStatus = t(lang, "onboarding.bridge.running", { url: integrations.cliBaseUrl });
+  else if (integrations.enabled) bridgeStatus = t(lang, "onboarding.bridge.starting");
   body.append(
-    onboardingReadonlyRow("Köprü durumu", bridgeStatus),
+    onboardingReadonlyRow(t(lang, "onboarding.bridge.status_label"), bridgeStatus),
     onboardingReadonlyRow(
-      "Bearer token",
+      t(lang, "onboarding.bridge.token_label"),
       !integrations.tokenAvailable
-        ? "köprü açıldığında üretilir"
+        ? t(lang, "onboarding.bridge.token_none")
         : integrations.tokenStored === "vault"
-          ? "şifreli kasada (vault.bin)"
-          : "yalnızca bu oturumda",
+          ? t(lang, "onboarding.bridge.token_vault")
+          : t(lang, "onboarding.bridge.token_session"),
     ),
-    h(
-      "p",
-      "tab-note",
-      "Token'ı görmek, kopyalamak veya yenilemek için Ayarlar → Entegrasyonlar sekmesini kullanın. Webhook'lar varsayılan kapalıdır.",
-    ),
+    h("p", "tab-note", t(lang, "onboarding.bridge.foot")),
   );
 }
 
 async function refreshCatalogFromOnboarding(): Promise<void> {
   if (catalogRefreshing) return;
+  const lang = activeLang();
   catalogRefreshing = true;
   renderOnboarding(true);
   try {
     const result = await skyfall.refreshCatalog();
     if (result.state) applyState(result.state);
     onboardingNotice = result.ok
-      ? { text: "Sağlayıcı kataloğu güncellendi.", tone: "ok" }
-      : { text: result.errors[0] ?? "Sağlayıcı kataloğu yenilenemedi.", tone: "error" };
+      ? { text: t(lang, "onboarding.catalog.updated"), tone: "ok" }
+      : { text: result.errors[0] ?? t(lang, "onboarding.catalog.failed"), tone: "error" };
   } catch (error) {
     onboardingNotice = {
-      text: error instanceof Error ? error.message : "Sağlayıcı kataloğu yenilenemedi.",
+      text: error instanceof Error ? error.message : t(lang, "onboarding.catalog.failed"),
       tone: "error",
     };
   } finally {
@@ -6649,16 +6691,17 @@ async function refreshCatalogFromOnboarding(): Promise<void> {
 }
 
 async function saveOnboardingKey(providerId: string, input: HTMLInputElement): Promise<boolean> {
+  const lang = activeLang();
   const raw = input.value;
   if (!raw.trim()) {
-    onboardingNotice = { text: "API anahtarı boş olamaz.", tone: "error" };
+    onboardingNotice = { text: t(lang, "onboarding.key.empty"), tone: "error" };
     renderOnboarding(true);
     return false;
   }
   const result = await skyfall.setApiKey(providerId, raw);
   if (!result.ok) {
     onboardingNotice = {
-      text: result.errors[0] ?? "API anahtarı kaydedilemedi.",
+      text: result.errors[0] ?? t(lang, "onboarding.key.save_failed"),
       tone: "error",
     };
     renderOnboarding(true);
