@@ -281,6 +281,8 @@ internal static class Program
                 return await Task.Run(() => PointerClickSmooth(payload));
             case "pointer_drag_smooth":
                 return await Task.Run(() => PointerDragSmooth(payload));
+            case "pointer_stroke_smooth":
+                return await Task.Run(() => PointerStrokeSmooth(payload));
             case "pointer_button":
                 return await Task.Run(() => PointerButton(payload));
             case "pointer_pressing":
@@ -991,7 +993,7 @@ internal static class Program
         string button = NormalizePointerButton(payload);
         if (button == "x1" || button == "x2") button = "left";
         bool humanized = OptionalBool(payload, "humanized", true);
-        int durationMs = (int)Math.Clamp(OptionalNumber(payload, "durationMs", 240), 0, 30000);
+        int durationMs = (int)Math.Clamp(OptionalNumber(payload, "durationMs", 240), 0, 60000);
         int holdMs = (int)Math.Clamp(OptionalNumber(payload, "holdMs", 50), 0, 5000);
         int settleMs = (int)Math.Clamp(OptionalNumber(payload, "settleMs", 40), 0, 5000);
         List<ushort> mods = ParseModifierVks(payload);
@@ -1001,7 +1003,7 @@ internal static class Program
         {
             foreach (JsonElement item in wpEl.EnumerateArray())
             {
-                if (path.Count >= 64) break;
+                if (path.Count >= 4096) break;
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 path.Add((ClampX(RequiredInt(item, "x", -100000, 100000)), ClampY(RequiredInt(item, "y", -100000, 100000))));
             }
@@ -1050,6 +1052,249 @@ internal static class Program
             waypoints = path.Count - 1,
             button,
             humanized,
+            elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+            dryRun = _dryRun,
+        };
+    }
+
+    // ---------- Freehand pixel-exact strokes ----------
+    // Draws through the supplied control points without humanize jitter:
+    // smooth = Catmull-Rom spline through every point, linear = densified
+    // polyline, raw = exact points. Timing follows the requested duration so
+    // drawing speed is predictable and kill-switch checks stay responsive.
+
+    private static (double x, double y) CatmullRomPoint(
+        (double x, double y) p0,
+        (double x, double y) p1,
+        (double x, double y) p2,
+        (double x, double y) p3,
+        double t)
+    {
+        double t2 = t * t;
+        double t3 = t2 * t;
+        return (
+            0.5 * (2 * p1.x + (-p0.x + p2.x) * t + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+            0.5 * (2 * p1.y + (-p0.y + p2.y) * t + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3)
+        );
+    }
+
+    private static double PointDistance((int x, int y) a, (int x, int y) b)
+    {
+        double dx = a.x - b.x;
+        double dy = a.y - b.y;
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    private static List<(int x, int y)> DensifyStrokePx(
+        List<(int x, int y)> points,
+        string curve,
+        double stepPx,
+        int maxStepsPerSegment,
+        int maxTotalPoints)
+    {
+        List<(int x, int y)> output = new();
+        void Push(double x, double y)
+        {
+            if (output.Count >= maxTotalPoints) return;
+            (int px, int py) = ((int)Math.Round(x), (int)Math.Round(y));
+            if (output.Count == 0 || output[^1].x != px || output[^1].y != py)
+                output.Add((px, py));
+        }
+        if (points.Count == 0) return output;
+        if (curve == "raw")
+        {
+            foreach (var point in points) Push(point.x, point.y);
+            return output;
+        }
+        int lastIndex = points.Count - 1;
+        Push(points[0].x, points[0].y);
+        double step = Math.Max(0.25, stepPx);
+        for (int i = 0; i < lastIndex && output.Count < maxTotalPoints; i++)
+        {
+            var p1 = points[i];
+            var p2 = points[i + 1];
+            if (curve == "smooth")
+            {
+                var p0 = points[Math.Max(0, i - 1)];
+                var p3 = points[Math.Min(lastIndex, i + 2)];
+                double est = PointDistance(p0, p1) + PointDistance(p1, p2) + PointDistance(p2, p3);
+                int steps = Math.Max(2, Math.Min(maxStepsPerSegment, (int)Math.Ceiling(est / step)));
+                for (int k = 1; k <= steps; k++)
+                {
+                    if (k == steps)
+                    {
+                        Push(p2.x, p2.y);
+                    }
+                    else
+                    {
+                        var sample = CatmullRomPoint(p0, p1, p2, p3, (double)k / steps);
+                        Push(sample.x, sample.y);
+                    }
+                }
+            }
+            else
+            {
+                double len = PointDistance(p1, p2);
+                int steps = Math.Max(1, Math.Min(maxStepsPerSegment, (int)Math.Ceiling(len / step)));
+                for (int k = 1; k <= steps; k++)
+                {
+                    double t = (double)k / steps;
+                    if (k == steps) Push(p2.x, p2.y);
+                    else Push(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t);
+                }
+            }
+        }
+        return output;
+    }
+
+    private static object PointerStrokeSmooth(JsonElement payload)
+    {
+        if (!IsArmed())
+            throw new HelperException("kill_switch_active", "Kill switch is active. Send arm before drawing.");
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new HelperException("invalid_action", "pointer_stroke_smooth payload must be an object.");
+        if (!payload.TryGetProperty("points", out JsonElement pointsEl) || pointsEl.ValueKind != JsonValueKind.Array)
+            throw new HelperException("invalid_action", "pointer_stroke_smooth needs points [{x,y}, ...].");
+        string curve = payload.TryGetProperty("curve", out JsonElement curveEl) && curveEl.ValueKind == JsonValueKind.String
+            ? (curveEl.GetString() ?? "smooth").Trim().ToLowerInvariant()
+            : "smooth";
+        if (curve != "smooth" && curve != "linear" && curve != "raw")
+            throw new HelperException("invalid_action", "curve must be smooth, linear or raw.");
+        string button = NormalizePointerButton(payload);
+        if (button == "x1" || button == "x2") button = "left";
+        int durationMs = (int)Math.Clamp(OptionalNumber(payload, "durationMs", 600), 0, 120000);
+        int holdMs = (int)Math.Clamp(OptionalNumber(payload, "holdMs", 15), 0, 5000);
+        int settleMs = (int)Math.Clamp(OptionalNumber(payload, "settleMs", 15), 0, 5000);
+        List<ushort> mods = ParseModifierVks(payload);
+
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        int ClampX(int v) => Math.Clamp(v, vx, vx + vw - 1);
+        int ClampY(int v) => Math.Clamp(v, vy, vy + vh - 1);
+
+        List<(int x, int y)> control = new();
+        foreach (JsonElement item in pointsEl.EnumerateArray())
+        {
+            if (control.Count >= 4096) break;
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            control.Add((
+                ClampX(RequiredInt(item, "x", -100000, 100000)),
+                ClampY(RequiredInt(item, "y", -100000, 100000))
+            ));
+        }
+        if (control.Count < 2)
+            throw new HelperException("invalid_action", "stroke needs at least 2 valid points.");
+        List<(int x, int y)> dense = DensifyStrokePx(control, curve, 1.5, 2048, 100000);
+        if (dense.Count == 0) dense.Add(control[^1]);
+
+        int[] cum = new int[dense.Count];
+        for (int i = 1; i < dense.Count; i++)
+            cum[i] = cum[i - 1] + (int)Math.Round(PointDistance(dense[i - 1], dense[i]));
+        int totalLen = Math.Max(0, cum[^1]);
+
+        Stopwatch sw = Stopwatch.StartNew();
+        bool down = false;
+        if (!_dryRun)
+        {
+            try
+            {
+                if (!IsArmed()) throw new HelperException("kill_switch_active", "Kill switch interrupted stroke.");
+                HoldModifiers(mods);
+                EmitMouseMovePx(dense[0].x, dense[0].y);
+                RawSend(new[] { PointerButtonInput(button, true) });
+                down = true;
+                if (holdMs > 0)
+                {
+                    long holdEnd = Environment.TickCount64 + holdMs;
+                    while (Environment.TickCount64 < holdEnd)
+                    {
+                        if (!IsArmed()) throw new HelperException("kill_switch_active", "Kill switch interrupted stroke.");
+                        Thread.Sleep((int)Math.Min(10, Math.Max(1, holdEnd - Environment.TickCount64)));
+                    }
+                }
+                sw.Restart();
+                if (durationMs <= 0 || dense.Count <= 1)
+                {
+                    for (int i = 0; i < dense.Count; i++)
+                    {
+                        if ((i & 63) == 0 && !IsArmed())
+                            throw new HelperException("kill_switch_active", "Kill switch interrupted stroke.");
+                        EmitMouseMovePx(dense[i].x, dense[i].y);
+                    }
+                }
+                else
+                {
+                    int segIndex = 0;
+                    int lastX = dense[0].x;
+                    int lastY = dense[0].y;
+                    while (true)
+                    {
+                        if (!IsArmed())
+                            throw new HelperException("kill_switch_active", "Kill switch interrupted stroke.");
+                        double elapsed = sw.Elapsed.TotalMilliseconds;
+                        double frac = Math.Min(1.0, elapsed / durationMs);
+                        double targetDist = totalLen * frac;
+                        while (segIndex < dense.Count - 2 && cum[segIndex + 1] < targetDist) segIndex++;
+                        int x, y;
+                        if (frac >= 1.0 || dense.Count == 1)
+                        {
+                            (x, y) = dense[^1];
+                        }
+                        else
+                        {
+                            int next = Math.Min(dense.Count - 1, segIndex + 1);
+                            int segLen = cum[next] - cum[segIndex];
+                            double along = segLen > 0 ? Math.Clamp((targetDist - cum[segIndex]) / segLen, 0.0, 1.0) : 1.0;
+                            x = (int)Math.Round(dense[segIndex].x + (dense[next].x - dense[segIndex].x) * along);
+                            y = (int)Math.Round(dense[segIndex].y + (dense[next].y - dense[segIndex].y) * along);
+                        }
+                        if (x != lastX || y != lastY || frac >= 1.0)
+                        {
+                            EmitMouseMovePx(x, y);
+                            lastX = x;
+                            lastY = y;
+                        }
+                        if (frac >= 1.0) break;
+                        double remain = durationMs - sw.Elapsed.TotalMilliseconds;
+                        if (remain <= 0) continue;
+                        if (remain > 1.5) Thread.Sleep(1);
+                        else Thread.SpinWait(64);
+                    }
+                    EmitMouseMovePx(dense[^1].x, dense[^1].y);
+                }
+                if (settleMs > 0)
+                {
+                    long settleEnd = Environment.TickCount64 + settleMs;
+                    while (Environment.TickCount64 < settleEnd)
+                    {
+                        if (!IsArmed()) throw new HelperException("kill_switch_active", "Kill switch interrupted stroke.");
+                        Thread.Sleep((int)Math.Min(10, Math.Max(1, settleEnd - Environment.TickCount64)));
+                    }
+                }
+            }
+            finally
+            {
+                if (down)
+                {
+                    try { RawSend(new[] { PointerButtonInput(button, false) }); } catch { }
+                }
+                ReleaseModifiers(mods);
+            }
+        }
+        GetCursorPos(out POINT actual);
+        return new
+        {
+            performed = true,
+            x = actual.X,
+            y = actual.Y,
+            points = dense.Count,
+            controlPoints = control.Count,
+            lengthPx = totalLen,
+            curve,
+            button,
+            durationMs,
             elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
             dryRun = _dryRun,
         };
@@ -1511,9 +1756,34 @@ internal static class Program
                     Emit(KeyInput(0x08, down: true), KeyInput(0x08, down: false));
                     if (!_dryRun) Thread.Sleep(20);
                 }
+                int delayMs = (int)Math.Clamp(OptionalNumber(action, "delayMs", 0), 0, 1000);
                 if (paste)
                 {
                     if (!_dryRun) PasteTextPreservingClipboard(text);
+                }
+                else if (delayMs > 0)
+                {
+                    if (!_dryRun)
+                    {
+                        for (int i = 0; i < text.Length; i++)
+                        {
+                            if (!IsArmed())
+                                throw new HelperException("kill_switch_active", "Kill switch interrupted typing.");
+                            char ch = text[i];
+                            string piece;
+                            if (ch == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+                            {
+                                piece = "\r";
+                                i++;
+                            }
+                            else
+                            {
+                                piece = ch.ToString();
+                            }
+                            RawSend(BuildTextInputs(piece));
+                            if (i < text.Length - 1) SleepArmed(delayMs, "typing");
+                        }
+                    }
                 }
                 else
                 {
@@ -1543,7 +1813,24 @@ internal static class Program
             {
                 string key = RequiredString(action, "key");
                 ushort vk = ResolveKey(key);
-                Emit(KeyInput(vk, down: true), KeyInput(vk, down: false));
+                int holdMs = (int)Math.Clamp(OptionalNumber(action, "holdMs", 0), 0, 5000);
+                if (holdMs > 0)
+                {
+                    if (_dryRun) return new { performed = true, dryRun = true };
+                    Emit(KeyInput(vk, down: true));
+                    try
+                    {
+                        SleepArmed(holdMs, "key hold");
+                    }
+                    finally
+                    {
+                        try { RawSend(new[] { KeyInput(vk, false) }); } catch { }
+                    }
+                }
+                else
+                {
+                    Emit(KeyInput(vk, down: true), KeyInput(vk, down: false));
+                }
                 return new { performed = true, dryRun = _dryRun };
             }
             case "hotkey":
@@ -1559,7 +1846,16 @@ internal static class Program
                 }
                 if (keys.Count == 0 || keys.Count > 6)
                     throw new HelperException("invalid_action", "hotkey needs 1-6 keys.");
-                Emit(BuildHotkeyInputs(keys));
+                int holdMs = (int)Math.Clamp(OptionalNumber(action, "holdMs", 0), 0, 5000);
+                if (holdMs > 0)
+                {
+                    if (_dryRun) return new { performed = true, dryRun = true };
+                    SendHotkeyHeld(keys, holdMs);
+                }
+                else
+                {
+                    Emit(BuildHotkeyInputs(keys));
+                }
                 return new { performed = true, dryRun = _dryRun };
             }
             default:
@@ -1567,7 +1863,22 @@ internal static class Program
         }
     }
 
-    private static INPUT[] BuildHotkeyInputs(List<string> keys)
+    private static void SleepArmed(int ms, string label)
+    {
+        if (_dryRun || ms <= 0) return;
+        long end = Environment.TickCount64 + ms;
+        while (Environment.TickCount64 < end)
+        {
+            if (!IsArmed())
+                throw new HelperException("kill_switch_active", $"Kill switch interrupted {label}.");
+            int remain = (int)Math.Max(0, end - Environment.TickCount64);
+            if (remain > 12) Thread.Sleep(Math.Min(10, remain - 4));
+            else if (remain > 1) Thread.SpinWait(96);
+            else Thread.SpinWait(32);
+        }
+    }
+
+    private static (List<ushort> vks, int mainIndex) ResolveHotkeyVks(List<string> keys)
     {
         List<ushort> vks = keys.Select(ResolveKey).ToList();
         int mainIndex = -1;
@@ -1579,6 +1890,20 @@ internal static class Program
                 break;
             }
         }
+        if (mainIndex >= 0)
+        {
+            for (int i = 0; i < vks.Count; i++)
+            {
+                if (i != mainIndex && !ModifierKeys.Contains(vks[i]))
+                    throw new HelperException("invalid_action", "hotkey allows only one non-modifier key.");
+            }
+        }
+        return (vks, mainIndex);
+    }
+
+    private static INPUT[] BuildHotkeyInputs(List<string> keys)
+    {
+        var (vks, mainIndex) = ResolveHotkeyVks(keys);
         if (mainIndex < 0)
         {
             // All keys are modifiers: hold them all briefly, release in reverse.
@@ -1586,11 +1911,6 @@ internal static class Program
             for (int i = 0; i < vks.Count; i++) modOnly[i] = KeyInput(vks[i], true);
             for (int i = 0; i < vks.Count; i++) modOnly[vks.Count + i] = KeyInput(vks[vks.Count - 1 - i], false);
             return modOnly;
-        }
-        for (int i = 0; i < vks.Count; i++)
-        {
-            if (i != mainIndex && !ModifierKeys.Contains(vks[i]))
-                throw new HelperException("invalid_action", "hotkey allows only one non-modifier key.");
         }
         List<INPUT> inputs = new();
         for (int i = 0; i < vks.Count; i++)
@@ -1600,6 +1920,39 @@ internal static class Program
         for (int i = vks.Count - 1; i >= 0; i--)
             if (i != mainIndex) inputs.Add(KeyInput(vks[i], false));
         return inputs.ToArray();
+    }
+
+    private static void SendHotkeyHeld(List<string> keys, int holdMs)
+    {
+        var (vks, mainIndex) = ResolveHotkeyVks(keys);
+        List<INPUT> downs = new();
+        List<INPUT> ups = new();
+        if (mainIndex < 0)
+        {
+            for (int i = 0; i < vks.Count; i++) downs.Add(KeyInput(vks[i], true));
+            for (int i = vks.Count - 1; i >= 0; i--) ups.Add(KeyInput(vks[i], false));
+        }
+        else
+        {
+            for (int i = 0; i < vks.Count; i++)
+                if (i != mainIndex) { downs.Add(KeyInput(vks[i], true)); ups.Add(KeyInput(vks[i], false)); }
+            downs.Add(KeyInput(vks[mainIndex], true));
+            ups.Insert(0, KeyInput(vks[mainIndex], false));
+        }
+        bool sent = false;
+        try
+        {
+            sent = true;
+            RawSend(downs.ToArray());
+            SleepArmed(holdMs, "hotkey");
+        }
+        finally
+        {
+            if (sent)
+            {
+                try { RawSend(ups.ToArray()); } catch { }
+            }
+        }
     }
 
     private static INPUT[] BuildTextInputs(string text)

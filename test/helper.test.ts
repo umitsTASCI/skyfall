@@ -70,6 +70,83 @@ test("helper client pings and validates input in dry-run mode", { skip: !hasHelp
   }
 });
 
+test("helper dry-run accepts precision stroke and keyboard timing payloads", { skip: !hasHelper }, async () => {
+  const client = new NativeHelperClient({ dryRun: true, noHook: true });
+  try {
+    await client.start();
+    const stroke = await client.request<{
+      performed: boolean;
+      points: number;
+      controlPoints: number;
+      curve: string;
+      durationMs: number;
+      dryRun: boolean;
+    }>(
+      "pointer_stroke_smooth",
+      {
+        points: [
+          { x: 10, y: 20 },
+          { x: 60, y: 80 },
+          { x: 140, y: 30 },
+          { x: 220, y: 90 },
+        ],
+        curve: "smooth",
+        durationMs: 350,
+        holdMs: 15,
+        settleMs: 10,
+        button: "left",
+      },
+      5000,
+    );
+    assert.equal(stroke.performed, true);
+    assert.equal(stroke.controlPoints, 4);
+    assert.ok(stroke.points > 4);
+    assert.equal(stroke.curve, "smooth");
+    assert.equal(stroke.durationMs, 350);
+    assert.equal(stroke.dryRun, true);
+
+    const linear = await client.request<{ performed: boolean; controlPoints: number }>(
+      "pointer_stroke_smooth",
+      {
+        points: [
+          { x: 0, y: 0 },
+          { x: 100, y: 0 },
+        ],
+        curve: "linear",
+        durationMs: 0,
+      },
+      5000,
+    );
+    assert.equal(linear.performed, true);
+
+    await client.input({ action: "type", text: "Skyfall\n", delayMs: 25 });
+    await client.input({ action: "press", key: "space", holdMs: 250 });
+    await client.input({ action: "hotkey", keys: ["ctrl", "shift", "t"], holdMs: 300 });
+    await assert.rejects(
+      () =>
+        client.request(
+          "pointer_stroke_smooth",
+          {
+            points: [
+              { x: 0, y: 0 },
+              { x: 10, y: 10 },
+            ],
+            curve: "zigzag",
+          },
+          5000,
+        ),
+      (error: unknown) => error instanceof HelperError && error.code === "invalid_action",
+    );
+    await assert.rejects(
+      () =>
+        client.request("pointer_stroke_smooth", { points: [{ x: 0, y: 0 }] }, 5000),
+      (error: unknown) => error instanceof HelperError && error.code === "invalid_action",
+    );
+  } finally {
+    client.stop();
+  }
+});
+
 test("helper capture returns a valid BGRA frame with backend metadata", { skip: !hasHelper }, async () => {
   const client = new NativeHelperClient({ dryRun: true, noHook: true });
   try {

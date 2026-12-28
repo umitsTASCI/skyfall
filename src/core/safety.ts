@@ -14,6 +14,7 @@ export const DEFAULT_SAFETY_RULES: Record<ActionKind, SafetyDecision> = {
   mouse_down: "allow",
   mouse_up: "allow",
   drag: "allow",
+  stroke: "allow",
   scroll: "allow",
   type: "allow",
   press: "allow",

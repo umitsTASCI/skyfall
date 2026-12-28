@@ -62,6 +62,11 @@ export class NativeExecutor implements ActionExecutor {
       if (pointerOutcome === true) return;
       if (pointerOutcome !== false) return pointerOutcome;
     }
+    // Pixel-exact coordinates only exist on the Skyfall Pointer path; the
+    // legacy normalized helper would put the click on the wrong pixel.
+    if ("space" in action && action.space === "px") {
+      throw new Error(`Pixel-exact ${action.action} requires the current Skyfall Pointer helper.`);
+    }
     let payload: HelperInput;
     switch (action.action) {
       case "move": {
@@ -89,6 +94,8 @@ export class NativeExecutor implements ActionExecutor {
         };
         break;
       }
+      case "stroke":
+        throw new Error("Stroke requires the current Skyfall Pointer helper.");
       case "scroll":
         payload = {
           action: "scroll",
@@ -120,6 +127,7 @@ export class NativeExecutor implements ActionExecutor {
           ...(action.clear === true ? { clear: true } : {}),
           ...(action.submit === true ? { submit: true } : {}),
           ...(usePaste ? { paste: true } : {}),
+          ...(action.delayMs === undefined ? {} : { delayMs: action.delayMs }),
         };
         break;
       }
@@ -236,10 +244,18 @@ export class NativeExecutor implements ActionExecutor {
         };
       }
       case "press":
-        payload = { action: "press", key: action.key };
+        payload = {
+          action: "press",
+          key: action.key,
+          ...(action.holdMs === undefined ? {} : { holdMs: action.holdMs }),
+        };
         break;
       case "hotkey":
-        payload = { action: "hotkey", keys: action.keys };
+        payload = {
+          action: "hotkey",
+          keys: action.keys,
+          ...(action.holdMs === undefined ? {} : { holdMs: action.holdMs }),
+        };
         break;
       case "focus_window":
         payload = {
@@ -380,7 +396,9 @@ export class NativeExecutor implements ActionExecutor {
     try {
       switch (action.action) {
         case "move": {
-          await pointer.moveTo(target ?? { x: action.x, y: action.y });
+          await pointer.moveTo(target ?? { x: action.x, y: action.y }, {
+            ...(action.space === "px" ? { space: "px" as const } : {}),
+          });
           return true;
         }
         case "click": {
@@ -388,6 +406,7 @@ export class NativeExecutor implements ActionExecutor {
           await pointer.click(target, action.button ?? "left", 1, {
             ...(action.modifiers ? { modifiers: action.modifiers } : {}),
             ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
+            ...(action.space === "px" ? { space: "px" as const } : {}),
           });
           return true;
         }
@@ -395,6 +414,8 @@ export class NativeExecutor implements ActionExecutor {
           if (!target) throw new Error("Missing target for double_click.");
           await pointer.click(target, "left", 2, {
             ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+            ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
+            ...(action.space === "px" ? { space: "px" as const } : {}),
           });
           return true;
         }
@@ -402,6 +423,8 @@ export class NativeExecutor implements ActionExecutor {
           if (!target) throw new Error("Missing target for triple_click.");
           await pointer.click(target, "left", 3, {
             ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+            ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
+            ...(action.space === "px" ? { space: "px" as const } : {}),
           });
           return true;
         }
@@ -410,6 +433,7 @@ export class NativeExecutor implements ActionExecutor {
           await pointer.click(target, "right", 1, {
             ...(action.modifiers ? { modifiers: action.modifiers } : {}),
             ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
+            ...(action.space === "px" ? { space: "px" as const } : {}),
           });
           return true;
         }
@@ -417,15 +441,17 @@ export class NativeExecutor implements ActionExecutor {
           if (!target) throw new Error("Missing target for middle_click.");
           await pointer.click(target, "middle", 1, {
             ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+            ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
+            ...(action.space === "px" ? { space: "px" as const } : {}),
           });
           return true;
         }
         case "mouse_down": {
-          await pointer.mouseDown(target ?? undefined, action.button ?? "left");
+          await pointer.mouseDown(target ?? undefined, action.button ?? "left", action.space);
           return true;
         }
         case "mouse_up": {
-          await pointer.mouseUp(target ?? undefined, action.button ?? "left");
+          await pointer.mouseUp(target ?? undefined, action.button ?? "left", action.space);
           return true;
         }
         case "drag": {
@@ -437,8 +463,23 @@ export class NativeExecutor implements ActionExecutor {
             ...(action.holdMs !== undefined ? { holdMs: action.holdMs } : {}),
             ...(action.settleMs !== undefined ? { settleMs: action.settleMs } : {}),
             ...(action.waypoints ? { waypoints: action.waypoints } : {}),
+            ...(action.space === "px" ? { space: "px" as const } : {}),
           });
           return true;
+        }
+        case "stroke": {
+          const res = await pointer.stroke(action.points, {
+            ...(action.space === "px" ? { space: "px" as const } : {}),
+            ...(action.curve === undefined ? {} : { curve: action.curve }),
+            ...(action.durationMs === undefined ? {} : { durationMs: action.durationMs }),
+            ...(action.button === undefined ? {} : { button: action.button }),
+            ...(action.modifiers ? { modifiers: action.modifiers } : {}),
+            ...(action.holdMs === undefined ? {} : { holdMs: action.holdMs }),
+            ...(action.settleMs === undefined ? {} : { settleMs: action.settleMs }),
+          });
+          return {
+            summary: `stroke ${action.points.length} pts (${action.curve ?? "smooth"}, ${res.durationMs}ms)`,
+          };
         }
         case "scroll": {
           const res = await pointer.scroll(
@@ -448,6 +489,7 @@ export class NativeExecutor implements ActionExecutor {
             {
               ...(action.unit ? { unit: action.unit } : {}),
               ...(action.modifiers && action.modifiers.length > 0 ? { modifiers: action.modifiers } : {}),
+              ...(action.space === "px" ? { space: "px" as const } : {}),
             },
           );
           return {

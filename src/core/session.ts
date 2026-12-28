@@ -1356,10 +1356,17 @@ export class AgentSession {
       const raw = resolveTarget(ref, context.getWorld());
       return context.activeZoom ? translateZoomPoint(raw, context.activeZoom) : raw;
     };
+    const pixelExact = "space" in action && action.space === "px";
+    const pixelPoint = (ref: TargetRef, name: string): Point => {
+      if (!("x" in ref) || !("y" in ref)) {
+        throw new TargetError(`${name} needs pixel x/y coordinates when space is "px".`);
+      }
+      return { x: ref.x, y: ref.y };
+    };
     try {
       if (action.action === "move") {
         const pt = { x: action.x, y: action.y };
-        target = context.activeZoom ? translateZoomPoint(pt, context.activeZoom) : pt;
+        target = pixelExact || !context.activeZoom ? pt : translateZoomPoint(pt, context.activeZoom);
       } else if (
         action.action === "click" ||
         action.action === "double_click" ||
@@ -1370,28 +1377,45 @@ export class AgentSession {
         action.action === "set_value" ||
         action.action === "uia_action"
       ) {
-        target = await resolveRef(action.target);
+        target = pixelExact
+          ? pixelPoint(action.target, action.action)
+          : await resolveRef(action.target);
       } else if (
         (action.action === "mouse_down" || action.action === "mouse_up") &&
         action.target
       ) {
-        target = await resolveRef(action.target);
+        target = pixelExact
+          ? pixelPoint(action.target, action.action)
+          : await resolveRef(action.target);
       } else if (action.action === "drag") {
-        const from = await resolveRef(action.from);
-        const to = await resolveRef(action.to);
-        const waypoints = action.waypoints
-          ? action.waypoints.map((wp) =>
-              context.activeZoom ? translateZoomPoint(wp, context.activeZoom) : wp,
-            )
-          : undefined;
-        execAction = {
-          ...action,
-          from,
-          to,
-          ...(waypoints === undefined ? {} : { waypoints }),
-        };
+        if (!pixelExact) {
+          const from = await resolveRef(action.from);
+          const to = await resolveRef(action.to);
+          const waypoints = action.waypoints
+            ? action.waypoints.map((wp) =>
+                context.activeZoom ? translateZoomPoint(wp, context.activeZoom) : wp,
+              )
+            : undefined;
+          execAction = {
+            ...action,
+            from,
+            to,
+            ...(waypoints === undefined ? {} : { waypoints }),
+          };
+        }
+      } else if (action.action === "stroke") {
+        if (!pixelExact && context.activeZoom) {
+          execAction = {
+            ...action,
+            points: action.points.map((pt) => translateZoomPoint(pt, context.activeZoom!)),
+          };
+        }
       } else if (action.action === "scroll" && action.at) {
-        target = context.activeZoom ? translateZoomPoint(action.at, context.activeZoom) : action.at;
+        target = pixelExact
+          ? action.at
+          : context.activeZoom
+            ? translateZoomPoint(action.at, context.activeZoom)
+            : action.at;
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Target resolution failed.";

@@ -10,6 +10,7 @@ export const ACTION_KINDS = [
   "mouse_down",
   "mouse_up",
   "drag",
+  "stroke",
   "scroll",
   "type",
   "press",
@@ -42,6 +43,14 @@ export const ACTION_KINDS = [
 
 export type ActionKind = (typeof ACTION_KINDS)[number];
 export type Point = { x: number; y: number };
+// "norm" (default) maps 0-1000 across the primary display; "px" addresses the
+// primary display's physical pixels directly (0..width-1, 0..height-1) for
+// pixel-exact clicks and freehand drawing.
+export type PointSpace = "norm" | "px";
+export const STROKE_CURVES = ["smooth", "linear", "raw"] as const;
+export type StrokeCurve = (typeof STROKE_CURVES)[number];
+export const MAX_STROKE_POINTS = 4096;
+export const MAX_WAYPOINTS = 4096;
 export type TargetRef = { id: string } | Point;
 export type ScrollDirection = "up" | "down" | "left" | "right";
 export const SCROLL_UNITS = ["pixels", "lines", "notches", "pages"] as const;
@@ -83,16 +92,17 @@ export type WaitForKind = (typeof WAIT_FOR_KINDS)[number];
 export type Action =
   | { action: "look" }
   | { action: "zoom"; x: number; y: number; w: number; h: number }
-  | { action: "move"; x: number; y: number }
+  | { action: "move"; x: number; y: number; space?: "px" }
   | {
       action: "click" | "double_click" | "triple_click" | "right_click" | "middle_click";
       target: TargetRef;
       button?: MouseButton;
       modifiers?: string[];
       holdMs?: number;
+      space?: "px";
     }
-  | { action: "mouse_down"; target?: TargetRef; button?: MouseButton }
-  | { action: "mouse_up"; target?: TargetRef; button?: MouseButton }
+  | { action: "mouse_down"; target?: TargetRef; button?: MouseButton; space?: "px" }
+  | { action: "mouse_up"; target?: TargetRef; button?: MouseButton; space?: "px" }
   | {
       action: "drag";
       from: TargetRef;
@@ -103,6 +113,18 @@ export type Action =
       holdMs?: number;
       settleMs?: number;
       waypoints?: Point[];
+      space?: "px";
+    }
+  | {
+      action: "stroke";
+      points: Point[];
+      space?: "px";
+      durationMs?: number;
+      curve?: StrokeCurve;
+      button?: "left" | "right" | "middle";
+      modifiers?: string[];
+      holdMs?: number;
+      settleMs?: number;
     }
   | {
       action: "scroll";
@@ -111,12 +133,20 @@ export type Action =
       unit?: ScrollUnit;
       at?: Point;
       modifiers?: string[];
+      space?: "px";
     }
-  | { action: "type"; text: string; clear?: boolean; submit?: boolean; paste?: boolean }
-  | { action: "press"; key: string }
+  | {
+      action: "type";
+      text: string;
+      clear?: boolean;
+      submit?: boolean;
+      paste?: boolean;
+      delayMs?: number;
+    }
+  | { action: "press"; key: string; holdMs?: number }
   | { action: "key_down"; key: string }
   | { action: "key_up"; key: string }
-  | { action: "hotkey"; keys: string[] }
+  | { action: "hotkey"; keys: string[]; holdMs?: number }
   | { action: "wait"; ms: number }
   | {
       action: "wait_for";
@@ -167,6 +197,7 @@ export function redactAction(action: Action): Action {
         ...(action.clear === true ? { clear: true } : {}),
         ...(action.submit === true ? { submit: true } : {}),
         ...(action.paste === undefined ? {} : { paste: action.paste }),
+        ...(action.delayMs === undefined ? {} : { delayMs: action.delayMs }),
       };
     case "write_file":
       return {
@@ -284,6 +315,8 @@ function parseScrollUnit(value: string): ScrollUnit | null {
   }
 }
 
+const MAX_PIXEL_COORD = 100000;
+
 function coordinate(value: unknown, name: string): number {
   if (
     typeof value !== "number" ||
@@ -295,15 +328,42 @@ function coordinate(value: unknown, name: string): number {
   return value;
 }
 
-function parsePointObject(value: unknown, name: string): Point {
+function parsePointSpace(value: unknown): PointSpace {
+  if (value === undefined || value === null) return "norm";
+  if (typeof value !== "string") fail("space must be 'norm' or 'px'.");
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "" || normalized === "norm" || normalized === "normalized") return "norm";
+  if (normalized === "px" || normalized === "pixel" || normalized === "pixels") return "px";
+  fail("space must be 'norm' or 'px'.");
+}
+
+function spaceCoordinate(value: unknown, name: string, space: PointSpace): number {
+  if (space === "px") {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_PIXEL_COORD)
+      fail(`${name} must be a number between 0 and ${MAX_PIXEL_COORD} when space is 'px'.`);
+    return value;
+  }
+  return coordinate(value, name);
+}
+
+function spaceModifiers(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) fail("modifiers must be an array of strings.");
+  const modifiers = value
+    .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+    .slice(0, 4);
+  return modifiers.length > 0 ? modifiers : undefined;
+}
+
+function parsePointObject(value: unknown, name: string, space: PointSpace = "norm"): Point {
   const obj = asRecord(value);
   return {
-    x: coordinate(obj.x, `${name}.x`),
-    y: coordinate(obj.y, `${name}.y`),
+    x: spaceCoordinate(obj.x, `${name}.x`, space),
+    y: spaceCoordinate(obj.y, `${name}.y`, space),
   };
 }
 
-function parseTarget(value: unknown, name = "target"): TargetRef {
+function parseTarget(value: unknown, name = "target", space: PointSpace = "norm"): TargetRef {
   if (!isRecord(value)) fail(`${name} must be an object with id or x/y.`);
   const obj = value;
   const hasId = obj.id !== undefined;
@@ -312,6 +372,7 @@ function parseTarget(value: unknown, name = "target"): TargetRef {
   if (hasId && (hasX || hasY))
     fail("Target must use either id or x/y, not both.");
   if (hasId) {
+    if (space === "px") fail(`${name} cannot use an id with space 'px'; use pixel x/y.`);
     if (typeof obj.id === "number" && Number.isInteger(obj.id) && obj.id >= 1) {
       return { id: `e${obj.id}` };
     }
@@ -320,8 +381,8 @@ function parseTarget(value: unknown, name = "target"): TargetRef {
   }
   if (hasX || hasY)
     return {
-      x: coordinate(obj.x, "x"),
-      y: coordinate(obj.y, "y"),
+      x: spaceCoordinate(obj.x, `${name}.x`, space),
+      y: spaceCoordinate(obj.y, `${name}.y`, space),
     };
   fail(`${name} needs an id or x/y coordinates.`);
 }
@@ -372,24 +433,23 @@ function normalizeJsonAction(input: unknown): Action {
       if (x + w > 1000 || y + h > 1000) fail("zoom region must fit inside 0-1000.");
       return { action: "zoom", x, y, w, h };
     }
-    case "move":
+    case "move": {
+      const space = parsePointSpace(obj.space);
       return {
         action: "move",
-        x: coordinate(obj.x, "x"),
-        y: coordinate(obj.y, "y"),
+        x: spaceCoordinate(obj.x, "x", space),
+        y: spaceCoordinate(obj.y, "y", space),
+        ...(space === "px" ? { space: "px" as const } : {}),
       };
+    }
     case "click":
     case "double_click":
     case "triple_click":
     case "right_click":
     case "middle_click": {
-      const target = parseTarget(obj);
-      const modifiers =
-        obj.modifiers === undefined
-          ? undefined
-          : Array.isArray(obj.modifiers)
-            ? obj.modifiers.filter((m): m is string => typeof m === "string" && m.trim().length > 0).slice(0, 4)
-            : fail("modifiers must be an array of strings.");
+      const space = parsePointSpace(obj.space);
+      const target = parseTarget(obj, "target", space);
+      const modifiers = spaceModifiers(obj.modifiers);
       const holdMs =
         obj.holdMs === undefined ? undefined : integerInRange(obj.holdMs, "holdMs", 0, 10000);
       const rawBtn = typeof obj.button === "string" ? obj.button.toLowerCase() : undefined;
@@ -401,24 +461,28 @@ function normalizeJsonAction(input: unknown): Action {
         action: kind,
         target,
         ...(button === undefined ? {} : { button }),
-        ...(modifiers && modifiers.length > 0 ? { modifiers } : {}),
+        ...(modifiers ? { modifiers } : {}),
         ...(holdMs === undefined ? {} : { holdMs }),
+        ...(space === "px" ? { space: "px" as const } : {}),
       };
     }
     case "mouse_down":
     case "mouse_up": {
+      const space = parsePointSpace(obj.space);
       const rawBtn = typeof obj.button === "string" ? obj.button.toLowerCase() : "left";
       if (!["left", "right", "middle", "x1", "x2"].includes(rawBtn))
         fail("button must be left, right, middle, x1 or x2.");
       const hasTarget = obj.id !== undefined || (obj.x !== undefined && obj.y !== undefined);
-      const target = hasTarget ? parseTarget(obj) : undefined;
+      const target = hasTarget ? parseTarget(obj, "target", space) : undefined;
       return {
         action: kind,
         button: rawBtn as MouseButton,
         ...(target === undefined ? {} : { target }),
+        ...(space === "px" && target !== undefined ? { space: "px" as const } : {}),
       };
     }
     case "drag": {
+      const space = parsePointSpace(obj.space);
       const durationMs =
         obj.durationMs === undefined
           ? undefined
@@ -432,31 +496,73 @@ function normalizeJsonAction(input: unknown): Action {
         rawBtn && ["left", "right", "middle"].includes(rawBtn)
           ? (rawBtn as "left" | "right" | "middle")
           : undefined;
-      const modifiers =
-        obj.modifiers === undefined
-          ? undefined
-          : Array.isArray(obj.modifiers)
-            ? obj.modifiers.filter((m): m is string => typeof m === "string" && m.trim().length > 0).slice(0, 4)
-            : fail("modifiers must be an array of strings.");
-      const waypoints =
-        obj.waypoints === undefined
-          ? undefined
-          : Array.isArray(obj.waypoints)
-            ? obj.waypoints.slice(0, 64).map((wp, idx) => parsePointObject(wp, `waypoints[${idx}]`))
-            : fail("waypoints must be an array of {x,y} points.");
+      const modifiers = spaceModifiers(obj.modifiers);
+      let waypoints: Point[] | undefined;
+      if (obj.waypoints !== undefined) {
+        if (!Array.isArray(obj.waypoints)) fail("waypoints must be an array of {x,y} points.");
+        if (obj.waypoints.length > MAX_WAYPOINTS)
+          fail(`waypoints supports at most ${MAX_WAYPOINTS} points.`);
+        const parsed = obj.waypoints.map((wp, idx) =>
+          parsePointObject(wp, `waypoints[${idx}]`, space),
+        );
+        if (parsed.length > 0) waypoints = parsed;
+      }
       return {
         action: "drag",
-        from: parseTarget(obj.from, "from"),
-        to: parseTarget(obj.to, "to"),
+        from: parseTarget(obj.from, "from", space),
+        to: parseTarget(obj.to, "to", space),
         ...(durationMs === undefined ? {} : { durationMs }),
         ...(button === undefined ? {} : { button }),
-        ...(modifiers && modifiers.length > 0 ? { modifiers } : {}),
+        ...(modifiers ? { modifiers } : {}),
         ...(holdMs === undefined ? {} : { holdMs }),
         ...(settleMs === undefined ? {} : { settleMs }),
-        ...(waypoints && waypoints.length > 0 ? { waypoints } : {}),
+        ...(waypoints === undefined ? {} : { waypoints }),
+        ...(space === "px" ? { space: "px" as const } : {}),
+      };
+    }
+    case "stroke": {
+      const space = parsePointSpace(obj.space);
+      if (!Array.isArray(obj.points)) fail("stroke points must be an array of {x,y} points.");
+      if (obj.points.length < 2) fail("stroke needs at least 2 points.");
+      if (obj.points.length > MAX_STROKE_POINTS)
+        fail(`stroke supports at most ${MAX_STROKE_POINTS} points.`);
+      const points = obj.points.map((pt, idx) => parsePointObject(pt, `points[${idx}]`, space));
+      const durationMs =
+        obj.durationMs === undefined
+          ? undefined
+          : integerInRange(obj.durationMs, "durationMs", 0, 120000);
+      let curve: StrokeCurve | undefined;
+      if (obj.curve !== undefined) {
+        if (typeof obj.curve !== "string") fail("curve must be smooth, linear or raw.");
+        const normalized = obj.curve.trim().toLowerCase();
+        if (!(STROKE_CURVES as readonly string[]).includes(normalized))
+          fail("curve must be smooth, linear or raw.");
+        curve = normalized as StrokeCurve;
+      }
+      const rawBtn = typeof obj.button === "string" ? obj.button.toLowerCase() : undefined;
+      const button =
+        rawBtn && ["left", "right", "middle"].includes(rawBtn)
+          ? (rawBtn as "left" | "right" | "middle")
+          : undefined;
+      const modifiers = spaceModifiers(obj.modifiers);
+      const holdMs =
+        obj.holdMs === undefined ? undefined : integerInRange(obj.holdMs, "holdMs", 0, 5000);
+      const settleMs =
+        obj.settleMs === undefined ? undefined : integerInRange(obj.settleMs, "settleMs", 0, 5000);
+      return {
+        action: "stroke",
+        points,
+        ...(space === "px" ? { space: "px" as const } : {}),
+        ...(durationMs === undefined ? {} : { durationMs }),
+        ...(curve === undefined ? {} : { curve }),
+        ...(button === undefined ? {} : { button }),
+        ...(modifiers ? { modifiers } : {}),
+        ...(holdMs === undefined ? {} : { holdMs }),
+        ...(settleMs === undefined ? {} : { settleMs }),
       };
     }
     case "scroll": {
+      const space = parsePointSpace(obj.space);
       const direction = nonEmptyText(obj.direction, "direction");
       if (!["up", "down", "left", "right"].includes(direction))
         fail("direction must be up, down, left or right.");
@@ -473,42 +579,55 @@ function normalizeJsonAction(input: unknown): Action {
         }
         unit = normalized as ScrollUnit;
       }
-      const modifiers =
-        obj.modifiers === undefined
-          ? undefined
-          : Array.isArray(obj.modifiers)
-            ? obj.modifiers.filter((m): m is string => typeof m === "string" && m.trim().length > 0).slice(0, 4)
-            : fail("modifiers must be an array of strings.");
+      const modifiers = spaceModifiers(obj.modifiers);
       const at =
-        obj.at === undefined ? undefined : parsePointObject(obj.at, "at");
+        obj.at === undefined ? undefined : parsePointObject(obj.at, "at", space);
       return {
         action: "scroll",
         direction: direction as ScrollDirection,
         amount,
         ...(unit === undefined ? {} : { unit }),
         ...(at === undefined ? {} : { at }),
-        ...(modifiers && modifiers.length > 0 ? { modifiers } : {}),
+        ...(modifiers ? { modifiers } : {}),
+        ...(space === "px" && at !== undefined ? { space: "px" as const } : {}),
       };
     }
     case "type": {
       const clear = obj.clear === true;
       const submit = obj.submit === true;
       const paste = typeof obj.paste === "boolean" ? obj.paste : undefined;
+      const delayMs =
+        obj.delayMs === undefined ? undefined : integerInRange(obj.delayMs, "delayMs", 0, 1000);
       return {
         action: "type",
         text: boundedText(obj.text, "text", false, 100000),
         ...(clear ? { clear: true } : {}),
         ...(submit ? { submit: true } : {}),
         ...(paste === undefined ? {} : { paste }),
+        ...(delayMs === undefined ? {} : { delayMs }),
       };
     }
-    case "press":
-      return { action: "press", key: nonEmptyText(obj.key, "key") };
+    case "press": {
+      const holdMs =
+        obj.holdMs === undefined ? undefined : integerInRange(obj.holdMs, "holdMs", 0, 5000);
+      return {
+        action: "press",
+        key: nonEmptyText(obj.key, "key"),
+        ...(holdMs === undefined ? {} : { holdMs }),
+      };
+    }
     case "key_down":
     case "key_up":
       return { action: kind, key: nonEmptyText(obj.key, "key") };
-    case "hotkey":
-      return { action: "hotkey", keys: parseKeys(obj.keys) };
+    case "hotkey": {
+      const holdMs =
+        obj.holdMs === undefined ? undefined : integerInRange(obj.holdMs, "holdMs", 0, 5000);
+      return {
+        action: "hotkey",
+        keys: parseKeys(obj.keys),
+        ...(holdMs === undefined ? {} : { holdMs }),
+      };
+    }
     case "wait":
       return {
         action: "wait",
@@ -769,6 +888,21 @@ function parseDslLine(line: string): Action {
         ...(durationMs === undefined ? {} : { durationMs }),
       };
     }
+    case "stroke": {
+      const parts = rest.split(/\s+/).filter(Boolean);
+      let durationMs: number | undefined;
+      if (parts.length >= 3 && /^\d+$/.test(parts[parts.length - 1] ?? "")) {
+        durationMs = integerInRange(Number(parts.pop()), "durationMs", 0, 120000);
+      }
+      if (parts.length < 2 || parts.length > MAX_STROKE_POINTS)
+        fail(`stroke needs 2-${MAX_STROKE_POINTS} points: x,y x,y ... [durationMs].`);
+      const points = parts.map((part, idx) => parseCoordinatePair(part, `points[${idx}]`));
+      return {
+        action: "stroke",
+        points,
+        ...(durationMs === undefined ? {} : { durationMs }),
+      };
+    }
     case "scroll": {
       const parts = rest.split(/\s+/).filter(Boolean);
       const direction = (parts[0] ?? "").toLowerCase();
@@ -938,6 +1072,7 @@ const DSL_STREAM_PATTERNS: readonly RegExp[] = [
   new RegExp(`^move\\s+${POINT_TOKEN}$`, "i"),
   new RegExp(`^(?:click|double_click|triple_click|right_click|middle_click|invoke)\\s+${TARGET_TOKEN}$`, "i"),
   new RegExp(`^drag\\s+${TARGET_TOKEN}\\s+${TARGET_TOKEN}(?:\\s+\\d+)?$`, "i"),
+  new RegExp(`^stroke\\s+(?:${POINT_TOKEN}\\s+)+${POINT_TOKEN}(?:\\s+\\d+)?$`, "i"),
   /^scroll\s+(?:up|down|left|right)(?:\s+\d+)?$/i,
   /^(?:press|key_down|key_up)\s+\S+$/i,
   /^hotkey\s+[a-z0-9+]+$/i,

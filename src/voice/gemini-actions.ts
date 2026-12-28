@@ -67,7 +67,9 @@ function describe(action: Action, target: Point | null): string {
       ? `type (${action.text.length} karakter)`
       : action.action === "set_value"
         ? `set_value (${action.text.length} karakter)`
-        : JSON.stringify(redactAction(action));
+        : action.action === "stroke"
+          ? `stroke (${action.points.length} nokta, ${action.curve ?? "smooth"})`
+          : JSON.stringify(redactAction(action));
   return target ? `${base} @(${Math.round(target.x)},${Math.round(target.y)})` : base;
 }
 
@@ -183,9 +185,18 @@ export async function runGeminiActions(
             ...(action.holdMs === undefined ? {} : { holdMs: action.holdMs }),
             ...(action.settleMs === undefined ? {} : { settleMs: action.settleMs }),
             ...(action.waypoints === undefined ? {} : { waypoints: action.waypoints }),
+            ...(action.space === "px" ? { space: "px" as const } : {}),
           };
           break;
         }
+        case "mouse_down":
+        case "mouse_up":
+          if (action.target && "x" in action.target && "y" in action.target) {
+            target = { x: action.target.x, y: action.target.y };
+          }
+          break;
+        case "stroke":
+          break;
         case "scroll":
           if (action.at) target = { x: action.at.x, y: action.at.y };
           break;

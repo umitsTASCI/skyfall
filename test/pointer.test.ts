@@ -5,8 +5,11 @@ import {
   SkyfallPointer,
   clampNormalized,
   computeScrollDelta,
+  densifyStroke,
   easeInOutCubic,
   normalizedToPixel,
+  pointToPixel,
+  strokePathLength,
   trajectoryPoints,
   type PointerClient,
 } from "../src/native/pointer.ts";
@@ -96,6 +99,20 @@ class FakePointerClient implements PointerClient {
         return { released: 0 } as T;
       case "pointer_wheel":
         return { direction: payload?.direction, amount: payload?.amount } as T;
+      case "pointer_stroke_smooth": {
+        const points = Array.isArray(payload?.points)
+          ? (payload.points as Array<{ x: number; y: number }>)
+          : [];
+        const last = points[points.length - 1];
+        if (last) this.cursor = { x: last.x, y: last.y };
+        return {
+          performed: true,
+          points: points.length,
+          durationMs: payload?.durationMs,
+          x: this.cursor.x,
+          y: this.cursor.y,
+        } as T;
+      }
       default:
         throw Object.assign(new Error("unknown command"), { code: "unknown_command" });
     }
@@ -655,4 +672,343 @@ test("NativeExecutor propagates user takeover instead of retrying through the le
     (error: unknown) => error instanceof PointerError && error.code === "user_takeover",
   );
   assert.equal(client.inputCalls.length, 0);
+});
+
+test("pointToPixel bypasses calibration for px space and clamps to the primary display", () => {
+  const rect = { x: 100, y: 50, width: 1920, height: 1080 };
+  const calibration: PointerCorrection = {
+    enabled: true,
+    scaleX: 1.2,
+    scaleY: 1.1,
+    offsetX: 40,
+    offsetY: -20,
+    screenWidth: 1920,
+    screenHeight: 1080,
+  };
+  assert.deepEqual(pointToPixel({ x: 750, y: 420 }, rect, calibration, "px"), { x: 750, y: 420 });
+  assert.deepEqual(pointToPixel({ x: -10, y: 5000 }, rect, calibration, "px"), { x: 100, y: 1129 });
+  assert.deepEqual(pointToPixel({ x: 750.4, y: 420.6 }, rect, null, "px"), { x: 750, y: 421 });
+  const normalized = pointToPixel({ x: 500, y: 500 }, rect, calibration, undefined);
+  assert.deepEqual(
+    normalized,
+    normalizedToPixel(applyPointerCorrection({ x: 500, y: 500 }, rect, calibration), rect),
+  );
+  assert.notDeepEqual(normalized, pointToPixel({ x: 500, y: 500 }, rect, calibration, "px"));
+});
+
+test("densifyStroke follows smooth control points and keeps raw/linear exact", () => {
+  const raw = densifyStroke(
+    [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 0 },
+      { x: 20, y: 5 },
+    ],
+    "raw",
+    1.5,
+  );
+  assert.deepEqual(raw, [
+    { x: 0, y: 0 },
+    { x: 10, y: 0 },
+    { x: 20, y: 5 },
+  ]);
+  const linear = densifyStroke(
+    [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+    ],
+    "linear",
+    2,
+  );
+  assert.deepEqual(linear, [
+    { x: 0, y: 0 },
+    { x: 2, y: 0 },
+    { x: 4, y: 0 },
+    { x: 6, y: 0 },
+    { x: 8, y: 0 },
+    { x: 10, y: 0 },
+  ]);
+  const controls = [
+    { x: 0, y: 0 },
+    { x: 40, y: 80 },
+    { x: 80, y: 0 },
+    { x: 120, y: 60 },
+  ];
+  const smooth = densifyStroke(controls, "smooth", 2);
+  assert.ok(smooth.length > controls.length * 2);
+  for (const control of controls) {
+    assert.ok(
+      smooth.some((point) => point.x === control.x && point.y === control.y),
+      `smooth stroke must pass through control point ${control.x},${control.y}`,
+    );
+  }
+  assert.equal(strokePathLength([{ x: 0, y: 0 }, { x: 30, y: 40 }], "raw"), 50);
+});
+
+test("SkyfallPointer stroke sends exact pixel points to the native stroke primitive", async () => {
+  const client = new FakePointerClient();
+  const pressEvents: boolean[] = [];
+  const { pointer } = makePointer(client, {
+    smoothMove: false,
+    onPressChange: (pressed) => pressEvents.push(pressed),
+  });
+  const points = [
+    { x: 10, y: 20 },
+    { x: 100, y: 200 },
+    { x: 1919, y: 1079 },
+  ];
+  const result = await pointer.stroke(points, {
+    space: "px",
+    curve: "linear",
+    durationMs: 300,
+    holdMs: 20,
+    settleMs: 15,
+    modifiers: ["shift"],
+  });
+  assert.deepEqual(result, { points: 3, durationMs: 300, lengthPx: result.lengthPx });
+  assert.ok(result.lengthPx > 2000);
+  const call = client.calls.find((candidate) => candidate.cmd === "pointer_stroke_smooth");
+  assert.ok(call, "native stroke command expected");
+  assert.deepEqual(call.payload?.points, points);
+  assert.equal(call.payload?.curve, "linear");
+  assert.equal(call.payload?.button, "left");
+  assert.equal(call.payload?.durationMs, 300);
+  assert.equal(call.payload?.holdMs, 20);
+  assert.equal(call.payload?.settleMs, 15);
+  assert.equal(call.payload?.humanized, false);
+  assert.deepEqual(call.payload?.modifiers, ["shift"]);
+  assert.equal(client.calls.filter((candidate) => candidate.cmd === "pointer_button").length, 0);
+  assert.deepEqual(pressEvents, [true, false]);
+
+  // Without px space, normalized points are calibrated and scaled to pixels.
+  const normClient = new FakePointerClient();
+  const normPointer = makePointer(normClient, { smoothMove: false }).pointer;
+  await normPointer.stroke(
+    [
+      { x: 0, y: 0 },
+      { x: 1000, y: 1000 },
+    ],
+    { curve: "raw", durationMs: 120, holdMs: 0, settleMs: 0 },
+  );
+  const normCall = normClient.calls.find((candidate) => candidate.cmd === "pointer_stroke_smooth");
+  assert.deepEqual(normCall?.payload?.points, [
+    { x: 0, y: 0 },
+    { x: 1919, y: 1079 },
+  ]);
+});
+
+test("SkyfallPointer stroke falls back to pixel moves and always releases the button", async () => {
+  const client = new FakePointerClient();
+  client.failures.set("pointer_stroke_smooth", "unknown_command");
+  let down = false;
+  const originalRequest = client.request.bind(client);
+  client.request = async <T,>(
+    cmd: string,
+    payload?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> => {
+    if (cmd === "pointer_button" && payload?.op === "down") down = true;
+    if (cmd === "pointer_move_px" && down) {
+      throw Object.assign(new Error("move failed"), { code: "helper_error" });
+    }
+    return originalRequest<T>(cmd, payload, timeoutMs);
+  };
+  const { pointer } = makePointer(client, { smoothMove: false });
+  await assert.rejects(
+    () =>
+      pointer.stroke(
+        [
+          { x: 10, y: 10 },
+          { x: 50, y: 50 },
+        ],
+        { space: "px", curve: "raw", durationMs: 100, holdMs: 0, settleMs: 0 },
+      ),
+    (error: unknown) => error instanceof PointerError && error.code === "pointer_failed",
+  );
+  const firstMove = client.calls.find((call) => call.cmd === "pointer_move_px");
+  assert.deepEqual(firstMove?.payload, { x: 10, y: 10 });
+  const ops = client.calls
+    .filter((call) => call.cmd === "pointer_button")
+    .map((call) => call.payload?.op);
+  assert.deepEqual(ops, ["down", "up"]);
+});
+
+test("SkyfallPointer click/drag honor px space and drag timeout scales with waypoints", async () => {
+  const rect = { x: 0, y: 0, width: 1920, height: 1080 };
+  const calibration: PointerCorrection = {
+    enabled: true,
+    scaleX: 1.2,
+    scaleY: 1.2,
+    offsetX: 50,
+    offsetY: 30,
+    screenWidth: 1920,
+    screenHeight: 1080,
+  };
+  const client = new FakePointerClient();
+  const { pointer } = makePointer(client, { smoothMove: false, calibration });
+  await pointer.moveTo({ x: 1234, y: 777 }, { space: "px" });
+  assert.deepEqual(client.cursor, { x: 1234, y: 777 });
+  await pointer.moveTo({ x: 500, y: 500 });
+  assert.deepEqual(
+    client.cursor,
+    normalizedToPixel(applyPointerCorrection({ x: 500, y: 500 }, rect, calibration), rect),
+  );
+
+  const clickClient = new FakePointerClient();
+  const clickPointer = makePointer(clickClient, {
+    smoothMove: false,
+    calibration,
+    restoreCursor: false,
+  }).pointer;
+  await clickPointer.click({ x: 1801, y: 999 }, "left", 1, { space: "px" });
+  assert.deepEqual(clickClient.cursor, { x: 1801, y: 999 });
+
+  const dragClient = new FakePointerClient();
+  let dragPayload: Record<string, unknown> | undefined;
+  let dragTimeout = 0;
+  const originalDragRequest = dragClient.request.bind(dragClient);
+  dragClient.request = async <T,>(
+    cmd: string,
+    payload?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> => {
+    if (cmd === "pointer_drag_smooth") {
+      dragPayload = payload;
+      dragTimeout = timeoutMs ?? 0;
+      return {} as T;
+    }
+    return originalDragRequest<T>(cmd, payload, timeoutMs);
+  };
+  const dragPointer = makePointer(dragClient, { calibration }).pointer;
+  const waypoints = Array.from({ length: 1000 }, (_, index) => ({
+    x: 100 + index,
+    y: 200 + (index % 50),
+  }));
+  await dragPointer.drag({ x: 50, y: 60 }, { x: 1800, y: 900 }, 500, {
+    space: "px",
+    waypoints,
+  });
+  assert.deepEqual(dragPayload?.from, { x: 50, y: 60 });
+  assert.deepEqual(dragPayload?.to, { x: 1800, y: 900 });
+  assert.deepEqual((dragPayload?.waypoints as unknown[]).length, 1000);
+  assert.ok(dragTimeout >= 1000 * 16 + 5000, `drag timeout should cover waypoints, got ${dragTimeout}`);
+});
+
+test("NativeExecutor sends stroke/space and keyboard timing through pointer and legacy paths", async () => {
+  const client = new FakePointerClient();
+  const { pointer } = makePointer(client, { smoothMove: false });
+  const executor = new NativeExecutor(client as unknown as NativeHelperClient, { pointer });
+  const context = { dryRun: false, world: null, task: "test" };
+  const stroke = await executor.execute(
+    {
+      action: "stroke",
+      points: [
+        { x: 20, y: 30 },
+        { x: 40, y: 60 },
+        { x: 80, y: 30 },
+      ],
+      space: "px",
+      curve: "smooth",
+      durationMs: 500,
+      holdMs: 25,
+      settleMs: 15,
+    },
+    null,
+    context,
+  );
+  assert.match(stroke?.summary ?? "", /stroke 3 pts \(smooth, 500ms\)/);
+  const call = client.calls.find((candidate) => candidate.cmd === "pointer_stroke_smooth");
+  assert.deepEqual(call?.payload?.points, [
+    { x: 20, y: 30 },
+    { x: 40, y: 60 },
+    { x: 80, y: 30 },
+  ]);
+  assert.equal(call?.payload?.curve, "smooth");
+  assert.equal(call?.payload?.durationMs, 500);
+
+  await executor.execute(
+    { action: "click", target: { x: 1700, y: 800 }, space: "px", holdMs: 35 },
+    { x: 1700, y: 800 },
+    context,
+  );
+  const button = client.calls.find((candidate) => candidate.cmd === "pointer_button");
+  assert.equal(button?.payload?.op, "click");
+
+  await executor.execute(
+    {
+      action: "drag",
+      from: { x: 10, y: 10 },
+      to: { x: 300, y: 300 },
+      waypoints: [{ x: 100, y: 200 }],
+      space: "px",
+      durationMs: 200,
+    },
+    null,
+    context,
+  );
+  // FakePointerClient lacks a smooth drag primitive, so the drag falls back
+  // to pixel moves while keeping the exact px destination.
+  assert.deepEqual(client.cursor, { x: 300, y: 300 });
+  assert.ok(client.calls.some((candidate) => candidate.cmd === "pointer_drag_smooth"));
+  assert.equal(client.inputCalls.length, 0);
+
+  // Legacy helper carries keyboard timing and rejects pointer-only actions.
+  const legacy = new FakePointerClient();
+  const legacyExecutor = new NativeExecutor(legacy as unknown as NativeHelperClient);
+  await legacyExecutor.execute({ action: "type", text: "ab", delayMs: 40 }, null, context);
+  await legacyExecutor.execute({ action: "press", key: "a", holdMs: 120 }, null, context);
+  await legacyExecutor.execute(
+    { action: "hotkey", keys: ["ctrl", "shift", "t"], holdMs: 300 },
+    null,
+    context,
+  );
+  assert.deepEqual(legacy.inputCalls, [
+    { action: "type", text: "ab", delayMs: 40 },
+    { action: "press", key: "a", holdMs: 120 },
+    { action: "hotkey", keys: ["ctrl", "shift", "t"], holdMs: 300 },
+  ]);
+  await assert.rejects(
+    () =>
+      legacyExecutor.execute(
+        {
+          action: "click",
+          target: { x: 10, y: 20 },
+          space: "px",
+        },
+        null,
+        context,
+      ),
+    /Pixel-exact click requires/,
+  );
+  await assert.rejects(
+    () =>
+      legacyExecutor.execute(
+        { action: "stroke", points: [{ x: 0, y: 0 }, { x: 1, y: 1 }] },
+        null,
+        context,
+      ),
+    /Stroke requires/,
+  );
+
+  // Without a pointer, px actions must not be silently renormalized; with a
+  // pointer that lacks smooth primitives, drag still falls back to px moves.
+  const fallback = new FakePointerClient();
+  fallback.failures.set("pointer_drag_smooth", "unknown_command");
+  const fallbackPointer = makePointer(fallback, { smoothMove: false }).pointer;
+  const fallbackExecutor = new NativeExecutor(fallback as unknown as NativeHelperClient, {
+    pointer: fallbackPointer,
+  });
+  await fallbackExecutor.execute(
+    {
+      action: "drag",
+      from: { x: 100, y: 200 },
+      to: { x: 800, y: 600 },
+      space: "px",
+      durationMs: 120,
+    },
+    null,
+    context,
+  );
+  assert.deepEqual(fallback.cursor, { x: 800, y: 600 });
+  assert.equal(fallback.inputCalls.length, 0);
 });

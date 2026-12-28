@@ -8,7 +8,7 @@ import {
   applyPointerCorrection,
   type PointerCorrection,
 } from "./calibration.ts";
-import type { ScrollUnit } from "../protocol/actions.ts";
+import type { PointSpace, ScrollUnit, StrokeCurve } from "../protocol/actions.ts";
 
 // Skyfall Pointer: a TS orchestration layer over the helper's physical-pixel
 // pointer primitives. It borrows the real OS pointer for clicks and restores
@@ -80,6 +80,8 @@ export interface PointerClickOptions {
   holdMs?: number;
   settleMs?: number;
   clickHoldMs?: number;
+  /** "px" treats the point as physical primary-display pixels, not 0-1000. */
+  space?: PointSpace;
 }
 
 export interface PointerDragOptions {
@@ -88,11 +90,33 @@ export interface PointerDragOptions {
   holdMs?: number;
   settleMs?: number;
   waypoints?: PointerPoint[];
+  /** Applies to from/to/waypoints. */
+  space?: PointSpace;
+}
+
+export interface PointerStrokeOptions {
+  /** Applies to every point. Defaults to normalized 0-1000. */
+  space?: PointSpace;
+  /** smooth = Catmull-Rom spline through points, linear = dense polyline, raw = exact points. */
+  curve?: StrokeCurve;
+  durationMs?: number;
+  button?: "left" | "right" | "middle";
+  modifiers?: string[];
+  holdMs?: number;
+  settleMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface PointerStrokeResult {
+  points: number;
+  durationMs: number;
+  lengthPx: number;
 }
 
 export interface PointerScrollOptions {
   unit?: ScrollUnit;
   modifiers?: string[];
+  space?: PointSpace;
 }
 
 export type AnyPointerButton = PointerButtonName | "x1" | "x2";
@@ -102,6 +126,8 @@ export interface MoveOptions {
   signal?: AbortSignal;
   /** Drag trajectories already hold our own button; skip the user-drag guard. */
   allowPressed?: boolean;
+  /** "px" treats the point as physical primary-display pixels, not 0-1000. */
+  space?: PointSpace;
 }
 
 interface PointerMoveResult {
@@ -151,6 +177,7 @@ export function computeScrollDelta(
 }
 
 const MAX_MOVE_DURATION_MS = 10000;
+const MAX_STROKE_DURATION_MS = 120000;
 
 const UNAVAILABLE_HELPER_CODES = new Set([
   "unknown_command",
@@ -182,6 +209,113 @@ export function normalizedToPixel(point: PointerPoint, rect: PointerRect): Point
     x: Math.round(rect.x + (clampNormalized(point.x) / 1000) * (width - 1)),
     y: Math.round(rect.y + (clampNormalized(point.y) / 1000) * (height - 1)),
   };
+}
+
+// Converts one action point to physical pixels. "px" points bypass normalized
+// scaling and calibration (they already name exact screen pixels) and clamp to
+// the primary display rectangle.
+export function pointToPixel(
+  point: PointerPoint,
+  rect: PointerRect,
+  calibration: PointerCorrection | null,
+  space: PointSpace | undefined,
+): PointerPoint {
+  const width = Math.max(1, Math.round(rect.width));
+  const height = Math.max(1, Math.round(rect.height));
+  const left = Math.round(rect.x);
+  const top = Math.round(rect.y);
+  if (space === "px") {
+    const rawX = Number.isFinite(point.x) ? Math.round(point.x) : left;
+    const rawY = Number.isFinite(point.y) ? Math.round(point.y) : top;
+    return {
+      x: Math.max(left, Math.min(left + width - 1, rawX)),
+      y: Math.max(top, Math.min(top + height - 1, rawY)),
+    };
+  }
+  return normalizedToPixel(applyPointerCorrection(point, rect, calibration), rect);
+}
+
+function catmullRom(
+  p0: PointerPoint,
+  p1: PointerPoint,
+  p2: PointerPoint,
+  p3: PointerPoint,
+  t: number,
+): PointerPoint {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return {
+    x:
+      0.5 *
+      (2 * p1.x +
+        (-p0.x + p2.x) * t +
+        (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
+        (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+    y:
+      0.5 *
+      (2 * p1.y +
+        (-p0.y + p2.y) * t +
+        (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
+        (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3),
+  };
+}
+
+// Expands stroke control points into deduplicated integer pixel samples.
+// smooth follows a Catmull-Rom spline through every point, linear subdivides
+// each straight segment, raw keeps the exact supplied points.
+export function densifyStroke(
+  points: readonly PointerPoint[],
+  curve: StrokeCurve,
+  stepPx: number,
+  maxStepsPerSegment = 512,
+): PointerPoint[] {
+  if (points.length === 0) return [];
+  const step = Math.max(0.25, stepPx);
+  const output: PointerPoint[] = [];
+  const push = (x: number, y: number) => {
+    const px = { x: Math.round(x), y: Math.round(y) };
+    const last = output[output.length - 1];
+    if (!last || last.x !== px.x || last.y !== px.y) output.push(px);
+  };
+  if (curve === "raw") {
+    for (const point of points) push(point.x, point.y);
+    return output;
+  }
+  const lastIndex = points.length - 1;
+  const first = points[0]!;
+  push(first.x, first.y);
+  for (let i = 0; i < lastIndex; i++) {
+    const p1 = points[i]!;
+    const p2 = points[i + 1]!;
+    if (curve === "smooth") {
+      const p0 = points[Math.max(0, i - 1)]!;
+      const p3 = points[Math.min(lastIndex, i + 2)]!;
+      const est = distance(p0, p1) + distance(p1, p2) + distance(p2, p3);
+      const steps = Math.max(2, Math.min(maxStepsPerSegment, Math.ceil(est / step)));
+      for (let k = 1; k <= steps; k++) {
+        const sample = catmullRom(p0, p1, p2, p3, k / steps);
+        if (k === steps) push(p2.x, p2.y);
+        else push(sample.x, sample.y);
+      }
+    } else {
+      const len = distance(p1, p2);
+      const steps = Math.max(1, Math.min(maxStepsPerSegment, Math.ceil(len / step)));
+      for (let k = 1; k <= steps; k++) {
+        const t = k / steps;
+        if (k === steps) push(p2.x, p2.y);
+        else push(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t);
+      }
+    }
+  }
+  return output;
+}
+
+export function strokePathLength(points: readonly PointerPoint[], curve: StrokeCurve): number {
+  if (points.length < 2) return 0;
+  const dense = densifyStroke(points, curve, 4, 64);
+  let total = 0;
+  for (let i = 1; i < dense.length; i++) total += distance(dense[i - 1]!, dense[i]!);
+  return total;
 }
 
 export function trajectoryPoints(
@@ -284,10 +418,7 @@ export class SkyfallPointer {
   async moveTo(point: PointerPoint, options: MoveOptions = {}): Promise<PointerPoint> {
     const initial = await this.state();
     this.assertState(initial);
-    const target = normalizedToPixel(
-      applyPointerCorrection(point, initial.primary, this.options.calibration),
-      initial.primary,
-    );
+    const target = pointToPixel(point, initial.primary, this.options.calibration, options.space);
     const signal = options.signal;
     if (signal?.aborted) throw new PointerError("pointer_cancelled", "Pointer action cancelled.");
 
@@ -397,10 +528,7 @@ export class SkyfallPointer {
         this.assertState(st);
         if (st.dryRun !== true) {
           await this.assertNotUserDragging(st);
-          const targetPx = normalizedToPixel(
-            applyPointerCorrection(point, st.primary, this.options.calibration),
-            st.primary,
-          );
+          const targetPx = pointToPixel(point, st.primary, this.options.calibration, extra.space);
           const dur = this.stretched(this.options.moveDurationMs);
           this.notifyPress(true);
           try {
@@ -439,7 +567,7 @@ export class SkyfallPointer {
         }
       }
 
-      landing = await this.moveTo(point);
+      landing = await this.moveTo(point, { space: extra.space });
       if (this.options.slowMode) {
         // Slow mode: let the pointer settle on the target before pressing so
         // hover states and hit-testing catch up with the eased approach.
@@ -481,15 +609,23 @@ export class SkyfallPointer {
     await this.click(point, button, 2);
   }
 
-  async mouseDown(point?: PointerPoint, button: AnyPointerButton = "left"): Promise<void> {
-    if (point) await this.moveTo(point);
+  async mouseDown(
+    point?: PointerPoint,
+    button: AnyPointerButton = "left",
+    space?: PointSpace,
+  ): Promise<void> {
+    if (point) await this.moveTo(point, { space });
     this.notifyPress(true);
     await this.call("pointer_button", { button, op: "down" }, 3000);
   }
 
-  async mouseUp(point?: PointerPoint, button: AnyPointerButton = "left"): Promise<void> {
+  async mouseUp(
+    point?: PointerPoint,
+    button: AnyPointerButton = "left",
+    space?: PointSpace,
+  ): Promise<void> {
     try {
-      if (point) await this.moveTo(point, { allowPressed: true });
+      if (point) await this.moveTo(point, { allowPressed: true, space });
       await this.call("pointer_button", { button, op: "up" }, 3000);
     } finally {
       this.notifyPress(false);
@@ -509,19 +645,10 @@ export class SkyfallPointer {
 
     // Single-IPC native humanized drag path (SendInput VIRTUALDESK + hold + settle + waypoints).
     if (this.nativeSmoothSupported !== false && initial.dryRun !== true) {
-      const fromPx = normalizedToPixel(
-        applyPointerCorrection(from, initial.primary, this.options.calibration),
-        initial.primary,
-      );
-      const toPx = normalizedToPixel(
-        applyPointerCorrection(to, initial.primary, this.options.calibration),
-        initial.primary,
-      );
+      const fromPx = pointToPixel(from, initial.primary, this.options.calibration, extra.space);
+      const toPx = pointToPixel(to, initial.primary, this.options.calibration, extra.space);
       const waypointsPx = extra.waypoints?.map((wp) =>
-        normalizedToPixel(
-          applyPointerCorrection(wp, initial.primary, this.options.calibration),
-          initial.primary,
-        ),
+        pointToPixel(wp, initial.primary, this.options.calibration, extra.space),
       );
       const dur = this.stretched(Math.max(40, durationMs));
       this.notifyPress(true);
@@ -539,7 +666,13 @@ export class SkyfallPointer {
             humanized: this.options.humanized,
             ...(extra.modifiers && extra.modifiers.length > 0 ? { modifiers: extra.modifiers } : {}),
           },
-          Math.max(6000, dur + (extra.holdMs ?? 55) + (extra.settleMs ?? 45) + 5000),
+          Math.max(
+            6000,
+            Math.max(dur, ((waypointsPx?.length ?? 0) + 1) * 16) +
+              (extra.holdMs ?? 55) +
+              (extra.settleMs ?? 45) +
+              5000,
+          ),
         );
         this.nativeSmoothSupported = true;
         return;
@@ -555,7 +688,10 @@ export class SkyfallPointer {
       }
     }
 
-    await this.moveTo(from, { durationMs: Math.min(this.options.moveDurationMs, 160) });
+    await this.moveTo(from, {
+      durationMs: Math.min(this.options.moveDurationMs, 160),
+      space: extra.space,
+    });
     if (this.options.guardUserDrag && !this.inputLocked()) {
       const buttons = await this.pressing();
       if (buttons.any) {
@@ -568,13 +704,13 @@ export class SkyfallPointer {
       await this.call("pointer_button", { button, op: "down" }, 3000);
       down = true;
       if (extra.waypoints && extra.waypoints.length > 0) {
-        const seg = Math.max(20, Math.round(durationMs / (extra.waypoints.length + 1)));
+        const seg = Math.max(12, Math.round(durationMs / (extra.waypoints.length + 1)));
         for (const wp of extra.waypoints) {
-          await this.moveTo(wp, { durationMs: seg, allowPressed: true });
+          await this.moveTo(wp, { durationMs: seg, allowPressed: true, space: extra.space });
         }
-        await this.moveTo(to, { durationMs: seg, allowPressed: true });
+        await this.moveTo(to, { durationMs: seg, allowPressed: true, space: extra.space });
       } else {
-        await this.moveTo(to, { durationMs, allowPressed: true });
+        await this.moveTo(to, { durationMs, allowPressed: true, space: extra.space });
       }
     } finally {
       this.notifyPress(false);
@@ -589,6 +725,117 @@ export class SkyfallPointer {
     }
   }
 
+  // Freehand drawing: moves to the first point, presses the button and traces
+  // the whole path (many points supported), then releases the button. Smooth
+  // uses a Catmull-Rom spline through every point; linear densifies straight
+  // segments; raw visits exactly the supplied points. No humanize jitter is
+  // added to the path itself so strokes stay pixel-exact.
+  async stroke(
+    points: PointerPoint[],
+    extra: PointerStrokeOptions = {},
+  ): Promise<PointerStrokeResult> {
+    if (!Array.isArray(points) || points.length < 2) {
+      throw new PointerError("pointer_failed", "Stroke needs at least 2 points.");
+    }
+    if (extra.signal?.aborted) throw new PointerError("pointer_cancelled", "Pointer action cancelled.");
+    const initial = await this.state();
+    this.assertState(initial);
+    await this.assertNotUserDragging(initial);
+    const button = extra.button ?? "left";
+    const curve: StrokeCurve = extra.curve ?? "smooth";
+    const pixels = points.map((point) =>
+      pointToPixel(point, initial.primary, this.options.calibration, extra.space),
+    );
+    const lengthPx = strokePathLength(pixels, curve);
+    const autoDuration = Math.max(150, Math.min(60000, Math.round(lengthPx * 1.5)));
+    const requestedDuration =
+      extra.durationMs === undefined || extra.durationMs <= 0
+        ? autoDuration
+        : Math.max(0, Math.min(120000, Math.round(extra.durationMs)));
+    const duration = this.speedScaled(requestedDuration, MAX_STROKE_DURATION_MS);
+    const holdMs = Math.max(0, Math.min(5000, Math.round(extra.holdMs ?? (this.options.humanized ? 35 : 15))));
+    const settleMs = Math.max(0, Math.min(5000, Math.round(extra.settleMs ?? (this.options.humanized ? 35 : 15))));
+    const modifiers = extra.modifiers?.length ? extra.modifiers : undefined;
+
+    if (initial.dryRun === true) {
+      return { points: pixels.length, durationMs: duration, lengthPx: Math.round(lengthPx) };
+    }
+
+    if (this.nativeSmoothSupported !== false) {
+      this.notifyPress(true);
+      try {
+        const res = await this.call<{ points?: number; durationMs?: number }>(
+          "pointer_stroke_smooth",
+          {
+            points: pixels,
+            curve,
+            button,
+            durationMs: duration,
+            holdMs,
+            settleMs,
+            humanized: false,
+            ...(modifiers ? { modifiers } : {}),
+          },
+          Math.max(10000, duration + holdMs + settleMs + 8000),
+        );
+        this.nativeSmoothSupported = true;
+        if (extra.signal?.aborted) throw new PointerError("pointer_cancelled", "Pointer action cancelled.");
+        return {
+          points: pixels.length,
+          durationMs: typeof res?.durationMs === "number" ? res.durationMs : duration,
+          lengthPx: Math.round(lengthPx),
+        };
+      } catch (error) {
+        const code = (error as { code?: unknown })?.code;
+        if (code === "unknown_command" || code === "invalid_action" || code === "pointer_unavailable") {
+          this.nativeSmoothSupported = false;
+        } else {
+          throw error;
+        }
+      } finally {
+        this.notifyPress(false);
+      }
+    }
+
+    // Legacy helper without pointer_stroke_smooth: trace the dense path with
+    // single pixel moves and a native button hold so drawing still works.
+    await this.moveTo({ x: pixels[0]!.x, y: pixels[0]!.y }, {
+      durationMs: Math.min(this.options.moveDurationMs, 160),
+      space: "px",
+      signal: extra.signal,
+    });
+    let down = false;
+    try {
+      this.notifyPress(true);
+      await this.call("pointer_button", { button, op: "down" }, 3000);
+      down = true;
+      if (holdMs > 0) await this.sleep(holdMs);
+      const dense = densifyStroke(pixels, curve, 1.5);
+      const stepDelay = duration / Math.max(1, dense.length);
+      for (let index = 1; index < dense.length; index++) {
+        if (extra.signal?.aborted) throw new PointerError("pointer_cancelled", "Pointer action cancelled.");
+        const wanted = dense[index]!;
+        const moved = await this.moveRaw(wanted.x, wanted.y);
+        if (distance(moved, wanted) > this.options.takeoverDistancePx) {
+          if (this.inputLocked()) throw new PointerError("pointer_failed", "Pointer did not follow the locked target.");
+          throw new PointerError("user_takeover", "User input detected; Skyfall yielded the pointer.");
+        }
+        if (stepDelay >= 2 && index % 8 === 0) await this.sleep(stepDelay * 8);
+      }
+      if (settleMs > 0) await this.sleep(settleMs);
+    } finally {
+      this.notifyPress(false);
+      if (down) {
+        try {
+          await this.call("pointer_button", { button, op: "up" }, 3000);
+        } catch {
+          // Best effort: the helper's release path also frees held buttons.
+        }
+      }
+    }
+    return { points: pixels.length, durationMs: duration, lengthPx: Math.round(lengthPx) };
+  }
+
   async scroll(
     direction: "up" | "down" | "left" | "right",
     amount: number,
@@ -599,7 +846,7 @@ export class SkyfallPointer {
       const origin = this.options.restoreCursor ? await this.state() : null;
       let restore = origin !== null;
       try {
-        await this.moveTo(at);
+        await this.moveTo(at, { space: options?.space });
         return await this.wheel(direction, amount, options);
       } catch (error) {
         if (error instanceof PointerError && error.code === "user_takeover") restore = false;
@@ -668,10 +915,14 @@ export class SkyfallPointer {
   // Speed profile scales durations automatically so users can pick fast/human/slow
   // without touching raw milliseconds. slowMode stacks on top when enabled.
   private stretched(ms: number): number {
+    return this.speedScaled(ms, MAX_MOVE_DURATION_MS);
+  }
+
+  private speedScaled(ms: number, cap: number): number {
     const profileMul =
       this.options.speedProfile === "fast" ? 0.45 : this.options.speedProfile === "slow" ? 2.2 : 1.0;
     const slowMul = this.options.slowMode ? this.options.slowFactor : 1.0;
-    return Math.min(MAX_MOVE_DURATION_MS, Math.round(ms * profileMul * slowMul));
+    return Math.min(cap, Math.round(ms * profileMul * slowMul));
   }
 
   private inputLocked(): boolean {

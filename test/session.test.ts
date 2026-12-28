@@ -746,3 +746,104 @@ test("tool loop emits boundary note when scroll causes no frame change and disti
     `opposite scroll direction must not trigger duplicate-action warning: ${seenToolResults[1]}`,
   );
 });
+
+test("zoom translation applies to normalized strokes but never to space=px actions", async () => {
+  let turnNum = 0;
+  const provider = {
+    id: "tool-zoom-stroke",
+    model: "tool-zoom-stroke",
+    supportsVision: true,
+    async *stream() {},
+    async turn() {
+      turnNum++;
+      if (turnNum === 1) {
+        return {
+          text: "",
+          toolCalls: [
+            {
+              id: "c1",
+              name: "desktop",
+              argumentsJson: JSON.stringify({
+                steps: [{ action: "zoom", x: 100, y: 100, w: 200, h: 200 }],
+              }),
+            },
+          ],
+        };
+      }
+      if (turnNum === 2) {
+        return {
+          text: "",
+          toolCalls: [
+            {
+              id: "c2",
+              name: "desktop",
+              argumentsJson: JSON.stringify({
+                steps: [
+                  { action: "click", x: 500, y: 500, space: "px" },
+                  { action: "move", x: 500, y: 500 },
+                  { action: "stroke", points: [{ x: 100, y: 100 }, { x: 200, y: 200 }] },
+                  {
+                    action: "stroke",
+                    points: [{ x: 500, y: 500 }, { x: 600, y: 600 }],
+                    space: "px",
+                  },
+                  {
+                    action: "scroll",
+                    direction: "down",
+                    amount: 1,
+                    at: { x: 700, y: 800 },
+                    space: "px",
+                  },
+                ],
+              }),
+            },
+          ],
+        };
+      }
+      return {
+        text: "",
+        toolCalls: [
+          {
+            id: "c3",
+            name: "desktop",
+            argumentsJson: JSON.stringify({ steps: [{ action: "done" }] }),
+          },
+        ],
+      };
+    },
+  };
+  const executor = new DryRunExecutor();
+  const result = await new AgentSession({
+    provider,
+    executor,
+    getWorld: () => world(),
+    mode: "dry_run",
+  }).run("draw with zoom");
+  assert.equal(result.status, "done");
+  assert.equal(executor.executed.length, 5);
+
+  const click = executor.executed[0]!;
+  assert.deepEqual(click.target, { x: 500, y: 500 });
+  assert.equal(click.action.action === "click" ? click.action.space : undefined, "px");
+
+  const move = executor.executed[1]!;
+  assert.deepEqual(move.target, { x: 200, y: 200 });
+
+  const normStroke = executor.executed[2]!;
+  assert.equal(normStroke.action.action, "stroke");
+  assert.deepEqual(normStroke.action.action === "stroke" ? normStroke.action.points : [], [
+    { x: 120, y: 120 },
+    { x: 140, y: 140 },
+  ]);
+
+  const pxStroke = executor.executed[3]!;
+  assert.equal(pxStroke.action.action, "stroke");
+  assert.deepEqual(pxStroke.action.action === "stroke" ? pxStroke.action.points : [], [
+    { x: 500, y: 500 },
+    { x: 600, y: 600 },
+  ]);
+  assert.equal(pxStroke.action.action === "stroke" ? pxStroke.action.space : undefined, "px");
+
+  const scroll = executor.executed[4]!;
+  assert.deepEqual(scroll.target, { x: 700, y: 800 });
+});

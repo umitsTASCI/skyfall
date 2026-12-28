@@ -282,3 +282,150 @@ test("parses precision scroll units, fractional amounts and modifiers", () => {
     ActionParseError,
   );
 });
+
+test("parses stroke and pixel-exact pointer actions", () => {
+  const points = [
+    { x: 100, y: 200 },
+    { x: 150, y: 250 },
+    { x: 200, y: 200 },
+  ];
+  assert.deepEqual(
+    parseActionLine(
+      '{"action":"stroke","points":[{"x":100,"y":200},{"x":150,"y":250},{"x":200,"y":200}],"curve":"smooth","durationMs":450,"space":"px"}',
+    ),
+    {
+      action: "stroke",
+      points,
+      space: "px",
+      durationMs: 450,
+      curve: "smooth",
+    },
+  );
+  assert.deepEqual(
+    parseActionLine("stroke 100,200 150,250 200,200 450"),
+    { action: "stroke", points, durationMs: 450 },
+  );
+  assert.deepEqual(parseActionLine("stroke 100,200 150,250"), {
+    action: "stroke",
+    points: [
+      { x: 100, y: 200 },
+      { x: 150, y: 250 },
+    ],
+  });
+  assert.equal(new ActionStreamParser().push("stroke 100,200 150,250\n").length, 1);
+
+  assert.deepEqual(
+    parseActionLine('{"action":"click","x":1234,"y":777,"space":"px","holdMs":40}'),
+    {
+      action: "click",
+      target: { x: 1234, y: 777 },
+      holdMs: 40,
+      space: "px",
+    },
+  );
+  assert.deepEqual(
+    parseActionLine('{"action":"move","x":10,"y":20,"space":"pixel"}'),
+    { action: "move", x: 10, y: 20, space: "px" },
+  );
+  assert.deepEqual(
+    parseActionLine('{"action":"drag","from":{"x":10,"y":20},"to":{"x":3000,"y":2000},"space":"px","durationMs":500,"waypoints":[{"x":1000,"y":1000}]}'),
+    {
+      action: "drag",
+      from: { x: 10, y: 20 },
+      to: { x: 3000, y: 2000 },
+      durationMs: 500,
+      waypoints: [{ x: 1000, y: 1000 }],
+      space: "px",
+    },
+  );
+  assert.deepEqual(
+    parseActionLine('{"action":"scroll","direction":"down","amount":3,"at":{"x":1920,"y":1080},"space":"px"}'),
+    {
+      action: "scroll",
+      direction: "down",
+      amount: 3,
+      at: { x: 1920, y: 1080 },
+      space: "px",
+    },
+  );
+
+  // px targets cannot use ids, and normalized/pixel ranges are enforced.
+  assert.throws(() => parseActionLine('{"action":"click","id":"e3","space":"px"}'), ActionParseError);
+  assert.throws(
+    () => parseActionLine('{"action":"drag","from":{"id":"e3"},"to":{"x":10,"y":10},"space":"px"}'),
+    ActionParseError,
+  );
+  assert.throws(() => parseActionLine('{"action":"click","x":1001,"y":10}'), ActionParseError);
+  assert.throws(
+    () => parseActionLine('{"action":"click","x":100001,"y":10,"space":"px"}'),
+    ActionParseError,
+  );
+  assert.throws(() => parseActionLine('{"action":"click","x":10,"y":10,"space":"cm"}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"stroke","points":[{"x":1,"y":2}]}'), ActionParseError);
+  assert.throws(
+    () => parseActionLine('{"action":"stroke","points":[{"x":1,"y":2},{"x":3,"y":4}],"curve":"zigzag"}'),
+    ActionParseError,
+  );
+  assert.throws(
+    () => parseActionLine('{"action":"stroke","points":[{"x":1,"y":2},{"x":3,"y":4}],"durationMs":120001}'),
+    ActionParseError,
+  );
+  assert.throws(
+    () =>
+      parseActionLine(
+        JSON.stringify({
+          action: "stroke",
+          points: Array.from({ length: 4097 }, () => ({ x: 1, y: 2 })),
+        }),
+      ),
+    ActionParseError,
+  );
+});
+
+test("parses high-resolution waypoints and keyboard timing", () => {
+  const waypoints = Array.from({ length: 4096 }, (_, i) => ({ x: (i * 7) % 1000, y: (i * 11) % 1000 }));
+  const parsed = parseActionLine(
+    JSON.stringify({ action: "drag", from: { x: 0, y: 0 }, to: { x: 1, y: 1 }, waypoints }),
+  );
+  assert.equal(parsed.action, "drag");
+  assert.equal(parsed.action === "drag" ? parsed.waypoints?.length : 0, 4096);
+  assert.throws(
+    () =>
+      parseActionLine(
+        JSON.stringify({
+          action: "drag",
+          from: { x: 0, y: 0 },
+          to: { x: 1, y: 1 },
+          waypoints: [...waypoints, { x: 0, y: 0 }],
+        }),
+      ),
+    ActionParseError,
+  );
+
+  assert.deepEqual(parseActionLine('{"action":"type","text":"hi","delayMs":75}'), {
+    action: "type",
+    text: "hi",
+    delayMs: 75,
+  });
+  assert.deepEqual(parseActionLine('{"action":"press","key":"a","holdMs":250}'), {
+    action: "press",
+    key: "a",
+    holdMs: 250,
+  });
+  assert.deepEqual(parseActionLine('{"action":"hotkey","keys":["ctrl","shift","t"],"holdMs":500}'), {
+    action: "hotkey",
+    keys: ["ctrl", "shift", "t"],
+    holdMs: 500,
+  });
+  assert.deepEqual(redactAction({ action: "type", text: "secret", delayMs: 75 }), {
+    action: "type",
+    text: "[redacted:6 chars]",
+    delayMs: 75,
+  });
+  assert.throws(() => parseActionLine('{"action":"type","text":"hi","delayMs":1001}'), ActionParseError);
+  assert.throws(() => parseActionLine('{"action":"press","key":"a","holdMs":-1}'), ActionParseError);
+  assert.throws(
+    () => parseActionLine('{"action":"hotkey","keys":["ctrl","a"],"holdMs":5001}'),
+    ActionParseError,
+  );
+});

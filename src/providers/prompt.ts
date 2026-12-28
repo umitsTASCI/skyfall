@@ -1,12 +1,18 @@
 import type { WorldState } from "../core/world.ts";
 import type { ProviderToolSpec } from "./types.ts";
 
-const coordinate = { type: "number", minimum: 0, maximum: 1000 } as const;
+const coordinate = {
+  type: "number",
+  minimum: 0,
+  maximum: 100000,
+  description:
+    "Normalized 0-1000 across the primary display by default; physical pixels (0..width-1 / 0..height-1) when space='px'.",
+} as const;
 
 export const DESKTOP_TOOL_SPEC: ProviderToolSpec = {
   name: "desktop",
   description:
-    "Execute 1 to 8 ordered desktop actions on the user's real Windows PC. Coordinates are normalized 0-1000 on each axis (top-left is 0,0). Prefer Set-of-Mark target ids (e.g. 'e3' matching the numbered blue-outlined badge on the screenshot) or exact x,y coordinates. Use zoom on small/unclear targets before clicking. Use done ONLY after the goal is visibly verified on screen.",
+    "Execute 1 to 8 ordered desktop actions on the user's real Windows PC. Coordinates are normalized 0-1000 on each axis (top-left is 0,0) unless the action has space='px' for exact primary-display physical pixels. Prefer Set-of-Mark target ids (e.g. 'e3' matching the numbered blue-outlined badge on the screenshot) or exact x,y coordinates. Use 'stroke' for freehand drawing and multi-point curves. Use zoom on small/unclear targets before clicking. Use done ONLY after the goal is visibly verified on screen.",
   parameters: {
     type: "object",
     required: ["steps"],
@@ -33,6 +39,7 @@ export const DESKTOP_TOOL_SPEC: ProviderToolSpec = {
                 "mouse_down",
                 "mouse_up",
                 "drag",
+                "stroke",
                 "scroll",
                 "type",
                 "press",
@@ -64,18 +71,45 @@ export const DESKTOP_TOOL_SPEC: ProviderToolSpec = {
               ],
             },
             id: { type: "string", description: "Target id like 'e3' (or window handle for focus_window/window)." },
+            space: {
+              type: "string",
+              enum: ["norm", "px"],
+              description:
+                "Coordinate space for pointer actions (move/click/double_click/triple_click/right_click/middle_click/mouse_down/mouse_up/drag/stroke/scroll.at). 'norm' (default) = 0-1000 normalized; 'px' = exact physical pixels on the primary display, bypassing calibration/zoom scaling (target ids are not allowed in px).",
+            },
             x: coordinate,
             y: coordinate,
             w: { type: "integer", minimum: 10, maximum: 1000, description: "Zoom box width or window resize width (0-1000)." },
             h: { type: "integer", minimum: 10, maximum: 1000, description: "Zoom box height or window resize height (0-1000)." },
             button: { type: "string", enum: ["left", "right", "middle", "x1", "x2"] },
-            modifiers: { type: "array", items: { type: "string" }, description: "Held modifiers for click/drag (e.g. ['ctrl','shift'])." },
-            holdMs: { type: "integer", minimum: 0, maximum: 10000, description: "Hold duration in ms for click or before dragging." },
-            settleMs: { type: "integer", minimum: 0, maximum: 5000, description: "Settle pause before releasing drag." },
+            modifiers: { type: "array", items: { type: "string" }, description: "Held modifiers for click/drag/stroke/scroll (e.g. ['ctrl','shift'])." },
+            holdMs: {
+              type: "integer",
+              minimum: 0,
+              maximum: 10000,
+              description:
+                "Hold duration in ms: click 0-10000; before dragging/stroke 0-5000; key press/hotkey hold 0-5000.",
+            },
+            settleMs: { type: "integer", minimum: 0, maximum: 5000, description: "Settle pause before releasing drag/stroke." },
             waypoints: {
               type: "array",
+              maxItems: 4096,
               items: { type: "object", required: ["x", "y"], properties: { x: coordinate, y: coordinate } },
-              description: "Intermediate points for multi-point drag/drawing paths.",
+              description: "Intermediate points for multi-point drag paths (up to 4096).",
+            },
+            points: {
+              type: "array",
+              minItems: 2,
+              maxItems: 4096,
+              items: { type: "object", required: ["x", "y"], properties: { x: coordinate, y: coordinate } },
+              description:
+                "Stroke path points in order (2-4096). Use many points for detailed drawings/shapes; space='px' for pixel-exact placement.",
+            },
+            curve: {
+              type: "string",
+              enum: ["smooth", "linear", "raw"],
+              description:
+                "Stroke interpolation: 'smooth' (default) Catmull-Rom spline through every point, 'linear' straight dense polyline, 'raw' visits exact points.",
             },
             from: {
               type: "object",
@@ -104,11 +138,22 @@ export const DESKTOP_TOOL_SPEC: ProviderToolSpec = {
               required: ["x", "y"],
               properties: { x: coordinate, y: coordinate },
             },
-            durationMs: { type: "integer", minimum: 0, maximum: 60000 },
+            durationMs: {
+              type: "integer",
+              minimum: 0,
+              maximum: 120000,
+              description: "Motion duration in ms (drag 0-60000; stroke 0-120000, 0 = automatic by path length).",
+            },
             text: { type: "string" },
             clear: { type: "boolean", description: "For type: select-all and clear before typing." },
             submit: { type: "boolean", description: "For type: press Enter after typing." },
             paste: { type: "boolean", description: "For type: paste via clipboard (preserving prior clipboard)." },
+            delayMs: {
+              type: "integer",
+              minimum: 0,
+              maximum: 1000,
+              description: "For type without paste: pause in ms between each character (0 = fastest batching).",
+            },
             key: { type: "string", description: "e.g. enter, tab, escape, space, f, volume_up, media_play_pause." },
             keys: { type: "array", items: { type: "string" } },
             ms: { type: "integer", minimum: 0, maximum: 60000 },
@@ -150,6 +195,7 @@ DO NOT say "I don't have a tool" or narrate plans. Reply with actions ONLY — o
 {"action":"click","x":500,"y":300}
 {"action":"type","text":"hello","clear":false,"submit":true}
 {"action":"hotkey","keys":["ctrl","l"]}
+{"action":"stroke","points":[{"x":400,"y":300},{"x":450,"y":250},{"x":500,"y":300}],"curve":"smooth","durationMs":400}
 {"action":"scroll","direction":"down","amount":150,"unit":"pixels","at":{"x":500,"y":500}}
 {"action":"open","target":"https://example.com"}
 {"action":"launch_app","name":"notepad"}
@@ -162,8 +208,9 @@ export const TOOL_SYSTEM_PROMPT = `You are Skyfall, a superhuman, precise deskto
 Call the "desktop" tool immediately to act. Do not narrate plans before calling the tool.
 
 Capabilities:
-- Precision Mouse & Hold/Drag: click (supports button left/right/middle/x1/x2, modifiers, holdMs), double_click, triple_click, right_click, middle_click, move, mouse_down, mouse_up, drag (supports button, modifiers, holdMs, settleMs, waypoints for drawing/sliders/kanban/text selection), scroll (high-resolution vertical & horizontal: use unit='pixels'|'lines'|'notches'|'pages' and optional modifiers=['ctrl'|'shift']).
-- Keyboard: type (clear, submit, paste for long/multiline/Unicode text), press (enter/tab/escape/space/arrows/F1-F12/media_play_pause/volume_up/browser_back), key_down, key_up, hotkey.
+- Precision Mouse & Hold/Drag: click (supports button left/right/middle/x1/x2, modifiers, holdMs), double_click, triple_click, right_click, middle_click, move, mouse_down, mouse_up, drag (supports button, modifiers, holdMs, settleMs, up to 4096 waypoints for sliders/kanban/text selection), scroll (high-resolution vertical & horizontal: use unit='pixels'|'lines'|'notches'|'pages' and optional modifiers=['ctrl'|'shift']).
+- Freehand Drawing & Exact Strokes: stroke draws a continuous pressed path through 2-4096 points (curve smooth|linear|raw, durationMs, button, modifiers, holdMs, settleMs). Use many points for curves, handwriting, shapes, signatures and pixel art. Every pointer action (move/click family/mouse_down/mouse_up/drag/stroke/scroll.at) accepts space:'px' to address exact physical pixels of the primary display (0..width-1, 0..height-1), bypassing normalized scaling, calibration and zoom translation; default space is normalized 0-1000. Use space:'px' when the task requires exact pixel coordinates or repeated same-pixel drawing; normalize when reading from the ruler.
+- Keyboard: type (clear, submit, paste for long/multiline/Unicode text; delayMs 0-1000 sets exact per-character interval when paste is false), press (enter/tab/escape/space/arrows/F1-F12/media_play_pause/volume_up/browser_back; holdMs 0-5000 holds the key down), key_down, key_up, hotkey (holdMs 0-5000 holds the chord down; combine key_down/wait/key_up for custom timing and held key combinations).
 - Reactive Sync: wait, wait_for (kind: change | window | stable — prefer wait_for over blind sleeps!).
 - Windows & Apps: list_windows (with bounds/state/pid), focus_window, window (minimize/maximize/restore/close/focus/move/resize/snap_left/snap_right/snap_top_left/snap_top_right/snap_bottom_left/snap_bottom_right/always_on_top), launch_app, open (URLs, files, apps), clipboard_read, clipboard_write.
 - Semantic UIA: invoke, set_value, uia_action (toggle/select/expand/collapse/focus/scroll_into_view).
@@ -173,6 +220,7 @@ Visual & Coordinate Precision Rules:
 - Screenshots have a subtle 0-1000 coordinate ruler along the top/left edges and faint 200-unit dots. Read coordinates directly from the ruler!
 - Blue-outlined numbered Set-of-Mark badges (e.g. badge "3" = id "e3") are synced 1:1 with the target list. Prefer target id whenever a matching badge/control exists; small targets also show a blue center aim dot.
 - For tiny/crowded icons, sliders, or canvas controls, call {"action":"zoom","x":...,"y":...,"w":...,"h":...} alone first to get a crisp ruler-marked native close-up, then click/drag inside it.
+- For drawing: first zoom or inspect the canvas, plan the shape as points, choose stroke curve:'smooth' for organic curves and 'linear'/'raw' for straight or angular edges, set a duration that matches the motion (slow enough for the app to sample every point), and verify the result visually. Use space:'px' with exact pixel coordinates when precision matters; coordinates in px are measured from the primary display's top-left corner.
 - Adaptive Precision Scrolling: NEVER blindly repeat fixed amount: 3. Gauge how far the content actually needs to move in BOTH vertical and horizontal axes — use unit:"pixels" (25-60 for tiny nudges, 120-250 for small moves, 450-700 for large moves), unit:"lines" (1-2 for slight line shifts), or fractional notches (0.25, 0.5). Always pass at:{x,y} inside the exact scrollable pane/sidebar/table. Stop scrolling when a boundary NOTE indicates no change, or use uia_action "scroll_into_view" for list items.
 - Batch safe independent steps (e.g. click + type clear:true submit:true + wait_for change) to move faster than a human.
 - Keep going until the goal is visibly verified. Finish with {"action":"done","message":"..."} in the same language as the user's task (match the user's message language; honor any explicit language request).
@@ -194,6 +242,8 @@ Reply with actions only. Output one complete action per line, JSON preferred:
 {"action":"right_click","id":"e3"}
 {"action":"middle_click","id":"e3"}
 {"action":"drag","from":{"id":"e3"},"to":{"x":300,"y":300},"durationMs":300}
+{"action":"stroke","points":[{"x":400,"y":300},{"x":450,"y":250},{"x":500,"y":300}],"curve":"smooth","durationMs":400}
+{"action":"click","x":960,"y":540,"space":"px"}
 {"action":"scroll","direction":"down","amount":3,"at":{"x":500,"y":500}}
 {"action":"scroll","direction":"down","amount":45,"unit":"pixels","at":{"x":500,"y":500}}
 {"action":"type","text":"hello","clear":false,"submit":false}
@@ -216,7 +266,8 @@ Reply with actions only. Output one complete action per line, JSON preferred:
 {"action":"done","message":"Finished and verified"}
 
 Rules:
-- Coordinates are normalized 0-1000 on the selected display.
+- Coordinates are normalized 0-1000 on the selected display. Pass "space":"px" on pointer actions (move/click family/mouse_down/mouse_up/drag/stroke/scroll.at) to use exact physical pixels of the primary display instead (0..width-1, 0..height-1); px points bypass calibration and zoom translation and cannot use target ids.
+- Draw with {"action":"stroke","points":[{x,y},...],"curve":"smooth|linear|raw","durationMs":...}: 2-4096 points, smooth Catmull-Rom spline or linear/raw polyline. For exact keyboard timing use type delayMs, press/hotkey holdMs, and key_down/key_up around wait for custom holds.
 - Prefer target ids from <skyfall_state> (matching the numbered badges on screenshots) over raw coordinates. Target ids are revalidated against a fresh frame before clicking, typing, invoking or setting a value.
 - Use {"action":"zoom","x":...,"y":...,"w":...,"h":...} alone to inspect small targets up close before clicking.
 - Never output markdown fences, explanations or multiple JSON objects on one line.

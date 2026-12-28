@@ -200,6 +200,7 @@ const ACTION_KINDS: ActionKind[] = [
   "mouse_down",
   "mouse_up",
   "drag",
+  "stroke",
   "scroll",
   "type",
   "press",
@@ -242,6 +243,7 @@ const DEFAULT_RULES: Record<ActionKind, "allow" | "ask" | "deny"> = {
   mouse_down: "allow",
   mouse_up: "allow",
   drag: "allow",
+  stroke: "allow",
   scroll: "allow",
   type: "allow",
   press: "allow",
@@ -2347,6 +2349,7 @@ const AUTHORITY_KIND_LABELS: Record<ActionKind, string> = {
   mouse_down: "Fare tuşunu basılı tut",
   mouse_up: "Fare tuşunu bırak",
   drag: "Sürükle",
+  stroke: "Serbest çizim (stroke)",
   scroll: "Kaydır",
   type: "Metin yaz",
   press: "Tuşa bas",
@@ -2380,7 +2383,7 @@ const AUTHORITY_KIND_LABELS: Record<ActionKind, string> = {
 const AUTHORITY_RULE_GROUPS: Array<{ title: string; kinds: ActionKind[] }> = [
   {
     title: "FARE VE İŞARETÇİ",
-    kinds: ["move", "click", "double_click", "triple_click", "right_click", "middle_click", "mouse_down", "mouse_up", "drag", "scroll"],
+    kinds: ["move", "click", "double_click", "triple_click", "right_click", "middle_click", "mouse_down", "mouse_up", "drag", "stroke", "scroll"],
   },
   { title: "KLAVYE", kinds: ["type", "press", "key_down", "key_up", "hotkey"] },
   {
@@ -7371,6 +7374,7 @@ function paletteIconForAction(action: string): PaletteIconName {
     case "middle_click":
     case "move":
     case "drag":
+    case "stroke":
     case "scroll":
     case "invoke":
     case "set_value":
@@ -7410,6 +7414,8 @@ function paletteActionTitle(action: string): string {
       return "Orta tıklar";
     case "drag":
       return "Sürükler";
+    case "stroke":
+      return "Serbest çizer";
     case "scroll":
       return "Kaydırır";
     case "type":
