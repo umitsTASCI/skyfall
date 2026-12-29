@@ -55,6 +55,7 @@ internal static class Program
     private static DxgiCapture? _dxgi;
     private static long _dxgiNextRetryMs;
     private static readonly object CaptureGate = new();
+    private static readonly SemaphoreSlim InputGate = new(1, 1);
     private static readonly object CursorLock = new();
     private static readonly object HeldKeysLock = new();
     private static readonly HashSet<ushort> _heldKeys = new();
@@ -184,34 +185,64 @@ internal static class Program
                 try
                 {
                     string command = cmdElement.GetString()!;
-                    if (command == "uia_targets")
+                    if (IsInlineCommand(command))
                     {
-                        // UIA tree walks can take tens of milliseconds; run them off
-                        // the request loop so 60 FPS capture keeps its cadence.
-                        JsonElement scanId = id.ValueKind == JsonValueKind.Undefined ? id : id.Clone();
-                        JsonElement scanPayload = root.TryGetProperty("payload", out JsonElement scanEl) &&
-                            scanEl.ValueKind == JsonValueKind.Object
-                            ? scanEl.Clone()
-                            : default;
-                        _ = Task.Run(() =>
+                        object result = await HandleAsync(command, root);
+                        WriteOk(ToIdObject(id), result);
+                    }
+                    else if (IsOrderedInputCommand(command))
+                    {
+                        JsonElement cmdId = id.ValueKind == JsonValueKind.Undefined ? id : id.Clone();
+                        JsonElement clonedPayload = root.TryGetProperty("payload", out JsonElement pEl) &&
+                            pEl.ValueKind == JsonValueKind.Object
+                            ? pEl.Clone()
+                            : root.Clone();
+                        _ = Task.Run(async () =>
                         {
+                            await InputGate.WaitAsync().ConfigureAwait(false);
                             try
                             {
-                                WriteOk(ToIdObject(scanId), ScanTargets(scanPayload));
+                                object result = await HandlePayloadAsync(command, clonedPayload).ConfigureAwait(false);
+                                WriteOk(ToIdObject(cmdId), result);
                             }
                             catch (HelperException ex)
                             {
-                                WriteError(ToIdObject(scanId), ex.Code, ex.Message);
+                                WriteError(ToIdObject(cmdId), ex.Code, ex.Message);
                             }
                             catch (Exception ex)
                             {
-                                WriteError(ToIdObject(scanId), "uia_failed", ex.Message);
+                                WriteError(ToIdObject(cmdId), "internal_error", ex.Message);
+                            }
+                            finally
+                            {
+                                InputGate.Release();
                             }
                         });
-                        continue;
                     }
-                    object result = await HandleAsync(command, root);
-                    WriteOk(ToIdObject(id), result);
+                    else
+                    {
+                        JsonElement cmdId = id.ValueKind == JsonValueKind.Undefined ? id : id.Clone();
+                        JsonElement clonedPayload = root.TryGetProperty("payload", out JsonElement pEl) &&
+                            pEl.ValueKind == JsonValueKind.Object
+                            ? pEl.Clone()
+                            : root.Clone();
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                object result = await HandlePayloadAsync(command, clonedPayload).ConfigureAwait(false);
+                                WriteOk(ToIdObject(cmdId), result);
+                            }
+                            catch (HelperException ex)
+                            {
+                                WriteError(ToIdObject(cmdId), ex.Code, ex.Message);
+                            }
+                            catch (Exception ex)
+                            {
+                                WriteError(ToIdObject(cmdId), command == "uia_targets" ? "uia_failed" : "internal_error", ex.Message);
+                            }
+                        });
+                    }
                 }
                 catch (HelperException ex)
                 {
@@ -233,11 +264,30 @@ internal static class Program
         return 0;
     }
 
-    private static async Task<object> HandleAsync(string command, JsonElement root)
+    private static bool IsInlineCommand(string command) =>
+        command is "ping" or "arm" or "status" or "pointer_lock" or "pointer_unlock"
+            or "pointer_state" or "pointer_pressing";
+
+    private static bool IsOrderedInputCommand(string command) =>
+        command is "input" or "pointer_move_px" or "pointer_move_smooth"
+            or "pointer_click_smooth" or "pointer_drag_smooth" or "pointer_stroke_smooth"
+            or "pointer_button" or "pointer_release_all" or "pointer_wheel"
+            or "pointer_wheel_smooth" or "cursor_hide" or "cursor_restore"
+            or "focus_window" or "launch_app" or "open_target" or "window_control"
+            or "clipboard_read" or "clipboard_write" or "uia_invoke"
+            or "uia_set_value" or "uia_action" or "volume_control"
+            or "audio_duck" or "audio_restore";
+
+    private static Task<object> HandleAsync(string command, JsonElement root)
     {
         JsonElement payload = root.TryGetProperty("payload", out JsonElement p) && p.ValueKind == JsonValueKind.Object
             ? p
             : root;
+        return HandlePayloadAsync(command, payload);
+    }
+
+    private static async Task<object> HandlePayloadAsync(string command, JsonElement payload)
+    {
 
         switch (command)
         {

@@ -7665,3 +7665,171 @@ textarea.inp {
   font-size: 11px;
   vertical-align: middle;
 }
+
+/* ---------- v1.1.0 UI polish: quick switcher, telemetry, quick prompts, live model fetch ---------- */
+
+.composer {
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.composer:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-composer), 0 0 0 1px var(--border-strong);
+}
+
+.composer-provider-select {
+  max-width: 210px;
+  min-width: 120px;
+  height: 30px;
+  padding: 0 26px 0 10px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+  text-overflow: ellipsis;
+}
+
+.run-telemetry-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  box-shadow: var(--shadow-sm, 0 2px 8px rgba(0, 0, 0, 0.2));
+}
+
+.run-telemetry-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex: 0 0 auto;
+  animation: skyfall-telemetry-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes skyfall-telemetry-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+
+.run-telemetry-model {
+  font-weight: 600;
+  color: var(--text);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-telemetry-step {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-telemetry-elapsed {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.session-quick-prompts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  max-width: 560px;
+  margin: 14px auto 8px;
+}
+
+.quick-prompt-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  text-align: left;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 130ms ease, background 130ms ease, transform 130ms ease;
+}
+
+.quick-prompt-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  transform: translateY(-1px);
+}
+
+.quick-prompt-card:active {
+  transform: translateY(0);
+}
+
+.quick-prompt-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.quick-prompt-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.3;
+}
+
+.provider-add-model-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.provider-add-fetch-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+}
+
+.provider-add-fetch-row .inp {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.provider-fetch-status {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+@media (max-width: 640px) {
+  .session-quick-prompts {
+    grid-template-columns: 1fr;
+  }
+
+  .composer-provider-select {
+    max-width: 150px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .run-telemetry-dot {
+    animation: none !important;
+  }
+
+  .quick-prompt-card:hover {
+    transform: none;
+  }
+}

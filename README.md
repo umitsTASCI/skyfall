@@ -12,7 +12,7 @@
   <img alt="Platform: Windows 10/11" src="https://img.shields.io/badge/platform-Windows%2010%2F11-4f8cff?style=flat-square&logo=windows11&logoColor=white">
   <img alt="Electron 45" src="https://img.shields.io/badge/Electron-45-47848f?style=flat-square&logo=electron&logoColor=white">
   <img alt="Node 22.13+" src="https://img.shields.io/badge/Node.js-22.13%2B-3c873a?style=flat-square&logo=nodedotjs&logoColor=white">
-  <img alt="Tests: 543 passing" src="https://img.shields.io/badge/tests-543%20passing-brightgreen?style=flat-square">
+  <img alt="Tests: 565 passing" src="https://img.shields.io/badge/tests-565%20passing-brightgreen?style=flat-square">
   <img alt="20 themes" src="https://img.shields.io/badge/themes-20%20%2B%20custom%20designer-a78bfa?style=flat-square">
   <img alt="6 languages" src="https://img.shields.io/badge/UI%20languages-6-fbbf24?style=flat-square">
   <img alt="Zero telemetry" src="https://img.shields.io/badge/telemetry-zero-ef4444?style=flat-square">
@@ -45,7 +45,9 @@
 Most desktop agents are either cloud-only black boxes, locked to one model vendor, or generic scripts with no safety rails. **Skyfall is different:**
 
 - 🖥️ **Actually controls Windows.** Real mouse, keyboard, window management, clipboard, PowerShell, file operations, UI Automation and OCR — not just a chat window with a screenshot tool.
-- 🧠 **Model-agnostic.** OpenAI, Anthropic, Google Gemini, OpenRouter, NVIDIA, Groq, DeepSeek, Ollama, LM Studio or any custom OpenAI-compatible Base URL. Built-in profiles use the OpenCode gateway when you have no Skyfall key configured, then fall back to a direct connection.
+- **18+ providers & universal model engine.** OpenAI, Anthropic, Google Gemini, OpenRouter, NVIDIA, Groq, DeepSeek, Mistral, xAI, Together, Fireworks, Cerebras, SambaNova, HuggingFace, Perplexity, Ollama, LM Studio, Azure OpenAI, or any custom OpenAI/Anthropic-compatible Base URL — with 2-tier tool schema adaptation, NDJSON streaming, live model fetching, and adaptive `max_tokens` recovery.
+- **Fast adaptive perception & non-blocking native helper.** Adaptive capture pacing cuts idle CPU/stdio load while keeping full speed when acting, and the .NET helper runs UIA scans, captures, shell commands, and ordered input off the stdin loop.
+- **Quick provider switcher & live run telemetry.** Switch providers/models and thinking levels directly from the composer, monitor live turn/step/elapsed telemetry, and jump in with empty-state quick-start prompt cards.
 - 🎨 **20 themes and a full custom theme designer.** Every theme restyles typography, corner shapes, shadows, glow, background texture and motion — not just accent colors. You can even use your own background image.
 - 🗣️ **Voice in and out.** Local Whisper transcription, Windows SAPI speech, Gemini Live and OpenAI Realtime backends, push-to-talk, wake-word gating and spoken replies.
 - 🛡️ **Safety gate in front of every action.** Dry-run planning, approval prompts for irreversible steps, a double-Esc kill switch, and an encrypted DPAPI credential vault.

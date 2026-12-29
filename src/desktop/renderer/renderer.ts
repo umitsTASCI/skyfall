@@ -102,7 +102,13 @@ const approvalAction = byId<HTMLDivElement>("approval-action");
 const approveButton = byId<HTMLButtonElement>("approve-button");
 const denyButton = byId<HTMLButtonElement>("deny-button");
 const composerModeNote = byId<HTMLSpanElement>("composer-mode-note");
+const composerProviderSelect = byId<HTMLSelectElement>("composer-provider-select");
 const composerReasoningSelect = byId<HTMLSelectElement>("composer-reasoning-select");
+const runTelemetryStrip = byId<HTMLDivElement>("run-telemetry-strip");
+const runTelemetryModel = byId<HTMLSpanElement>("run-telemetry-model");
+const runTelemetryStep = byId<HTMLSpanElement>("run-telemetry-step");
+const runTelemetryElapsed = byId<HTMLSpanElement>("run-telemetry-elapsed");
+const sessionQuickPrompts = byId<HTMLDivElement>("session-quick-prompts");
 const taskInput = byId<HTMLTextAreaElement>("task-input");
 const runBlockers = byId<HTMLDivElement>("run-blockers");
 const composerError = byId<HTMLDivElement>("composer-error");
@@ -1766,6 +1772,7 @@ function renderComposer(): void {
 
   const activeProv = state.providers.find((provider) => provider.active);
   const lang = activeLang();
+  renderComposerProviderSelect(activeProv?.id ?? "");
   composerReasoningSelect.disabled = !activeProv;
   composerReasoningSelect.title = t(lang, "reasoning.composer_title");
   if (activeProv) {
@@ -2333,6 +2340,79 @@ function handleVoiceEvent(event: VoiceEvent, at: number): void {
   }
 }
 
+let lastComposerProviderSig = "";
+
+function renderComposerProviderSelect(activeId: string): void {
+  if (!state) return;
+  const sig = state.providers
+    .map((p) => `${p.id}|${p.name}|${p.model}|${p.local ? 1 : 0}|${p.blockers.length}|${activeId === p.id ? 1 : 0}`)
+    .join(";");
+  composerProviderSelect.disabled = state.providers.length === 0 || busy;
+  if (sig === lastComposerProviderSig && document.activeElement !== composerProviderSelect) {
+    composerProviderSelect.value = activeId;
+    return;
+  }
+  if (document.activeElement === composerProviderSelect) return;
+  lastComposerProviderSig = sig;
+  composerProviderSelect.replaceChildren();
+  for (const prov of state.providers) {
+    const opt = document.createElement("option");
+    opt.value = prov.id;
+    const statusMark = prov.blockers.length === 0 ? "●" : "○";
+    const modelShort = prov.model ? prov.model.split("/").pop() ?? prov.model : lx("model yok");
+    opt.textContent = `${statusMark} ${prov.name} · ${modelShort}`;
+    opt.title = `${prov.id} · ${prov.model || lx("model yok")}`;
+    composerProviderSelect.append(opt);
+  }
+  if (activeId) composerProviderSelect.value = activeId;
+}
+
+let runStartedAt = 0;
+let runTurnCount = 0;
+let runStepCount = 0;
+let runModelLabel = "";
+let runLastActionLabel = "";
+let runTelemetryTimer: number | null = null;
+
+function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function renderRunTelemetry(): void {
+  runTelemetryStrip.hidden = !busy;
+  if (!busy) return;
+  runTelemetryModel.textContent = runModelLabel;
+  const parts: string[] = [];
+  if (runTurnCount > 0) parts.push(lxT("Tur {{0}}", [runTurnCount]));
+  if (runStepCount > 0) parts.push(lxT("{{0}} adım", [runStepCount]));
+  if (runLastActionLabel) parts.push(runLastActionLabel);
+  runTelemetryStep.textContent = parts.join(" · ");
+  runTelemetryElapsed.textContent = formatElapsed(Date.now() - runStartedAt);
+}
+
+function startRunTelemetry(modelLabel: string): void {
+  runStartedAt = Date.now();
+  runTurnCount = 0;
+  runStepCount = 0;
+  runModelLabel = modelLabel;
+  runLastActionLabel = lx("Başlatılıyor");
+  if (runTelemetryTimer === null) {
+    runTelemetryTimer = window.setInterval(renderRunTelemetry, 1000);
+  }
+  renderRunTelemetry();
+}
+
+function stopRunTelemetry(): void {
+  if (runTelemetryTimer !== null) {
+    window.clearInterval(runTelemetryTimer);
+    runTelemetryTimer = null;
+  }
+  runTelemetryStrip.hidden = true;
+}
+
 function handleAgentEvent(event: AgentEventView): void {
   switch (event.type) {
     case "run_started":
@@ -2341,6 +2421,7 @@ function handleAgentEvent(event: AgentEventView): void {
       lastCommand = event.task;
       paletteActions = [];
       showComposerError(null);
+      startRunTelemetry(`${event.providerId} · ${event.model}`);
       appendActivity(
         "info",
         lxT("Görev başlatıldı · {{0}}", [modeLabel(event.mode)]),
@@ -2385,6 +2466,7 @@ function handleAgentEvent(event: AgentEventView): void {
     }
     case "finished": {
       busy = false;
+      stopRunTelemetry();
       pendingApproval = null;
       approvalPanel.hidden = true;
       const parts = [lxT("{{0}} adım", [event.executed]), lxT("{{0}} tur", [event.turns])];
@@ -2405,13 +2487,22 @@ function handleAgentEvent(event: AgentEventView): void {
       const inner = event.event;
       switch (inner.type) {
         case "turn_started":
+          runTurnCount = inner.turn;
+          runLastActionLabel = lx("Hazırlanıyor");
+          renderRunTelemetry();
           appendActivity("info", lxT("Tur {{0}} başladı.", [inner.turn]), undefined, event.at);
           return;
         case "thought":
+          runTurnCount = Math.max(runTurnCount, inner.turn);
+          runLastActionLabel = lx("Düşünüyor");
+          renderRunTelemetry();
           appendActivity("info", lxT("Düşünüyor · tur {{0}}", [inner.turn]), undefined, event.at);
           return;
         case "action": {
           const record = inner.record;
+          runStepCount += 1;
+          runLastActionLabel = record.action.action;
+          renderRunTelemetry();
           const prefix = currentRunDry ? lx("Planlandı (girdi yok)") : lx("Uygulandı");
           const target = record.target
             ? ` → (${Math.round(record.target.x)}, ${Math.round(record.target.y)})`
@@ -5080,6 +5171,10 @@ function buildProviderTab(panel: HTMLElement): void {
     const flags = h("span", "provider-card-badges");
     if (summary.active) flags.append(badge(lx("ETKİN"), "info"));
     flags.append(badge((summary.local ? lx("YEREL") : lx("BULUT")), summary.local ? "mint" : "amber"));
+    if (summary.vision) flags.append(badge(lx("GÖRÜŞ"), "info"));
+    if (summary.capability?.latencyMs != null && summary.capability.ok) {
+      flags.append(badge(`${Math.round(summary.capability.latencyMs)} ms`, "muted"));
+    }
     if (discovered) {
       flags.append(
         badge(
@@ -5200,6 +5295,78 @@ function buildProviderTab(panel: HTMLElement): void {
   addModelInput.spellcheck = false;
   addModelInput.placeholder = lx("örn. gpt-4.1-mini veya qwen2.5vl:7b");
   addModelInput.setAttribute("aria-label", lx("Sağlayıcı modeli"));
+  const addFetchModelsBtn = h("button", "btn btn-sm", lx("Modelleri çek"));
+  addFetchModelsBtn.type = "button";
+  addFetchModelsBtn.id = "provider-add-fetch-models";
+  const addModelListSelect = h("select", "inp inp-select");
+  addModelListSelect.id = "provider-add-model-list";
+  addModelListSelect.hidden = true;
+  addModelListSelect.setAttribute("aria-label", lx("Alınan modeller"));
+  const addFetchStatus = h("span", "provider-fetch-status");
+  addFetchStatus.hidden = true;
+  const addModelWrap = h("div", "provider-add-fetch-row");
+  addModelWrap.append(addModelInput, addFetchModelsBtn);
+  const addModelStack = h("div", "provider-add-model-stack");
+  addModelStack.append(addModelWrap, addModelListSelect, addFetchStatus);
+  addModelListSelect.addEventListener("change", () => {
+    if (addModelListSelect.value) {
+      addModelInput.value = addModelListSelect.value;
+    }
+  });
+  addFetchModelsBtn.addEventListener("click", () => {
+    const baseUrl = addBaseUrlInput.value.trim();
+    if (!baseUrl) {
+      addFetchStatus.textContent = lx("Önce Base URL girin.");
+      addFetchStatus.hidden = false;
+      return;
+    }
+    addFetchModelsBtn.disabled = true;
+    addFetchStatus.textContent = lx("Modeller alınıyor…");
+    addFetchStatus.hidden = false;
+    const apiKey = addApiKeyInput.value.trim();
+    const apiFormat = addApiFormatSelect.value === "anthropic" ? "anthropic" : "openai";
+    void skyfall
+      .fetchModelsPreview({
+        baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+        apiFormat,
+      })
+      .then((res) => {
+        addFetchModelsBtn.disabled = false;
+        if (!res.ok) {
+          addModelListSelect.hidden = true;
+          addFetchStatus.textContent = res.error ?? lx("Modeller alınamadı.");
+          return;
+        }
+        if (res.models.length === 0) {
+          addModelListSelect.hidden = true;
+          addFetchStatus.textContent = lx("Sunucu model listesi döndürmedi.");
+          return;
+        }
+        addModelListSelect.replaceChildren();
+        for (const m of res.models) {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          const tags: string[] = [];
+          if (m.vision) tags.push("VISION");
+          if (m.free) tags.push("FREE");
+          opt.textContent = tags.length > 0 ? `${m.id} [${tags.join(" · ")}]` : m.id;
+          addModelListSelect.append(opt);
+        }
+        addModelListSelect.hidden = false;
+        if (!addModelInput.value.trim()) {
+          const preferred = res.models.find((m) => m.vision) ?? res.models[0]!;
+          addModelInput.value = preferred.id;
+          addModelListSelect.value = preferred.id;
+        }
+        addFetchStatus.textContent = lxT("{{0}} model bulundu.", [res.models.length]);
+      })
+      .catch((err: unknown) => {
+        addFetchModelsBtn.disabled = false;
+        addModelListSelect.hidden = true;
+        addFetchStatus.textContent = err instanceof Error ? err.message : lx("Modeller alınamadı.");
+      });
+  });
   const addApiKeyInput = h("input", "inp inp-text");
   addApiKeyInput.id = "provider-add-api-key";
   addApiKeyInput.type = "password";
@@ -5280,7 +5447,7 @@ function buildProviderTab(panel: HTMLElement): void {
     addFormRow(
       lx("Model"),
       lx("Sağlayıcının beklediği model kimliği; örn. gpt-4.1-mini veya qwen2.5vl:7b."),
-      addModelInput,
+      addModelStack,
     ),
     addFormRow(
       t(activeLang(), "reasoning.label"),
@@ -9468,6 +9635,47 @@ function wireEvents(): void {
     if (!state || state.config.voice.tts === "off") return;
     const next = state.config.voice.speakReplies !== true;
     void savePatch({ voice: { speakReplies: next } });
+  });
+  composerProviderSelect.addEventListener("change", () => {
+    const nextId = composerProviderSelect.value;
+    if (!nextId || !state) return;
+    const current = state.providers.find((provider) => provider.active);
+    if (current?.id === nextId) return;
+    composerProviderSelect.disabled = true;
+    void skyfall
+      .selectProvider(nextId)
+      .then((result) => {
+        if (result.ok) {
+          applyState(result.state);
+        } else {
+          appendActivity("danger", lx("Sağlayıcı değiştirilemedi."), result.errors.join(" · "));
+          renderComposer();
+        }
+      })
+      .catch((error: unknown) => {
+        appendActivity(
+          "danger",
+          lx("Sağlayıcı değiştirilemedi."),
+          error instanceof Error ? error.message : String(error),
+        );
+        renderComposer();
+      });
+  });
+  sessionQuickPrompts.addEventListener("click", (event) => {
+    const card = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-quick-prompt-key]");
+    if (!card) return;
+    const key = card.dataset.quickPromptKey;
+    const promptMap: Record<string, string> = {
+      "quick.screen": lx("Şu an ekranımda açık olanları özetle."),
+      "quick.system": lx("Sistem durumunu kontrol et: CPU, bellek ve açık pencereler."),
+      "quick.files": lx("Masaüstündeki dosyaları listele ve düzenli bir özet ver."),
+      "quick.note": lx("hatırla: "),
+    };
+    const prompt = key ? promptMap[key] : undefined;
+    if (!prompt) return;
+    taskInput.value = prompt;
+    taskInput.focus();
+    taskInput.setSelectionRange(prompt.length, prompt.length);
   });
   composerReasoningSelect.addEventListener("change", () => {
     const activeProv = state?.providers.find((provider) => provider.active);

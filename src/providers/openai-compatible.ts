@@ -1,6 +1,7 @@
 import {
   candidateOpenAIChatUrls,
   describeNetworkError,
+  isAzureOpenAIUrl,
   openAIChatCompletionsUrl,
   openAIModelsUrl,
 } from "./http.ts";
@@ -304,6 +305,12 @@ const EXTRA_HISTORY_FIELD_RE =
 const MAX_TOKENS_PARAM_RE =
   /(max_tokens|max_completion_tokens).*(not supported|unsupported|use ['"`]?max_completion_tokens|invalid|unknown)/i;
 
+const MAX_TOKENS_TOO_LARGE_RE =
+  /(max_tokens|max_completion_tokens|max_output_tokens).*(exceed|too large|too high|at most|maximum|must be <=|less than or equal|out of range|context length)/i;
+
+const TOOL_SCHEMA_RE =
+  /(minItems|maxItems|minimum|maximum|exclusiveMinimum|exclusiveMaximum|minLength|maxLength|pattern|schema|parameters?.*invalid|invalid.*schema|function\.parameters)/i;
+
 const TEMPERATURE_UNSUPPORTED_RE =
   /temperature.*(not supported|unsupported|does not support|only the default|must be 1|invalid)/i;
 
@@ -548,14 +555,40 @@ function serializeMessages(
   return out;
 }
 
-function serializeTools(tools: readonly ProviderToolSpec[] | undefined): Array<Record<string, unknown>> | undefined {
+const STRICT_SCHEMA_KEYWORDS = new Set([
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "minItems",
+  "maxItems",
+  "minLength",
+  "maxLength",
+  "pattern",
+]);
+
+function stripSchemaConstraints(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => stripSchemaConstraints(item));
+  if (typeof value !== "object" || value === null) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (STRICT_SCHEMA_KEYWORDS.has(key)) continue;
+    out[key] = stripSchemaConstraints(entry);
+  }
+  return out;
+}
+
+function serializeTools(
+  tools: readonly ProviderToolSpec[] | undefined,
+  simplified = false,
+): Array<Record<string, unknown>> | undefined {
   if (!tools || tools.length === 0) return undefined;
   return tools.map((tool) => ({
     type: "function",
     function: {
       name: tool.name,
       description: tool.description,
-      parameters: tool.parameters,
+      parameters: simplified ? stripSchemaConstraints(tool.parameters) : tool.parameters,
     },
   }));
 }
@@ -629,6 +662,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   readonly supportsVision: boolean;
   private readonly options: OpenAICompatibleOptions;
   private toolsUnsupported = false;
+  private simplifiedTools: boolean;
+  private effectiveMaxTokens: number | undefined;
   private useMaxCompletionTokens: boolean;
   private omitTemperature: boolean;
   private omitToolChoice = false;
@@ -666,6 +701,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     this.includeAssistantReasoning =
       isDeepSeekUrl(options.baseUrl) || isOpenRouterUrl(options.baseUrl);
     this.includeToolExtraContent = isGeminiOpenAIUrl(options.baseUrl);
+    this.simplifiedTools = isGeminiOpenAIUrl(options.baseUrl);
+    this.effectiveMaxTokens = options.maxTokens;
   }
 
   private get effectiveVision(): boolean {
@@ -904,12 +941,24 @@ export class OpenAICompatibleProvider implements PlannerProvider {
             this.omitToolChoice = true;
             continue;
           }
+          if (!this.simplifiedTools && TOOL_SCHEMA_RE.test(error.message)) {
+            this.simplifiedTools = true;
+            continue;
+          }
           if (TOOLS_UNSUPPORTED_RE.test(error.message)) {
             this.toolsUnsupported = true;
             continue;
           }
         }
         if (status === 400 || status === 422) {
+          if (
+            this.effectiveMaxTokens !== undefined &&
+            this.effectiveMaxTokens > 512 &&
+            MAX_TOKENS_TOO_LARGE_RE.test(error.message)
+          ) {
+            this.effectiveMaxTokens = Math.max(512, Math.floor(this.effectiveMaxTokens / 2));
+            continue;
+          }
           if (this.adaptReasoningParamError(error)) continue;
           if (
             this.includeAssistantReasoning &&
@@ -964,7 +1013,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     withTools: boolean,
     injectTextFallback: boolean,
   ): Promise<ProviderTurnResult> {
-    const { baseUrl, model, apiKey, temperature, maxTokens, headers, timeoutMs } = this.options;
+    const { baseUrl, model, apiKey, temperature, headers, timeoutMs } = this.options;
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const url = this.activeChatUrl();
     const messages = serializeMessages(
@@ -976,7 +1025,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       this.includeAssistantReasoning,
       this.includeToolExtraContent,
     );
-    const tools = withTools ? serializeTools(request.tools) : undefined;
+    const tools = withTools ? serializeTools(request.tools, this.simplifiedTools) : undefined;
     const body: Record<string, unknown> = {
       model,
       stream: !this.disableStream,
@@ -984,8 +1033,9 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       ...(tools ? (this.omitToolChoice ? { tools } : { tools, tool_choice: "auto" }) : {}),
     };
     if (temperature !== undefined && !this.omitTemperature) body.temperature = temperature;
-    if (maxTokens !== undefined) {
-      body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
+    if (this.effectiveMaxTokens !== undefined) {
+      body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] =
+        this.effectiveMaxTokens;
     }
     this.applyReasoningParams(body, baseUrl);
 
@@ -1023,10 +1073,13 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     try {
       const requestHeaders: Record<string, string> = {
         "content-type": "application/json",
-        accept: "text/event-stream",
+        accept: this.disableStream ? "application/json" : "text/event-stream",
         ...defaultHeadersFor(baseUrl, headers),
       };
-      if (apiKey) requestHeaders.authorization = `Bearer ${apiKey}`;
+      if (apiKey) {
+        requestHeaders.authorization = `Bearer ${apiKey}`;
+        if (isAzureOpenAIUrl(baseUrl)) requestHeaders["api-key"] = apiKey;
+      }
 
       let response: Response;
       watchdog.armIdle();
@@ -1147,14 +1200,21 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         let sawOutput = false;
 
         const consumeLine = (rawLine: string): boolean => {
-          const line = rawLine.replace(/\r$/, "");
-          if (!line.startsWith("data:")) return false;
-          sawDataLine = true;
-          const data = line.slice(5).trim();
-          if (!data) return false;
-          if (data === "[DONE]") {
-            doneSeen = true;
-            return true;
+          const line = rawLine.replace(/\r$/, "").trim();
+          if (!line) return false;
+          let data: string;
+          if (line.startsWith("data:")) {
+            sawDataLine = true;
+            data = line.slice(5).trim();
+            if (!data) return false;
+            if (data === "[DONE]") {
+              doneSeen = true;
+              return true;
+            }
+          } else if (line.startsWith("{")) {
+            data = line;
+          } else {
+            return false;
           }
           let payload: unknown;
           try {
@@ -1162,19 +1222,28 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           } catch {
             return false;
           }
+          if (!line.startsWith("data:")) sawDataLine = true;
           const errorText = extractError(payload);
           if (errorText !== null) {
             throw new ProviderError(redactKey(`Provider error: ${errorText}`, apiKey));
           }
-          const choices = (payload as StreamPayload).choices;
+          const payloadObj = payload as StreamPayload & {
+            message?: StreamDelta;
+            done?: unknown;
+            done_reason?: unknown;
+          };
+          const choices = payloadObj.choices;
           const first = Array.isArray(choices) ? choices[0] : undefined;
-          if (!first) return false;
-          if (typeof first.finish_reason === "string" && first.finish_reason) {
-            finishReason = first.finish_reason;
+          const delta = first ? (first.delta ?? first.message) : payloadObj.message;
+          if (first) {
+            if (typeof first.finish_reason === "string" && first.finish_reason) {
+              finishReason = first.finish_reason;
+            }
+          } else if (typeof payloadObj.done_reason === "string" && payloadObj.done_reason) {
+            finishReason = payloadObj.done_reason;
           }
-          const delta = first.delta ?? first.message;
           if (delta) {
-            const chunk = contentText(delta.content ?? first.text);
+            const chunk = contentText(delta.content ?? first?.text);
             if (chunk) {
               text += chunk;
               sawOutput = true;
@@ -1196,6 +1265,10 @@ export class OpenAICompatibleProvider implements PlannerProvider {
               sawOutput = true;
               watchdog.clearReasoning();
             }
+          }
+          if (!first && payloadObj.done === true) {
+            doneSeen = true;
+            return true;
           }
           return false;
         };
@@ -1332,6 +1405,14 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           continue;
         }
         if (error.status === 400 || error.status === 422) {
+          if (
+            this.effectiveMaxTokens !== undefined &&
+            this.effectiveMaxTokens > 512 &&
+            MAX_TOKENS_TOO_LARGE_RE.test(error.message)
+          ) {
+            this.effectiveMaxTokens = Math.max(512, Math.floor(this.effectiveMaxTokens / 2));
+            continue;
+          }
           if (this.adaptReasoningParamError(error)) continue;
           if (!this.useMaxCompletionTokens && MAX_TOKENS_PARAM_RE.test(error.message)) {
             this.useMaxCompletionTokens = true;
@@ -1360,7 +1441,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   }
 
   private async *executeStream(prompt: ProviderPrompt): AsyncIterable<string> {
-    const { baseUrl, model, apiKey, temperature, maxTokens, headers, timeoutMs } = this.options;
+    const { baseUrl, model, apiKey, temperature, headers, timeoutMs } = this.options;
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const url = this.activeChatUrl();
     const messages = this.mergeSystemIntoUser
@@ -1380,8 +1461,9 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       messages,
     };
     if (temperature !== undefined && !this.omitTemperature) body.temperature = temperature;
-    if (maxTokens !== undefined) {
-      body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = maxTokens;
+    if (this.effectiveMaxTokens !== undefined) {
+      body[this.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] =
+        this.effectiveMaxTokens;
     }
     this.applyReasoningParams(body, baseUrl);
 
@@ -1419,10 +1501,13 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     try {
       const requestHeaders: Record<string, string> = {
         "content-type": "application/json",
-        accept: "text/event-stream",
+        accept: this.disableStream ? "application/json" : "text/event-stream",
         ...defaultHeadersFor(baseUrl, headers),
       };
-      if (apiKey) requestHeaders.authorization = `Bearer ${apiKey}`;
+      if (apiKey) {
+        requestHeaders.authorization = `Bearer ${apiKey}`;
+        if (isAzureOpenAIUrl(baseUrl)) requestHeaders["api-key"] = apiKey;
+      }
 
       let response: Response;
       watchdog.armIdle();
@@ -1543,15 +1628,30 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         const parseLine = (
           rawLine: string,
         ): { text?: string; reasoning?: string; done?: boolean; error?: string } => {
-          const line = rawLine.replace(/\r$/, "");
-          if (!line.startsWith("data:")) return {};
-          const data = line.slice(5).trim();
-          if (!data) return {};
-          if (data === "[DONE]") return { done: true };
+          const line = rawLine.replace(/\r$/, "").trim();
+          if (!line) return {};
+          let data: string;
+          if (line.startsWith("data:")) {
+            data = line.slice(5).trim();
+            if (!data) return {};
+            if (data === "[DONE]") return { done: true };
+          } else if (line.startsWith("{")) {
+            data = line;
+          } else {
+            return {};
+          }
           try {
             const payload: unknown = JSON.parse(data);
             const errorText = extractError(payload);
             if (errorText !== null) return { error: errorText };
+            const obj = payload as StreamPayload & { message?: StreamDelta; done?: unknown };
+            if (!Array.isArray(obj.choices) && obj.message) {
+              return {
+                text: contentText(obj.message.content),
+                reasoning: contentText(obj.message.reasoning_content ?? obj.message.reasoning),
+                ...(obj.done === true ? { done: true } : {}),
+              };
+            }
             return { text: extractText(payload), reasoning: extractReasoningText(payload) };
           } catch {
             return {};
@@ -1594,7 +1694,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           while (newline >= 0) {
             const line = buffer.slice(0, newline);
             buffer = buffer.slice(newline + 1);
-            if (line.startsWith("data:")) sawDataLine = true;
+            const trimmedLine = line.trim();
+            if (trimmedLine.startsWith("data:") || trimmedLine.startsWith("{")) sawDataLine = true;
             const parsed = parseLine(line);
             const ended = handleParsed(parsed);
             if (parsed.text) yield parsed.text;
@@ -1611,7 +1712,8 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         rawBody += tail;
         buffer += tail;
         if (buffer.trim()) {
-          if (buffer.startsWith("data:")) sawDataLine = true;
+          const trimmedTail = buffer.trim();
+          if (trimmedTail.startsWith("data:") || trimmedTail.startsWith("{")) sawDataLine = true;
           const parsed = parseLine(buffer);
           handleParsed(parsed);
           if (parsed.text) yield parsed.text;

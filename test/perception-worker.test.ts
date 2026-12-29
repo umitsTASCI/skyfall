@@ -868,3 +868,40 @@ test("perception: local OCR text and lines join the world without blocking the c
     worker.stop();
   }
 });
+
+test("perception: idleFps slows polling and setActivityMode('active') wakes immediately", async () => {
+  const times: number[] = [];
+  const source: PerceptionSource = {
+    async capture(options = {}) {
+      times.push(performance.now());
+      return virtualFrame(options.scale ?? 0.05, 0);
+    },
+  };
+  const worker = new PerceptionWorker(
+    source,
+    perceptionOptionsFromConfig(createDefaultConfig(), {
+      targetFps: 50,
+      idleFps: 4,
+      busyFps: 10,
+      previewLongSide: 96,
+      updateIntervalMs: 0,
+      somEnabled: false,
+      ocrEnabled: false,
+    }),
+  );
+  try {
+    worker.start();
+    await waitFor(() => times.length >= 3, 2000);
+    const idleGap = times[2]! - times[1]!;
+    assert.ok(idleGap >= 150, `expected slow idle cadence, got ${idleGap.toFixed(1)}ms`);
+
+    const countBeforeActive = times.length;
+    const wokeAt = performance.now();
+    worker.setActivityMode("active");
+    await waitFor(() => times.length >= countBeforeActive + 3, 1000);
+    const activeElapsed = performance.now() - wokeAt;
+    assert.ok(activeElapsed < 300, `expected fast active wake, took ${activeElapsed.toFixed(1)}ms`);
+  } finally {
+    worker.stop();
+  }
+});

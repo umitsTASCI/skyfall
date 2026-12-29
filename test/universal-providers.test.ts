@@ -349,3 +349,170 @@ test("AgentHost: addProvider supports apiFormat anthropic, auto-allows edited ba
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("OpenAICompatibleProvider retries with stripped tool schema before dropping tools", async () => {
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const provider = new OpenAICompatibleProvider({
+    id: "strict-openai",
+    baseUrl: "https://api.strict-example.test/v1",
+    model: "strict-model",
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      seenBodies.push(body);
+      if (seenBodies.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "Invalid schema: minItems is not supported" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                content: "",
+                tool_calls: [
+                  {
+                    id: "call_1",
+                    type: "function",
+                    function: { name: "desktop_action", arguments: '{"action":"wait","ms":50}' },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const result = await provider.turn({
+    messages: [{ role: "user", content: "wait briefly" }],
+    tools: [DESKTOP_TOOL_SPEC],
+  });
+  assert.equal(seenBodies.length, 2);
+  assert.equal(result.toolCalls.length, 1);
+  assert.equal(result.toolCalls[0]?.name, "desktop_action");
+  const retryTools = JSON.stringify(seenBodies[1]?.tools ?? []);
+  assert.equal(retryTools.includes('"minItems"'), false);
+  assert.equal(retryTools.includes('"maxItems"'), false);
+  assert.equal(retryTools.includes('"minimum"'), false);
+  assert.equal(retryTools.includes('"maximum"'), false);
+});
+
+test("OpenAICompatibleProvider halves max_tokens on HTTP 400 too-large error", async () => {
+  const seenMaxTokens: number[] = [];
+  const provider = new OpenAICompatibleProvider({
+    id: "capped",
+    baseUrl: "https://api.capped-example.test/v1",
+    model: "small-ctx",
+    maxTokens: 4096,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { max_tokens?: number };
+      seenMaxTokens.push(body.max_tokens ?? 0);
+      if (seenMaxTokens.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "max_tokens exceeds maximum allowed (2048)" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const result = await provider.turn({
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(result.text, "ok");
+  assert.deepEqual(seenMaxTokens, [4096, 2048]);
+});
+
+test("OpenAICompatibleProvider preserves Azure query params and sends api-key header", async () => {
+  let seenUrl = "";
+  let seenApiKey = "";
+  let seenAuth = "";
+  const provider = new OpenAICompatibleProvider({
+    id: "azure",
+    baseUrl: "https://myres.openai.azure.com/openai/deployments/gpt4o?api-version=2024-06-01",
+    model: "gpt4o",
+    apiKey: "azure-secret",
+    fetchImpl: async (url, init) => {
+      seenUrl = String(url);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenApiKey = headers["api-key"] ?? "";
+      seenAuth = headers.authorization ?? "";
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "azure-ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const result = await provider.turn({ messages: [{ role: "user", content: "ping" }] });
+  assert.equal(result.text, "azure-ok");
+  assert.equal(
+    seenUrl,
+    "https://myres.openai.azure.com/openai/deployments/gpt4o/chat/completions?api-version=2024-06-01",
+  );
+  assert.equal(seenApiKey, "azure-secret");
+  assert.equal(seenAuth, "Bearer azure-secret");
+});
+
+test("OpenAICompatibleProvider parses NDJSON streaming chunks without data: prefix", async () => {
+  const provider = new OpenAICompatibleProvider({
+    id: "ollama-ndjson",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    model: "qwen2.5vl:7b",
+    fetchImpl: async () => {
+      const ndjson =
+        '{"message":{"content":"Hel"},"done":false}\n' +
+        '{"message":{"content":"lo!"},"done":true}\n';
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(ndjson));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/x-ndjson" },
+      });
+    },
+  });
+  const deltas: string[] = [];
+  const result = await provider.turn({
+    messages: [{ role: "user", content: "say hello" }],
+    onTextDelta: (d) => deltas.push(d),
+  });
+  assert.equal(result.text, "Hello!");
+  assert.deepEqual(deltas, ["Hel", "lo!"]);
+});
+
+test("OpenAICompatibleProvider sends accept: application/json when stream is disabled", async () => {
+  const seenAccepts: string[] = [];
+  const provider = new OpenAICompatibleProvider({
+    id: "nostream",
+    baseUrl: "https://api.nostream.test/v1",
+    model: "m1",
+    fetchImpl: async (_url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenAccepts.push(headers.accept ?? "");
+      if (seenAccepts.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "stream must be false for this model" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const result = await provider.turn({ messages: [{ role: "user", content: "hi" }] });
+  assert.equal(result.text, "ok");
+  assert.equal(seenAccepts[0], "text/event-stream");
+  assert.equal(seenAccepts[1], "application/json");
+});

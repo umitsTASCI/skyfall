@@ -3,6 +3,7 @@ import {
   candidateOpenAIModelsUrls,
   describeNetworkError,
   isAnthropicCompatible,
+  isAzureOpenAIUrl,
 } from "./http.ts";
 import { anthropicModelsUrl } from "./anthropic.ts";
 
@@ -146,7 +147,10 @@ function isAnthropicEndpoint(providerId: string, profile: ProviderProfile): bool
 
 function modelHeadersFor(baseUrl: string, apiKey: string | undefined): Record<string, string> {
   const headers: Record<string, string> = {};
-  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  if (apiKey) {
+    headers.authorization = `Bearer ${apiKey}`;
+    if (isAzureOpenAIUrl(baseUrl)) headers["api-key"] = apiKey;
+  }
   try {
     const host = new URL(baseUrl).hostname.toLowerCase();
     if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) {

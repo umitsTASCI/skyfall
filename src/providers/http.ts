@@ -26,16 +26,57 @@ export function hasVersionOrEndpointPath(baseUrl: string): boolean {
   return path.length > 0 && path !== "/";
 }
 
-export function openAIChatCompletionsUrl(baseUrl: string): string {
+function appendPathPreservingQuery(
+  baseUrl: string,
+  suffix: string,
+  stripSuffix?: RegExp,
+): string {
   const trimmed = normalizeBaseUrl(baseUrl);
-  if (/\/chat\/completions$/i.test(trimmed)) return trimmed;
-  return `${trimmed}/chat/completions`;
+  if (!trimmed) return suffix;
+  const parsed = parseUrlSafe(trimmed);
+  if (!parsed) {
+    const clean = stripSuffix ? trimmed.replace(stripSuffix, "") : trimmed;
+    if (clean.toLowerCase().endsWith(suffix.toLowerCase())) return clean;
+    return `${clean}${suffix}`;
+  }
+  let path = parsed.pathname.replace(/\/+$/, "");
+  if (stripSuffix) path = path.replace(stripSuffix, "").replace(/\/+$/, "");
+  if (!path.toLowerCase().endsWith(suffix.toLowerCase())) {
+    path = `${path}${suffix}`;
+  }
+  parsed.pathname = path;
+  return parsed.toString();
+}
+
+export function isAzureOpenAIUrl(baseUrl: string): boolean {
+  const parsed = parseUrlSafe(baseUrl);
+  if (!parsed) return false;
+  const host = parsed.hostname.toLowerCase();
+  return (
+    host.endsWith(".openai.azure.com") ||
+    host.endsWith(".cognitiveservices.azure.com") ||
+    parsed.searchParams.has("api-version")
+  );
+}
+
+export function openAIChatCompletionsUrl(baseUrl: string): string {
+  const parsed = parseUrlSafe(baseUrl);
+  if (parsed) {
+    const path = parsed.pathname.replace(/\/+$/, "");
+    if (/\/(?:chat\/completions|responses|messages)$/i.test(path)) {
+      parsed.pathname = path;
+      return parsed.toString();
+    }
+  }
+  return appendPathPreservingQuery(baseUrl, "/chat/completions");
 }
 
 export function openAIModelsUrl(baseUrl: string): string {
-  const trimmed = normalizeBaseUrl(baseUrl);
-  const root = trimmed.replace(/\/chat\/completions$/i, "");
-  return `${root}/models`;
+  return appendPathPreservingQuery(
+    baseUrl,
+    "/models",
+    /\/(?:chat\/completions|responses|messages)$/i,
+  );
 }
 
 // Returns candidate chat-completions URLs. When the user pastes a bare origin
@@ -46,7 +87,9 @@ export function candidateOpenAIChatUrls(baseUrl: string): string[] {
   const out = [primary];
   const parsed = parseUrlSafe(baseUrl);
   if (parsed && !hasVersionOrEndpointPath(baseUrl)) {
-    const fallback = `${parsed.origin}/v1/chat/completions`;
+    const fallbackUrl = new URL(parsed.toString());
+    fallbackUrl.pathname = "/v1/chat/completions";
+    const fallback = fallbackUrl.toString();
     if (fallback !== primary) out.push(fallback);
   }
   return out;
@@ -59,7 +102,9 @@ export function candidateOpenAIModelsUrls(baseUrl: string): string[] {
   const out = [primary];
   const parsed = parseUrlSafe(baseUrl);
   if (parsed && !hasVersionOrEndpointPath(baseUrl)) {
-    const fallback = `${parsed.origin}/v1/models`;
+    const fallbackUrl = new URL(parsed.toString());
+    fallbackUrl.pathname = "/v1/models";
+    const fallback = fallbackUrl.toString();
     if (fallback !== primary) out.push(fallback);
   }
   return out;

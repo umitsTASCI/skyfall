@@ -44,6 +44,8 @@ export interface PerceptionOptions {
   staleScanMs: number;
   updateIntervalMs: number;
   retryDelayMs: number;
+  idleFps?: number;
+  busyFps?: number;
   now: () => number;
 }
 
@@ -294,6 +296,7 @@ export class PerceptionWorker {
   private readonly stopWaiters = new Set<() => void>();
 
   private running = false;
+  private activityMode: "idle" | "busy" | "active" = "active";
   private runId = 0;
   private timer: NodeJS.Timeout | null = null;
   private nextFrameAt = 0;
@@ -334,7 +337,31 @@ export class PerceptionWorker {
   constructor(source: PerceptionSource, options: PerceptionOptions) {
     this.source = source;
     this.options = options;
+    this.activityMode = options.idleFps !== undefined ? "idle" : "active";
     this.ring = new FrameRingBuffer(Math.max(1, Math.round(options.ringBufferFrames)));
+  }
+
+  setActivityMode(mode: "idle" | "busy" | "active"): void {
+    if (this.activityMode === mode) return;
+    const prevFps = this.effectiveTargetFps();
+    this.activityMode = mode;
+    const nextFps = this.effectiveTargetFps();
+    if (this.running && nextFps > prevFps && this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+      this.nextFrameAt = this.options.now();
+      this.scheduleNext(this.runId, 0);
+    }
+  }
+
+  private effectiveTargetFps(): number {
+    if (this.activityMode === "idle" && this.options.idleFps !== undefined) {
+      return clamp(this.options.idleFps, 0.5, this.options.targetFps);
+    }
+    if (this.activityMode === "busy" && this.options.busyFps !== undefined) {
+      return clamp(this.options.busyFps, 1, this.options.targetFps);
+    }
+    return this.options.targetFps;
   }
 
   onUpdate(listener: (stats: PerceptionStats) => void): () => void {
@@ -654,7 +681,7 @@ export class PerceptionWorker {
   }
 
   private pace(runId: number): void {
-    const interval = 1000 / this.options.targetFps;
+    const interval = 1000 / this.effectiveTargetFps();
     const now = this.options.now();
     this.nextFrameAt += interval;
     // Fell far behind: skip missed slots instead of bursting captures.

@@ -373,6 +373,7 @@ function render(): void {
 
   providerLabel.textContent = (active ? `${active.name} · ${active.model}` : lx("Sağlayıcı yok"));
   providerLabel.title = active ? `${active.id} / ${active.model}` : "";
+  providerLabel.classList.add("panel-provider-btn");
   const mode = state.config.agent.mode;
   modeLabel.textContent = panelModeLabel(mode);
   modeLabel.dataset.mode = mode;
@@ -604,8 +605,14 @@ function tickApproval(): void {
 /* ---------- State + events ---------- */
 
 let appliedPanelLang: AppLanguage | null = null;
+let pendingPanelState: HostState | null = null;
+let panelRenderRaf: number | null = null;
 
-function applyState(next: HostState): void {
+function flushPanelState(): void {
+  panelRenderRaf = null;
+  const next = pendingPanelState;
+  if (!next) return;
+  pendingPanelState = null;
   state = next;
   busy = next.agent.running;
   liveCaption = next.voice.live.active ? (next.voice.live.partial ?? "") : "";
@@ -627,6 +634,17 @@ function applyState(next: HostState): void {
     killBox.hidden = false;
   }
   render();
+}
+
+function applyState(next: HostState): void {
+  pendingPanelState = next;
+  if (state === null) {
+    flushPanelState();
+    return;
+  }
+  if (panelRenderRaf === null) {
+    panelRenderRaf = window.requestAnimationFrame(flushPanelState);
+  }
 }
 
 function showKill(ts: number): void {
@@ -980,6 +998,7 @@ function wireEvents(): void {
     if (target) commitPanelMode(target);
   });
   moreButton.addEventListener("click", () => setSheetOpen(!sheetOpen));
+  providerLabel.addEventListener("click", () => openMain("provider"));
   menuProvider.addEventListener("click", () => openMain("provider"));
   menuVoice.addEventListener("click", () => openMain("voice"));
   menuAuthority.addEventListener("click", () => openMain("authority"));

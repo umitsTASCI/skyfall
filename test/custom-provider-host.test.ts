@@ -639,3 +639,39 @@ test("custom provider: frame consent is explicit and cloud sharing needs both co
     vault.entries.clear();
   }
 });
+
+test("fetchModelsPreview lists models from a loopback draft endpoint without persisting keys", async () => {
+  const configPath = testConfigPath();
+  const vault = new MemoryVault();
+  const host = new AgentHost({
+    configPath,
+    vault,
+    helper: null,
+    capabilityFetchImpl: async (url) => {
+      assert.equal(String(url), "http://127.0.0.1:1234/v1/models");
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: "qwen2.5-vl-7b", name: "Qwen VL", vision: true },
+            { id: "llama-3.2-3b", name: "Llama 3.2" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  try {
+    const res = await host.fetchModelsPreview({
+      baseUrl: "http://127.0.0.1:1234/v1",
+      apiKey: "draft-secret-never-saved",
+      apiFormat: "openai",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.count, 2);
+    assert.equal(res.models[0]?.id, "qwen2.5-vl-7b");
+    assert.equal(res.models[0]?.vision, true);
+    assert.equal(vault.entries.size, 0);
+  } finally {
+    host.dispose();
+  }
+});

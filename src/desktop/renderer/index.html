@@ -200,6 +200,24 @@
                     Skyfall runs locally on this PC; it sees your screen, clicks and types for you.
                     Write a task and every step passes the local safety gate.
                   </p>
+                  <div id="session-quick-prompts" class="session-quick-prompts" role="group" aria-label="Quick prompts">
+                    <button type="button" class="quick-prompt-card" data-quick-prompt-key="quick.screen">
+                      <span class="quick-prompt-title" data-i18n="quick.screen_title">Inspect screen</span>
+                      <span class="quick-prompt-desc" data-i18n="quick.screen_desc">Summarize what is open right now</span>
+                    </button>
+                    <button type="button" class="quick-prompt-card" data-quick-prompt-key="quick.system">
+                      <span class="quick-prompt-title" data-i18n="quick.system_title">System check</span>
+                      <span class="quick-prompt-desc" data-i18n="quick.system_desc">Check CPU, RAM, and running apps</span>
+                    </button>
+                    <button type="button" class="quick-prompt-card" data-quick-prompt-key="quick.files">
+                      <span class="quick-prompt-title" data-i18n="quick.files_title">Desktop review</span>
+                      <span class="quick-prompt-desc" data-i18n="quick.files_desc">List files on Desktop and suggest cleanup</span>
+                    </button>
+                    <button type="button" class="quick-prompt-card" data-quick-prompt-key="quick.note">
+                      <span class="quick-prompt-title" data-i18n="quick.note_title">Save a memory</span>
+                      <span class="quick-prompt-desc" data-i18n="quick.note_desc">Store a preference locally</span>
+                    </button>
+                  </div>
                   <div class="session-empty-tips">
                     <span class="session-empty-hint"><code>remember: …</code> save fact</span>
                     <span class="session-empty-hint"><code>forget: …</code> remove fact</span>
@@ -212,6 +230,13 @@
             </section>
 
             <div class="composer-dock">
+              <div id="run-telemetry-strip" class="run-telemetry-strip" hidden aria-live="polite">
+                <span class="run-telemetry-dot" aria-hidden="true"></span>
+                <span id="run-telemetry-model" class="run-telemetry-model"></span>
+                <span id="run-telemetry-step" class="run-telemetry-step"></span>
+                <span class="spacer"></span>
+                <span id="run-telemetry-elapsed" class="run-telemetry-elapsed mono">00:00</span>
+              </div>
               <div class="composer">
                 <textarea
                   id="task-input"
@@ -244,6 +269,7 @@
                     <span class="composer-hint" data-i18n="composer.hint">Ctrl+Enter run · Ctrl+Shift+Space voice · Esc×2 stop</span>
                   </div>
                   <div class="composer-actions">
+                    <select id="composer-provider-select" class="inp inp-select composer-provider-select" aria-label="Active provider and model" title="Switch active provider and model" data-i18n-title="composer.provider_title"></select>
                     <select id="composer-reasoning-select" class="inp inp-select composer-reasoning-select" aria-label="Thinking level" title="Thinking level" data-i18n-title="reasoning.composer_title"></select>
                     <button id="mic-button" class="btn btn-ghost" type="button" aria-pressed="false" title="Voice command" data-i18n="composer.voice_cmd" data-i18n-title="composer.voice_cmd">Voice command</button>
                     <button id="run-button" class="btn btn-primary" type="button" data-i18n="composer.run">Run</button>

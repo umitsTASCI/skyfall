@@ -15,6 +15,8 @@ import type {
   ConfigFileImportResult,
   ConfigUpdateResult,
   SessionExportResult,
+  FetchModelsPreviewInput,
+  FetchModelsPreviewResponse,
   FetchModelsResponse,
   HostState,
   IntegrationTokenResult,
@@ -59,6 +61,8 @@ const api: SkyfallBridge = {
     invoke("skyfall:select-model", providerId, modelId) as Promise<ConfigUpdateResult>,
   fetchProviderModels: (providerId: string) =>
     invoke("skyfall:fetch-provider-models", providerId) as Promise<FetchModelsResponse>,
+  fetchModelsPreview: (input: FetchModelsPreviewInput) =>
+    invoke("skyfall:fetch-models-preview", input) as Promise<FetchModelsPreviewResponse>,
   refreshCatalog: () =>
     invoke("skyfall:refresh-catalog") as Promise<CatalogRefreshResult>,
   getIntegrationToken: () =>

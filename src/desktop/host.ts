@@ -169,6 +169,7 @@ import type {
   CalibrationProbeResponse,
   CatalogRefreshResult,
   ConfigUpdateResult,
+  FetchModelsPreviewResponse,
   FetchModelsResponse,
   GeminiVoiceSummary,
   HelperSummary,
@@ -680,6 +681,7 @@ export class AgentHost {
   private readonly appVersion: string;
   private readonly now: () => number;
   private readonly perceptionOverrides: PerceptionOverrides;
+  private readonly useAdaptivePerception: boolean;
   private readonly providerFetchImpl: typeof fetch | undefined;
   private readonly capabilityFetchImpl: typeof fetch | undefined;
   private readonly capabilityTimeoutMs: number | undefined;
@@ -840,6 +842,7 @@ export class AgentHost {
     this.emitFn = options.emit ?? (() => {});
     this.cursorOverlaySink = options.cursorOverlay;
     this.perceptionOverrides = options.perceptionOptions ?? {};
+    this.useAdaptivePerception = options.perceptionOptions === undefined;
     this.providerFetchImpl = options.providerFetchImpl;
     this.capabilityFetchImpl = options.capabilityFetchImpl ?? options.providerFetchImpl;
     this.capabilityTimeoutMs = options.capabilityTimeoutMs;
@@ -1972,6 +1975,74 @@ export class AgentHost {
     return null;
   }
 
+  async fetchModelsPreview(input: unknown): Promise<FetchModelsPreviewResponse> {
+    if (!input || typeof input !== "object") {
+      return { ok: false, count: 0, models: [], error: "Invalid request payload." };
+    }
+    const raw = input as { baseUrl?: unknown; apiKey?: unknown; apiFormat?: unknown };
+    const baseUrl = typeof raw.baseUrl === "string" ? raw.baseUrl.trim() : "";
+    const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
+    const apiFormat = raw.apiFormat === "anthropic" ? "anthropic" : "openai";
+    if (!baseUrl) {
+      return { ok: false, count: 0, models: [], error: "Base URL is required." };
+    }
+    const endpoint = parseEndpoint(baseUrl);
+    if (!endpoint) {
+      return { ok: false, count: 0, models: [], error: "Base URL must be a valid http(s) URL." };
+    }
+    const isLocal = isLoopbackHost(endpoint.hostname);
+    if (!isLocal && this.config.privacy.localOnly) {
+      return {
+        ok: false,
+        count: 0,
+        models: [],
+        error: "Local-only mode is enabled. Disable local-only mode to fetch cloud models.",
+      };
+    }
+    if (!isLocal && !hostAllowed(endpoint.hostname, this.config.network.allowedHosts)) {
+      return {
+        ok: false,
+        count: 0,
+        models: [],
+        error: `Host "${endpoint.hostname}" is not in the cloud allowlist.`,
+      };
+    }
+    const profile: ProviderProfile = {
+      preset: apiFormat === "anthropic" ? "anthropic" : "custom",
+      baseUrl,
+      model: "",
+      local: isLocal,
+      vision: true,
+      consentToSendFrames: false,
+      transport: "direct",
+      apiFormat,
+      reasoningEffort: "auto",
+      maxTokens: 2048,
+      temperature: 0,
+    };
+    const result = await fetchLiveProviderModels({
+      providerId: apiFormat === "anthropic" ? "anthropic" : "custom",
+      profile,
+      ...(apiKey ? { apiKey } : {}),
+      ...(this.capabilityFetchImpl === undefined ? {} : { fetchImpl: this.capabilityFetchImpl }),
+    });
+    if (!result.ok) {
+      return { ok: false, count: 0, models: [], error: result.error ?? "Could not fetch model list." };
+    }
+    return {
+      ok: true,
+      count: result.models.length,
+      models: result.models.map((m) => ({
+        id: m.id,
+        name: m.name,
+        free: m.free,
+        vision: m.vision,
+        visionVerified: m.visionVerified,
+        ...(m.liveAudio ? { liveAudio: true } : {}),
+      })),
+    };
+  }
+
   async fetchProviderModels(providerId: unknown): Promise<FetchModelsResponse> {
     const id = typeof providerId === "string" ? providerId.trim() : "";
     if (!id || !Object.hasOwn(this.config.providers.profiles, id)) {
@@ -2678,6 +2749,7 @@ export class AgentHost {
     this.perception = perception;
     this.perceptionStats = null;
     this.lastFinished = undefined;
+    perception?.setActivityMode("busy");
     perception?.start();
     this.emitState();
 
@@ -3945,6 +4017,7 @@ export class AgentHost {
     this.currentAbort = controller;
 
     const perception = this.createPerception();
+    perception?.setActivityMode("busy");
     perception?.start();
     perception?.setOcrWaitMs(0);
 
@@ -7007,7 +7080,10 @@ export class AgentHost {
   private createPerception(forceOcr = false): PerceptionWorker | null {
     if (!this.helper || !this.helperInfo.running) return null;
     const helper = this.helper;
-    const options = perceptionOptionsFromConfig(this.config, this.perceptionOverrides);
+    const overrides: PerceptionOverrides = this.useAdaptivePerception
+      ? { idleFps: 2, busyFps: 5, ...this.perceptionOverrides }
+      : this.perceptionOverrides;
+    const options = perceptionOptionsFromConfig(this.config, overrides);
     if (forceOcr && !options.ocrEnabled) {
       options.ocrEnabled = true;
     }

@@ -340,6 +340,26 @@ export interface FetchModelsResponse {
   state: HostState;
 }
 
+export interface FetchModelsPreviewInput {
+  baseUrl: string;
+  apiKey?: string;
+  apiFormat?: ProviderApiFormat;
+}
+
+export interface FetchModelsPreviewResponse {
+  ok: boolean;
+  count: number;
+  models: Array<{
+    id: string;
+    name: string;
+    free: boolean;
+    vision: boolean;
+    visionVerified: boolean;
+    liveAudio?: boolean;
+  }>;
+  error?: string;
+}
+
 // The bearer token is returned only by explicit IPC calls and is never part of
 // HostState, events, config, logs or error messages.
 export type IntegrationTokenResult =
@@ -583,6 +603,7 @@ export interface SkyfallBridge {
   selectProvider(providerId: string): Promise<ConfigUpdateResult>;
   selectModel(providerId: string, modelId: string): Promise<ConfigUpdateResult>;
   fetchProviderModels(providerId: string): Promise<FetchModelsResponse>;
+  fetchModelsPreview(input: FetchModelsPreviewInput): Promise<FetchModelsPreviewResponse>;
   refreshCatalog(): Promise<CatalogRefreshResult>;
   getIntegrationToken(): Promise<IntegrationTokenResult>;
   rotateIntegrationToken(): Promise<IntegrationTokenResult>;

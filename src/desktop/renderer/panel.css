@@ -3933,6 +3933,18 @@ input:focus-visible {
   letter-spacing: 0.14em;
 }
 
+.panel-provider-btn {
+  cursor: pointer;
+  border-radius: 5px;
+  padding: 1px 4px;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.panel-provider-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

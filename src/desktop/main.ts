@@ -1643,6 +1643,13 @@ function registerIpc(): void {
     }
     return await host.fetchProviderModels(providerId);
   });
+  ipcMain.handle("skyfall:fetch-models-preview", async (event, input: unknown) => {
+    assertSender(event);
+    if (!host) {
+      return { ok: false, count: 0, models: [], error: "Host not ready." };
+    }
+    return await host.fetchModelsPreview(input);
+  });
   ipcMain.handle("skyfall:refresh-catalog", async (event) => {
     assertSender(event);
     if (!host) return { ok: false, errors: ["Host not ready."] };

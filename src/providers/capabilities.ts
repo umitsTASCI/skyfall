@@ -11,6 +11,7 @@ import {
   candidateOpenAIModelsUrls,
   describeNetworkError,
   isAnthropicCompatible,
+  isAzureOpenAIUrl,
 } from "./http.ts";
 import { findOpenCodeBinary, type OpenCodeRunner } from "./opencode-cli.ts";
 import { OpenAICompatibleProvider } from "./openai-compatible.ts";
@@ -179,10 +180,23 @@ export async function probeProviderCapabilities(
   }
 
   const apiKey = options.apiKey;
-  if (
-    profile.transport === "gateway" ||
-    autoTransportUsesGateway(profile, apiKey !== undefined)
-  ) {
+  const wantsGateway =
+    profile.transport === "gateway" || autoTransportUsesGateway(profile, apiKey !== undefined);
+  if (wantsGateway) {
+    if (
+      profile.transport === "auto" &&
+      profile.preset !== "opencode-zen" &&
+      options.gatewayRunner === undefined &&
+      options.gatewayBinary === undefined &&
+      findOpenCodeBinary() === null
+    ) {
+      return baseResult(options.providerId, profile.model, checkedAt, now, {
+        authOk: false,
+        errors: [
+          "API key is required for direct connection (no OpenCode CLI found for gateway fallback). Add an API key in Settings → Providers.",
+        ],
+      });
+    }
     return await probeGatewayCapabilities(options, profile, checkedAt, now);
   }
 
@@ -211,6 +225,7 @@ export async function probeProviderCapabilities(
         if (apiKey) headers["x-api-key"] = apiKey;
       } else if (apiKey) {
         headers.authorization = `Bearer ${apiKey}`;
+        if (isAzureOpenAIUrl(profile.baseUrl)) headers["api-key"] = apiKey;
       }
       const modelCandidates = isAnthropic
         ? [anthropicModelsUrl(profile.baseUrl)]
@@ -365,7 +380,10 @@ export async function probeProviderCapabilities(
           accept: "application/json",
           ...probeExtraHeaders(profile.baseUrl),
         };
-        if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+        if (apiKey) {
+          headers.authorization = `Bearer ${apiKey}`;
+          if (isAzureOpenAIUrl(profile.baseUrl)) headers["api-key"] = apiKey;
+        }
         const body: Record<string, unknown> = {
           model: profile.model,
           stream: false,
