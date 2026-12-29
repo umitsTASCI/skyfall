@@ -464,11 +464,11 @@ test("custom provider: catalog-colliding id stays self-contained while preset pr
       discoveredProvider("opencode", [model("zen-vision")], {
         baseUrl: "https://opencode.ai/zen/v1",
       }),
-      discoveredProvider("deepseek", [model("deepseek-flash")], {
+      discoveredProvider("deepseek", [model("deepseek-chat")], {
         baseUrl: "https://api.deepseek.com",
       }),
-      discoveredProvider("openrouter", [model("openrouter/free-vision")], {
-        baseUrl: "https://openrouter.ai/api/v1",
+      discoveredProvider("mistral", [model("mistral/free-vision")], {
+        baseUrl: "https://api.mistral.ai/v1",
       }),
     ],
   };
@@ -479,14 +479,14 @@ test("custom provider: catalog-colliding id stays self-contained while preset pr
     loadCatalog: async () => catalog,
   });
   try {
-    // `openrouter` is not in the default profile set, so a custom profile may
+    // `mistral` is not in the default profile set, so a custom profile may
     // claim that id before the catalog is refreshed.
     const added = await host.addProvider({
-      id: "openrouter",
+      id: "mistral",
       baseUrl: "https://api.first.example/v1",
       model: "my-model",
       consent: true,
-      apiKey: "sk-openrouter-proxy",
+      apiKey: "sk-mistral-proxy",
     });
     assert.equal(added.ok, true);
     assert.ok(host.getState().config.network.allowedHosts.includes("api.first.example"));
@@ -494,52 +494,52 @@ test("custom provider: catalog-colliding id stays self-contained while preset pr
     const refreshed = await host.refreshCatalog();
     assert.equal(refreshed.ok, true);
     const state = host.getState();
-    const profile = state.config.providers.profiles.openrouter;
+    const profile = state.config.providers.profiles.mistral;
     assert.equal(profile?.preset, "custom");
     assert.equal(profile?.baseUrl, "https://api.first.example/v1");
     assert.equal(profile?.model, "my-model");
-    // The catalog still lists its own openrouter entry, but the custom
+    // The catalog still lists its own mistral entry, but the custom
     // profile ignores catalog model gating.
-    assert.ok(state.catalog.providers.some((provider) => provider.id === "openrouter"));
-    let summary = state.providers.find((provider) => provider.id === "openrouter");
+    assert.ok(state.catalog.providers.some((provider) => provider.id === "mistral"));
+    let summary = state.providers.find((provider) => provider.id === "mistral");
     assert.ok(summary);
     assert.equal(summary.discovered, false);
     assert.equal(summary.modelImageCapable, null);
     assert.deepEqual(summary.blockers, []);
 
     // Manual model selection and provider activation work without a catalog.
-    assert.equal(host.selectModel("openrouter", "other-model").ok, true);
-    assert.equal(host.selectModel("openrouter", "   ").ok, false);
-    assert.equal(host.selectModel("openrouter", "x".repeat(201)).ok, false);
+    assert.equal(host.selectModel("mistral", "other-model").ok, true);
+    assert.equal(host.selectModel("mistral", "   ").ok, false);
+    assert.equal(host.selectModel("mistral", "x".repeat(201)).ok, false);
     {
       const s = host.getState();
-      assert.equal(s.config.providers.profiles.openrouter?.model, "other-model");
-      assert.equal(s.config.providers.profiles.openrouter?.vision, true);
+      assert.equal(s.config.providers.profiles.mistral?.model, "other-model");
+      assert.equal(s.config.providers.profiles.mistral?.vision, true);
     }
-    const selected = host.selectProvider("openrouter");
+    const selected = host.selectProvider("mistral");
     assert.equal(selected.ok, true);
-    summary = host.getState().providers.find((provider) => provider.id === "openrouter");
+    summary = host.getState().providers.find((provider) => provider.id === "mistral");
     assert.equal(summary?.active, true);
     assert.equal(summary?.model, "other-model");
 
     // Editing a custom profile's base URL adds the new host automatically.
     const moved = host.updateConfig({
-      providers: { profiles: { openrouter: { baseUrl: "https://api.second.example/v1" } } },
+      providers: { profiles: { mistral: { baseUrl: "https://api.second.example/v1" } } },
     });
     assert.equal(moved.ok, true);
     assert.ok(host.getState().config.network.allowedHosts.includes("api.second.example"));
-    assert.equal(host.selectModel("openrouter", "third-model").ok, true);
-    assert.equal(host.getState().config.providers.profiles.openrouter?.model, "third-model");
+    assert.equal(host.selectModel("mistral", "third-model").ok, true);
+    assert.equal(host.getState().config.providers.profiles.mistral?.model, "third-model");
 
-    // Preset/catalog profiles accept any manual model ID while never auto-adding hosts.
+    // Preset/catalog profiles accept any manual model ID and auto-allow explicitly edited baseUrl.
     assert.equal(host.selectModel("deepseek", "custom-model").ok, true);
-    assert.equal(host.selectModel("deepseek", "deepseek-flash").ok, true);
+    assert.equal(host.selectModel("deepseek", "deepseek-chat").ok, true);
     host.updateConfig({
       providers: { profiles: { deepseek: { baseUrl: "https://proxy.example.test/v1" } } },
     });
     assert.equal(
       host.getState().config.network.allowedHosts.includes("proxy.example.test"),
-      false,
+      true,
     );
     host.dispose();
   } finally {

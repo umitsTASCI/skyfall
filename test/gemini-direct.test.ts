@@ -138,7 +138,7 @@ test("gemini direct: preset, default profile, consent and allowlist are privacy-
   assert.deepEqual(PROVIDER_PRESETS.google, {
     transport: "direct",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-    model: "gemini-flash-latest",
+    model: "gemini-2.5-flash",
     local: false,
     vision: true,
     maxTokens: 4096,

@@ -44,6 +44,7 @@ import {
   sanitizeSnippetTitle,
   type AgentSnippet,
 } from "../../agents/snippets.ts";
+import { rankPaletteItems } from "./palette-search.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -609,6 +610,49 @@ async function exportSessionThroughDialog(): Promise<void> {
   }
 }
 
+async function copySessionEntryText(text: string, button: HTMLButtonElement): Promise<void> {
+  let copied = false;
+  try {
+    copied = await skyfall.copyText(text);
+  } catch {
+    copied = false;
+  }
+  const label = copied
+    ? t(activeLang(), "session.entry_copied")
+    : t(activeLang(), "session.entry_copy_failed");
+  button.textContent = label;
+  button.title = label;
+  button.classList.toggle("is-on", copied);
+  window.setTimeout(() => {
+    if (!button.isConnected) return;
+    const reset = t(activeLang(), "session.entry_copy");
+    button.textContent = reset;
+    button.title = reset;
+    button.classList.remove("is-on");
+  }, 1600);
+}
+
+async function speakSessionEntry(text: string): Promise<void> {
+  const lang = activeLang();
+  try {
+    // Keep parity with the main-process speech guard; TTS itself caps at 1200 chars.
+    const result = await skyfall.speak(text.length > 4000 ? text.slice(0, 4000) : text);
+    if (!result.ok) {
+      appendActivity(
+        "warn",
+        t(lang, "session.entry_speak_failed"),
+        `${result.code}: ${result.message}`,
+      );
+    }
+  } catch (error) {
+    appendActivity(
+      "warn",
+      t(lang, "session.entry_speak_failed"),
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
 function renderSession(): void {
   if (!state) return;
   const mem = state.memory;
@@ -640,12 +684,14 @@ function renderSession(): void {
   if (sessionExportButton.textContent !== exportLabel) sessionExportButton.textContent = exportLabel;
   sessionExportButton.classList.toggle("is-on", sessionExportFlash !== null);
 
-  const signature = `${mem.enabled ? "1" : "0"}|${session.id}|${entries
+  const signature = `${lang}|${mem.enabled ? "1" : "0"}|${session.id}|${entries
     .map((entry) => `${entry.role}:${entry.at}:${entry.text}`)
     .join("\u0001")}`;
   if (signature === sessionSignature) return;
   sessionSignature = signature;
   sessionEntries.replaceChildren();
+  const copyLabel = t(lang, "session.entry_copy");
+  const speakLabel = t(lang, "session.entry_speak");
   for (const entry of entries) {
     const item = h("article", `session-entry session-entry-${entry.role}`);
     const head = h("div", "session-entry-meta");
@@ -653,7 +699,21 @@ function renderSession(): void {
       h("span", "session-entry-role", (entry.role === "user" ? lx("Siz") : lx("Skyfall"))),
       h("span", "session-entry-time", sessionTimeLabel(entry.at)),
     );
-    item.append(head, h("div", "session-entry-text", entry.text));
+    const actions = h("div", "session-entry-actions");
+    const copyButton = h("button", "session-entry-action", copyLabel);
+    copyButton.type = "button";
+    copyButton.title = copyLabel;
+    copyButton.addEventListener("click", () => {
+      void copySessionEntryText(entry.text, copyButton);
+    });
+    const speakButton = h("button", "session-entry-action", speakLabel);
+    speakButton.type = "button";
+    speakButton.title = speakLabel;
+    speakButton.addEventListener("click", () => {
+      void speakSessionEntry(entry.text);
+    });
+    actions.append(copyButton, speakButton);
+    item.append(head, h("div", "session-entry-text", entry.text), actions);
     sessionEntries.append(item);
   }
   sessionTimeline.scrollTop = sessionTimeline.scrollHeight;
@@ -1601,13 +1661,104 @@ function whisperSetupText(whisper: HostState["voice"]["whisper"]): { text: strin
   }
 }
 
+let lastSettingsSignature = "";
+let pendingStateFrame: number | null = null;
+let queuedState: HostState | null = null;
+
+function scheduleApplyState(next: HostState): void {
+  queuedState = next;
+  if (pendingStateFrame !== null) return;
+  pendingStateFrame = window.requestAnimationFrame(() => {
+    pendingStateFrame = null;
+    const latest = queuedState;
+    queuedState = null;
+    if (latest) applyState(latest);
+  });
+}
+
+function settingsRenderSignature(): string {
+  if (!state) return "";
+  const cfg = state.config;
+  const active = state.providers.find((p) => p.active);
+  const perceptionPart =
+    activeTab === "capture" || activeTab === "vision" || activeTab === "performance"
+      ? `${state.perception.active}:${state.perception.achievedFps}:${state.perception.frames}:${state.perception.targets}:${state.perception.ocrRuns}`
+      : `${state.perception.active}:${state.perception.captureError ?? ""}`;
+  return JSON.stringify([
+    activeTab,
+    activeLang(),
+    currentConfigLevel(),
+    settingsSearch,
+    settingsBuildAllLevels,
+    catalogRefreshing,
+    modelsFetchingFor,
+    whisperInstallBusy,
+    geminiKeyBusy,
+    integrationBusy,
+    integrationTokenReveal !== null,
+    active?.id ?? "",
+    active?.model ?? "",
+    active?.baseUrl ?? "",
+    active?.apiFormat ?? "",
+    active?.transport ?? "",
+    active?.vision ?? false,
+    active?.reasoningEffort ?? "",
+    active?.apiKeyConfigured ?? false,
+    active?.consentGiven ?? false,
+    active?.framesAllowed ?? false,
+    active?.online ?? null,
+    active?.blockers?.length ?? 0,
+    active?.capability?.checkedAt ?? 0,
+    active?.modelsSource ?? "",
+    active?.fetchError ?? "",
+    state.providers.length,
+    state.catalog.generatedAt,
+    state.catalog.providers.length,
+    state.catalog.error ?? "",
+    cfg.general,
+    cfg.privacy.localOnly,
+    cfg.privacy.shareFramesWithCloud,
+    cfg.privacy.shareAudioWithCloud,
+    cfg.privacy.providerConsent,
+    cfg.agent,
+    cfg.voice.tts,
+    cfg.voice.stt,
+    cfg.voice.speakReplies,
+    cfg.voice.liveMode,
+    cfg.voice.liveBackend,
+    cfg.network,
+    cfg.integrations,
+    state.voice.listening,
+    state.voice.live.phase,
+    state.voice.whisper.phase,
+    state.voice.whisper.percent,
+    state.memory.updatedAt,
+    state.integrations.running,
+    state.integrations.error ?? "",
+    perceptionPart,
+    updateState?.phase ?? "",
+    updateState?.progress?.percent ?? 0,
+  ]);
+}
+
 function renderComposer(): void {
   if (!state) return;
   const blockers = computeBlockers();
   runBlockers.replaceChildren();
   runBlockers.hidden = blockers.length === 0;
+  const activeForBlocker = state.providers.find((provider) => provider.active);
   for (const blocker of blockers) {
-    runBlockers.append(h("div", "blocker", blocker.message));
+    const row = h("div", "blocker");
+    row.append(h("span", "", blocker.message));
+    if (blocker.code === "consent_required" && activeForBlocker) {
+      const quick = h("button", "btn btn-sm blocker-quick-btn", lx("Bulut iznini aç"));
+      quick.type = "button";
+      quick.addEventListener("click", () => {
+        void savePatch({ privacy: { providerConsent: { [activeForBlocker.id]: true } } });
+      });
+      row.append(quick);
+    }
+    runBlockers.append(row);
   }
   runButton.disabled = busy || blockers.length > 0;
   runButton.textContent = (busy ? lx("Durdur") : lx("Çalıştır"));
@@ -1859,10 +2010,29 @@ function updateApprovalCountdown(): void {
 
 /* ---------- Status rail ---------- */
 
-function renderRail(): void {
+function renderRail(force = false): void {
   if (!state) return;
   const cfg: SkyfallConfig = state.config;
   const active = state.providers.find((provider) => provider.active);
+  const perception = state.perception;
+  const live = perception.active;
+  const ks = cfg.safety.killSwitch;
+
+  const summary = [
+    active ? `${active.id} · ${active.model}` : lx("sağlayıcı yok"),
+    cfg.privacy.localOnly
+      ? lx("yalnızca yerel")
+      : cfg.privacy.shareFramesWithCloud
+        ? lx("bulut kare paylaşımı açık")
+        : lx("kareler RAM'de"),
+    live ? lxT("{{0}} FPS canlı", [perception.achievedFps.toFixed(0)]) : lxT("{{0}} FPS hedef", [cfg.capture.targetFps]),
+    state.killSwitch.armed ? lxT("Esc ×{{0}} hazır", [ks.presses]) : lx("acil durdurma devrede"),
+  ].join(" · ");
+  if (statusSummary.textContent !== summary) {
+    statusSummary.textContent = summary;
+    statusSummary.title = summary;
+  }
+  if (!force && statusSheet.hidden) return;
 
   railProviderBadge.replaceChildren(
     active
@@ -1905,8 +2075,6 @@ function renderRail(): void {
     kv(lx("Sağlayıcı izni"), lxT("{{0}}/{{1}} açık", [consentCount, consentValues.length])),
   );
 
-  const perception = state.perception;
-  const live = perception.active;
   railCaptureBadge.replaceChildren(
     badge(
       (live ? lx("CANLI") : cfg.capture.backend.toUpperCase()),
@@ -1947,7 +2115,6 @@ function renderRail(): void {
   if (perception.ocrError) captureRows.push(kv(lx("OCR hatası"), perception.ocrError));
   railCapture.replaceChildren(...captureRows);
 
-  const ks = cfg.safety.killSwitch;
   railSafety.replaceChildren(
     h("div", "rail-main", lxT("Esc ×{{0}} · {{1}} ms", [ks.presses, ks.windowMs])),
     h(
@@ -1958,19 +2125,6 @@ function renderRail(): void {
     kv(lx("Onay zaman aşımı"), lxT("{{0}} sn", [Math.round(cfg.safety.approvalTimeoutMs / 1000)])),
     kv(lx("Güvenli alanlar"), lx("kilitli · asla yazılmaz")),
   );
-
-  const summary = [
-    active ? `${active.id} · ${active.model}` : lx("sağlayıcı yok"),
-    cfg.privacy.localOnly
-      ? lx("yalnızca yerel")
-      : cfg.privacy.shareFramesWithCloud
-        ? lx("bulut kare paylaşımı açık")
-        : lx("kareler RAM'de"),
-    live ? lxT("{{0}} FPS canlı", [perception.achievedFps.toFixed(0)]) : lxT("{{0}} FPS hedef", [cfg.capture.targetFps]),
-    state.killSwitch.armed ? lxT("Esc ×{{0}} hazır", [ks.presses]) : lx("acil durdurma devrede"),
-  ].join(" · ");
-  statusSummary.textContent = summary;
-  statusSummary.title = summary;
 }
 
 /* ---------- Status sheet ---------- */
@@ -1980,6 +2134,7 @@ function openStatusSheet(): void {
   if (!authorityBackdrop.hidden) closeAuthority();
   if (!settingsDrawer.hidden) closeSettings();
   closePalette();
+  renderRail(true);
   statusBackdrop.hidden = false;
   statusSheet.hidden = false;
   statusButton.setAttribute("aria-expanded", "true");
@@ -3980,6 +4135,9 @@ function renderSettingsTab(force: boolean, resetScroll = false): void {
   if (!state || settingsDrawer.hidden) return;
   if (!force && isEditingSettings()) return;
   if (!SETTINGS_TABS.some((tab) => tab.id === activeTab)) activeTab = "general";
+  const sig = settingsRenderSignature();
+  if (!force && !resetScroll && sig === lastSettingsSignature) return;
+  lastSettingsSignature = sig;
   syncConfigUxControls();
 
   const tokens = settingsSearchTokens(settingsSearch);
@@ -4725,8 +4883,9 @@ function catalogProviderFor(provider: ProviderSummary): DiscoveredProvider | und
   return undefined;
 }
 
-function providerSelectDisabled(provider: ProviderSummary): boolean {
-  return provider.online === false;
+function providerSelectDisabled(_provider: ProviderSummary): boolean {
+  // Keep offline local servers selectable so users can edit URL/port or fetch models.
+  return false;
 }
 
 interface ProviderListEntry {
@@ -4999,7 +5158,7 @@ function buildProviderTab(panel: HTMLElement): void {
     h(
       "p",
       "tab-note",
-      lx("Listede olmayan OpenAI uyumlu bir sağlayıcıyı base URL'siyle ekleyin (yerel sunucu, proxy veya farklı bir API). Eklendiğinde etkin sağlayıcı olur ve alan adı ağ listesine eklenir. Bulut izni ve ekran karesi paylaşımı yalnızca siz işaretlerseniz verilir."),
+      lx("Listede olmayan OpenAI veya Anthropic uyumlu bir sağlayıcıyı base URL'siyle ekleyin (yerel sunucu, proxy veya farklı bir API). Eklendiğinde etkin sağlayıcı olur ve alan adı ağ listesine eklenir. Bulut izni ve ekran karesi paylaşımı yalnızca siz işaretlerseniz verilir."),
     ),
   );
   const addFormRow = (label: string, help: string, control: HTMLElement): HTMLElement => {
@@ -5016,6 +5175,17 @@ function buildProviderTab(panel: HTMLElement): void {
   addIdInput.spellcheck = false;
   addIdInput.placeholder = lx("örn. my-server veya nvidia-proxy");
   addIdInput.setAttribute("aria-label", lx("Sağlayıcı adı"));
+  const addApiFormatSelect = h("select", "inp inp-select");
+  addApiFormatSelect.id = "provider-add-api-format";
+  addApiFormatSelect.setAttribute("aria-label", lx("API biçimi"));
+  for (const [value, label] of [
+    ["openai", lx("OpenAI uyumlu (/chat/completions)")],
+    ["anthropic", lx("Anthropic Messages (/messages)")],
+  ] as const) {
+    const opt = h("option", "", label);
+    opt.value = value;
+    addApiFormatSelect.append(opt);
+  }
   const addBaseUrlInput = h("input", "inp inp-text");
   addBaseUrlInput.id = "provider-add-base-url";
   addBaseUrlInput.type = "text";
@@ -5028,7 +5198,7 @@ function buildProviderTab(panel: HTMLElement): void {
   addModelInput.type = "text";
   addModelInput.autocomplete = "off";
   addModelInput.spellcheck = false;
-  addModelInput.placeholder = lx("örn. gpt-4o-mini veya qwen2.5vl:7b");
+  addModelInput.placeholder = lx("örn. gpt-4.1-mini veya qwen2.5vl:7b");
   addModelInput.setAttribute("aria-label", lx("Sağlayıcı modeli"));
   const addApiKeyInput = h("input", "inp inp-text");
   addApiKeyInput.id = "provider-add-api-key";
@@ -5041,6 +5211,56 @@ function buildProviderTab(panel: HTMLElement): void {
   addReasoningSelect.id = "provider-add-reasoning-effort";
   addReasoningSelect.setAttribute("aria-label", t(activeLang(), "reasoning.label"));
   populateReasoningOptions(addReasoningSelect, activeLang(), "auto");
+
+  const quickPresets: ReadonlyArray<{
+    id: string;
+    label: string;
+    baseUrl: string;
+    model: string;
+    apiFormat: "openai" | "anthropic";
+  }> = [
+    { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4.1-mini", apiFormat: "openai" },
+    { id: "anthropic", label: "Anthropic", baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-4-20250514", apiFormat: "anthropic" },
+    { id: "google", label: "Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", apiFormat: "openai" },
+    { id: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", model: "google/gemini-2.5-flash", apiFormat: "openai" },
+    { id: "nvidia", label: "NVIDIA", baseUrl: "https://integrate.api.nvidia.com/v1", model: "nvidia/nemotron-nano-12b-v2-vl", apiFormat: "openai" },
+    { id: "groq", label: "Groq", baseUrl: "https://api.groq.com/openai/v1", model: "meta-llama/llama-4-scout-17b-16e-instruct", apiFormat: "openai" },
+    { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", apiFormat: "openai" },
+    { id: "mistral", label: "Mistral", baseUrl: "https://api.mistral.ai/v1", model: "pixtral-large-latest", apiFormat: "openai" },
+    { id: "xai", label: "xAI", baseUrl: "https://api.x.ai/v1", model: "grok-2-vision-latest", apiFormat: "openai" },
+    { id: "together", label: "Together", baseUrl: "https://api.together.xyz/v1", model: "meta-llama/Llama-4-Scout-17B-16E-Instruct", apiFormat: "openai" },
+    { id: "fireworks", label: "Fireworks", baseUrl: "https://api.fireworks.ai/inference/v1", model: "accounts/fireworks/models/llama4-scout-instruct-basic", apiFormat: "openai" },
+    { id: "cerebras", label: "Cerebras", baseUrl: "https://api.cerebras.ai/v1", model: "llama-3.3-70b", apiFormat: "openai" },
+    { id: "huggingface", label: "HuggingFace", baseUrl: "https://router.huggingface.co/v1", model: "Qwen/Qwen2.5-VL-72B-Instruct", apiFormat: "openai" },
+    { id: "ollama", label: "Ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5vl:7b", apiFormat: "openai" },
+    { id: "lmstudio", label: "LM Studio", baseUrl: "http://127.0.0.1:1234/v1", model: "", apiFormat: "openai" },
+    { id: "custom", label: "Custom", baseUrl: "", model: "", apiFormat: "openai" },
+  ];
+  const presetBar = h("div", "provider-preset-bar");
+  const existingIds = new Set(state.providers.map((p) => p.id));
+  const uniqueIdFor = (base: string): string => {
+    if (!existingIds.has(base)) return base;
+    for (let i = 2; i < 100; i++) {
+      const candidate = `${base}-${i}`;
+      if (!existingIds.has(candidate)) return candidate;
+    }
+    return `${base}-${Date.now().toString(36)}`;
+  };
+  for (const preset of quickPresets) {
+    const chip = h("button", "provider-preset-chip", preset.label);
+    chip.type = "button";
+    chip.dataset.presetTemplate = preset.id;
+    chip.addEventListener("click", () => {
+      addIdInput.value = uniqueIdFor(preset.id);
+      addBaseUrlInput.value = preset.baseUrl;
+      addModelInput.value = preset.model;
+      addApiFormatSelect.value = preset.apiFormat;
+      if (preset.baseUrl) addModelInput.focus();
+      else addBaseUrlInput.focus();
+    });
+    presetBar.append(chip);
+  }
+  addGroupEl.append(presetBar);
   addGroupEl.append(
     addFormRow(
       lx("Sağlayıcı adı (kimlik)"),
@@ -5048,13 +5268,18 @@ function buildProviderTab(panel: HTMLElement): void {
       addIdInput,
     ),
     addFormRow(
+      lx("API biçimi"),
+      lx("OpenAI uyumlu sunucular (/chat/completions) veya Anthropic Messages (/messages)."),
+      addApiFormatSelect,
+    ),
+    addFormRow(
       lx("Base URL"),
-      lx("OpenAI uyumlu API kökü ya da tam uç nokta: örn. https://api.example.com/v1 veya http://127.0.0.1:11434/v1. Loopback adresler yerel sayılır."),
+      lx("OpenAI/Anthropic uyumlu API kökü: örn. https://api.example.com/v1 veya http://127.0.0.1:11434/v1. Eksik /v1 otomatik denenir."),
       addBaseUrlInput,
     ),
     addFormRow(
       lx("Model"),
-      lx("Sağlayıcının beklediği model kimliği; örn. gpt-4o-mini veya qwen2.5vl:7b. Model kimliğini sağlayıcının model listesinden doğrulayın."),
+      lx("Sağlayıcının beklediği model kimliği; örn. gpt-4.1-mini veya qwen2.5vl:7b."),
       addModelInput,
     ),
     addFormRow(
@@ -5145,10 +5370,12 @@ function buildProviderTab(panel: HTMLElement): void {
     const chosenEffort: ReasoningEffort = isReasoningEffort(addReasoningSelect.value)
       ? addReasoningSelect.value
       : "auto";
+    const apiFormat = addApiFormatSelect.value === "anthropic" ? "anthropic" : "openai";
     const input: AddProviderInput = {
       id,
       baseUrl,
       model,
+      apiFormat,
       consent: addConsentInput.checked,
       consentToSendFrames: addFrameConsentInput.checked,
       reasoningEffort: chosenEffort,
@@ -5231,7 +5458,18 @@ function buildProviderTab(panel: HTMLElement): void {
   );
   if (active.blockers.length > 0) {
     const list = h("ul", "blocker-list padded");
-    for (const blocker of active.blockers) list.append(h("li", "", blocker.message));
+    for (const blocker of active.blockers) {
+      const li = h("li", "", blocker.message);
+      if (blocker.code === "consent_required") {
+        const quick = h("button", "btn btn-sm blocker-quick-btn", lx("Bulut iznini aç"));
+        quick.type = "button";
+        quick.addEventListener("click", () => {
+          void savePatch({ privacy: { providerConsent: { [active.id]: true } } });
+        });
+        li.append(" ", quick);
+      }
+      list.append(li);
+    }
     summaryCard.append(list);
   }
   if (active.preset === "custom") {
@@ -5840,17 +6078,34 @@ function buildProviderTab(panel: HTMLElement): void {
       level: "advanced",
       help: lx("Doğrudan HTTP, sağlayıcıya Skyfall API anahtarıyla gider. OpenCode gateway, OpenCode'un kendi kimlik bilgilerini kullanır ve Skyfall kasasında anahtar istemez. Otomatik önce doğrudanı dener, ilk parça gelmeden hata olursa gateway'e düşer; yerleşik profillerde Skyfall anahtarı yoksa doğrudan gateway'den başlar."),
     }),
+    {
+      label: lx("API biçimi"),
+      help: lx("OpenAI uyumlu uç noktalar veya Anthropic Messages API biçimi."),
+      type: "select",
+      level: "basic",
+      options: [
+        { value: "openai", label: lx("OpenAI uyumlu (/chat/completions)") },
+        { value: "anthropic", label: lx("Anthropic Messages (/messages)") },
+      ],
+      get: () =>
+        active.apiFormat === "anthropic" ||
+        active.preset === "anthropic" ||
+        active.id === "anthropic"
+          ? "anthropic"
+          : "openai",
+      patch: (value) => buildPatch(`${base}.apiFormat`, value === "anthropic" ? "anthropic" : "openai"),
+    },
     fSelect(lx("Ön ayar"), `${base}.preset`, presetOptions, {
       level: "expert",
       help: lx("Profilin sağlayıcı ailesi; katalog eşlemesi ve varsayılan alanlar bu ön ayardan türetilir."),
     }),
     fText(lx("Base URL"), `${base}.baseUrl`, {
-      level: "advanced",
-      help: lx("Sürüm segmentini içermeli: örn. https://opencode.ai/zen/v1, https://generativelanguage.googleapis.com/v1beta/openai veya http://127.0.0.1:11434/v1"),
+      level: "basic",
+      help: lx("Sürüm segmentini içermeli: örn. https://api.openai.com/v1, https://api.anthropic.com/v1, https://generativelanguage.googleapis.com/v1beta/openai veya http://127.0.0.1:11434/v1"),
     }),
     fText(lx("Model"), `${base}.model`, {
-      level: "advanced",
-      help: lx("Katalogdaki sağlayıcılar için modeli yukarıdaki model listesinden seçin. Bu alan yalnızca katalog dışı özel profiller içindir."),
+      level: "basic",
+      help: lx("İstediğiniz herhangi bir model kimliğini doğrudan yazabilirsiniz."),
     }),
     fToggle(lx("Yerel uç nokta"), `${base}.local`, {
       level: "advanced",
@@ -5866,7 +6121,7 @@ function buildProviderTab(panel: HTMLElement): void {
     }),
     fNumber(lx("Maks. çıktı token"), `${base}.maxTokens`, { level: "expert", min: 64, max: 32768, step: 1 }),
     fNumber(lx("Sıcaklık"), `${base}.temperature`, { level: "expert", min: 0, max: 2, step: 0.05 }),
-  ], { level: "advanced" });
+  ], { level: "basic" });
 
   if (active.blockers.length > 0) {
     const warn = h("section", "settings-group");
@@ -8629,13 +8884,36 @@ function insertPalettePrompt(text: string): void {
   }
 }
 
+function paletteIconForSettingsTab(tabId: string): PaletteIconName {
+  switch (tabId) {
+    case "provider":
+    case "network":
+      return "globe";
+    case "capture":
+    case "vision":
+      return "eye";
+    case "voice":
+      return "mic";
+    case "agent":
+      return "spark";
+    case "safety":
+    case "privacy":
+      return "shield";
+    case "integrations":
+      return "terminal";
+    case "performance":
+      return "status";
+    case "developer":
+      return "keyboard";
+    default:
+      return "settings";
+  }
+}
+
 function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
   const raw = paletteInput.value.trim();
   const current = paletteCurrentCommand().trim();
   const filtering = paletteDirty && raw.toLocaleLowerCase("tr") !== current.toLocaleLowerCase("tr");
-  const needle = filtering ? raw.toLocaleLowerCase("tr") : "";
-  const matches = (title: string, subtitle: string): boolean =>
-    !filtering || `${title} ${subtitle}`.toLocaleLowerCase("tr").includes(needle);
 
   const runItem: PaletteItem | null = busy
     ? {
@@ -8672,16 +8950,6 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
       run: () => {
         closePalette();
         openSettings();
-      },
-    },
-    {
-      icon: "globe",
-      title: lx("Sağlayıcı ve model seç"),
-      subtitle: lx("OpenCode kataloğu · görüntü ve metin/OCR modelleri"),
-      section: lx("EYLEMLER"),
-      run: () => {
-        closePalette();
-        openSettings("provider");
       },
     },
     {
@@ -8789,6 +9057,19 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     ...(busy ? {} : { run: () => insertPalettePrompt(snippet.prompt) }),
   }));
 
+  const settingsTabItems: PaletteItem[] = SETTINGS_TABS.map((tab) => ({
+    icon: paletteIconForSettingsTab(tab.id),
+    title: t(lang, `tab.${tab.id}`),
+    subtitle: t(lang, "palette.settings_hint"),
+    section: t(lang, "palette.section.settings"),
+    // English labels and tab ids keep navigation searchable from any UI language.
+    search: `${tab.id} settings ${t("en", `tab.${tab.id}`)}`,
+    run: () => {
+      closePalette();
+      openSettings(tab.id);
+    },
+  }));
+
   const recentTaskItems: PaletteItem[] = recentTasks.map((task) => ({
     icon: "run",
     title: truncate(task.replace(/\s+/g, " ").trim(), 72),
@@ -8805,22 +9086,28 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
     section: lx("SON ADIMLAR"),
   }));
 
-  const items: PaletteItem[] = [];
-  if (busy && runItem) items.push(runItem);
-  else if (!filtering && runItem) items.push(runItem);
-
-  for (const item of [
+  const candidates: PaletteItem[] = [
     ...quickItems,
     ...snippetItems,
     ...actions,
+    ...settingsTabItems,
     ...modeItems,
     ...reasoningItems,
     ...recentTaskItems,
     ...recent,
-  ]) {
-    if (matches(item.title, `${item.subtitle} ${item.search ?? ""}`)) items.push(item);
-  }
+  ];
+  const ordered: PaletteItem[] = filtering
+    ? rankPaletteItems(raw, candidates, (item) => ({
+        title: item.title,
+        subtitle: item.subtitle,
+        search: item.search,
+      })).map((entry) => entry.item)
+    : candidates;
 
+  const items: PaletteItem[] = [];
+  if (busy && runItem) items.push(runItem);
+  else if (!filtering && runItem) items.push(runItem);
+  for (const item of ordered) items.push(item);
   if (!busy && filtering && runItem) items.push(runItem);
   return { items, filtering };
 }
@@ -9312,7 +9599,7 @@ async function init(): Promise<void> {
     document.documentElement.dataset.overlayCursor = state.active === true ? "true" : "false";
   });
   wireEvents();
-  skyfall.onState((next) => applyState(next));
+  skyfall.onState((next) => scheduleApplyState(next));
   skyfall.onUpdate((next) => {
     updateState = next;
     renderUpdateUi();

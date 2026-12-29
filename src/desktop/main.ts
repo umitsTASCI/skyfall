@@ -43,6 +43,7 @@ try {
   // Best effort network tuning.
 }
 import { defaultConfigPath } from "../config/store.ts";
+import type { SkyfallConfig } from "../config/schema.ts";
 import { FileSecretVault, type VaultCipher } from "../config/vault.ts";
 import { FileMemoryStore } from "../memory/store.ts";
 import type {
@@ -146,6 +147,8 @@ const SHARED_RENDERER_MODULES = new Map<string, string>([
 ]);
 
 const MAX_SESSION_EXPORT_BYTES = 2_000_000;
+// Renderer-initiated clipboard copies (tokens, single session messages).
+const MAX_CLIPBOARD_TEXT_CHARS = 200_000;
 
 function sessionExportFileName(now = new Date()): string {
   const pad = (value: number): string => String(value).padStart(2, "0");
@@ -251,6 +254,67 @@ let registeredVoiceHotkey: string | null = null;
 let registeredVoiceHotkeyError: string | undefined;
 let registeredVoiceMicHotkey: string | null = null;
 let registeredVoiceMicHotkeyError: string | undefined;
+let lastAppliedVoiceHotkeySig = "";
+let lastAppliedMicHotkeySig = "";
+let lastAppliedProxySig = "";
+let providerNetSession: Electron.Session | null = null;
+let proxyApplyPromise: Promise<void> = Promise.resolve();
+
+function getProviderNetSession(): Electron.Session | null {
+  if (SMOKE || !app.isReady()) return null;
+  if (!providerNetSession) {
+    try {
+      providerNetSession = session.fromPartition("skyfall-provider-net", { cache: false });
+    } catch {
+      return null;
+    }
+  }
+  return providerNetSession;
+}
+
+function applyNetworkProxy(config: SkyfallConfig): Promise<void> {
+  const mode = config.network.proxyMode;
+  const proxyUrl = config.network.proxyUrl.trim();
+  const sig = `${mode}|${proxyUrl}`;
+  if (sig === lastAppliedProxySig) return proxyApplyPromise;
+  const netSession = getProviderNetSession();
+  if (!netSession) return proxyApplyPromise;
+  lastAppliedProxySig = sig;
+  const proxyConfig: Electron.ProxyConfig =
+    mode === "none"
+      ? { mode: "direct" }
+      : mode === "manual" && proxyUrl
+        ? { proxyRules: proxyUrl, proxyBypassRules: "localhost,127.0.0.1,[::1]" }
+        : { mode: "system" };
+  proxyApplyPromise = netSession.setProxy(proxyConfig).catch(() => {
+    // Keep lastAppliedProxySig so a bad manual proxy won't spam Electron.
+  });
+  return proxyApplyPromise;
+}
+
+function createProviderFetch(): typeof fetch | undefined {
+  if (SMOKE) return undefined;
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const netSession = getProviderNetSession();
+    if (!netSession || typeof netSession.fetch !== "function") {
+      return await fetch(input, init);
+    }
+    const currentState = host?.getState();
+    if (currentState) {
+      await applyNetworkProxy(currentState.config);
+    }
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return (await netSession.fetch(url, {
+      ...init,
+      credentials: "omit",
+    } as Parameters<Electron.Session["fetch"]>[1])) as unknown as Response;
+  };
+}
 
 const ACCELERATOR_MODIFIERS = new Set([
   "CommandOrControl",
@@ -1248,8 +1312,17 @@ function shutdownOverlayWindows(): void {
 function emitToRenderer(channel: HostChannel, payload: unknown): void {
   if (channel === "skyfall:state") {
     const state = payload as HostState;
-    applyVoiceHotkey(state);
-    applyMicHotkey(state);
+    const voiceSig = `${state.config.voice.hotkey}|${state.voice.hotkeyRegistered}|${state.voice.hotkeyError ?? ""}`;
+    if (voiceSig !== lastAppliedVoiceHotkeySig) {
+      lastAppliedVoiceHotkeySig = voiceSig;
+      applyVoiceHotkey(state);
+    }
+    const micSig = `${state.config.voice.micHotkey}|${state.config.voice.hotkey}|${state.voice.micHotkeyRegistered}|${state.voice.micHotkeyError ?? ""}`;
+    if (micSig !== lastAppliedMicHotkeySig) {
+      lastAppliedMicHotkeySig = micSig;
+      applyMicHotkey(state);
+    }
+    void applyNetworkProxy(state.config);
   }
   if (channel === "skyfall:live-audio") {
     // Gemini Live audio plays only in the main window renderer.
@@ -1587,7 +1660,9 @@ function registerIpc(): void {
   });
   ipcMain.handle("skyfall:copy-text", (event, text: unknown) => {
     assertSender(event);
-    if (typeof text !== "string" || text.length === 0 || text.length > 8192) return false;
+    if (typeof text !== "string" || text.length === 0 || text.length > MAX_CLIPBOARD_TEXT_CHARS) {
+      return false;
+    }
     try {
       clipboard.writeText(text);
       return true;
@@ -3294,22 +3369,24 @@ async function startHost(): Promise<AgentHost> {
     ? join(tmpdir(), "skyfall-smoke", randomUUID(), "config.json")
     : defaultConfigPath();
   const cipher = await createCipher();
+  const providerFetchImpl = createProviderFetch();
   const instance = new AgentHost({
     configPath,
     vault: await createVault(configPath, cipher),
     memoryStore: createMemoryStore(configPath, cipher),
     appVersion: resolveAppVersion(),
     helperOptions: SMOKE ? { dryRun: true, noHook: true } : undefined,
+    ...(providerFetchImpl
+      ? { providerFetchImpl, capabilityFetchImpl: providerFetchImpl }
+      : {}),
     emit: emitToRenderer,
     cursorOverlay: applyCursorOverlayState,
     voice: { createCapture: createRendererCapture },
   });
-  // Load the encrypted vault (and helper ping) before any window asks for
-  // state; otherwise the first paint shows keys as missing and every provider
-  // is blocked with "Add an API key for this provider." Start failures are
-  // recorded by AgentHost itself and must never keep windows from opening.
+  // Load the encrypted vault immediately so keys appear ready on first paint;
+  // let the native helper warm up asynchronously so the window opens instantly.
   try {
-    await instance.start();
+    await instance.start({ waitForHelper: false });
   } catch {
     // Keep the host alive; individual features surface their own errors.
   }
@@ -3340,6 +3417,7 @@ if (!gotLock) {
     const instance = await startHost();
     host = instance;
     const initialState = instance.getState();
+    void applyNetworkProxy(initialState.config);
     // Create the tray before the main window so a start-minimized launch sees
     // the tray as an existing way back and starts hidden in the tray instead
     // of minimized on the taskbar.

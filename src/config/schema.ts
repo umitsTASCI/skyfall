@@ -113,6 +113,7 @@ export const DEFAULT_CUSTOM_THEME: CustomThemeConfig = {
 
 export type ProviderPreset = string;
 export type ProviderTransport = "direct" | "auto" | "gateway";
+export type ProviderApiFormat = "openai" | "anthropic";
 export type CaptureBackend = "auto" | "gdi" | "dxgi" | "desktop_capturer";
 export const REASONING_EFFORTS = [
   "auto",
@@ -128,6 +129,7 @@ export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 export interface ProviderProfile {
   preset: ProviderPreset;
   transport: ProviderTransport;
+  apiFormat?: ProviderApiFormat;
   baseUrl: string;
   model: string;
   local: boolean;
@@ -333,7 +335,15 @@ export const PROVIDER_PRESETS: Record<
   | "openrouter"
   | "nvidia"
   | "groq"
-  | "lmstudio",
+  | "lmstudio"
+  | "mistral"
+  | "xai"
+  | "together"
+  | "fireworks"
+  | "cerebras"
+  | "sambanova"
+  | "huggingface"
+  | "perplexity",
   Omit<ProviderProfile, "preset" | "consentToSendFrames">
 > = {
   "opencode-zen": {
@@ -349,9 +359,9 @@ export const PROVIDER_PRESETS: Record<
   deepseek: {
     transport: "direct",
     baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-flash",
+    model: "deepseek-chat",
     local: false,
-    vision: true,
+    vision: false,
     maxTokens: 4096,
     temperature: 0.2,
     reasoningEffort: "auto",
@@ -379,7 +389,7 @@ export const PROVIDER_PRESETS: Record<
   google: {
     transport: "direct",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-    model: "gemini-flash-latest",
+    model: "gemini-2.5-flash",
     local: false,
     vision: true,
     maxTokens: 4096,
@@ -389,7 +399,7 @@ export const PROVIDER_PRESETS: Record<
   openai: {
     transport: "direct",
     baseUrl: "https://api.openai.com/v1",
-    model: "gpt-4o-mini",
+    model: "gpt-4.1-mini",
     local: false,
     vision: true,
     maxTokens: 4096,
@@ -398,6 +408,7 @@ export const PROVIDER_PRESETS: Record<
   },
   anthropic: {
     transport: "direct",
+    apiFormat: "anthropic",
     baseUrl: "https://api.anthropic.com/v1",
     model: "claude-sonnet-4-20250514",
     local: false,
@@ -409,7 +420,7 @@ export const PROVIDER_PRESETS: Record<
   openrouter: {
     transport: "direct",
     baseUrl: "https://openrouter.ai/api/v1",
-    model: "openai/gpt-4o-mini",
+    model: "google/gemini-2.5-flash",
     local: false,
     vision: true,
     maxTokens: 4096,
@@ -419,7 +430,7 @@ export const PROVIDER_PRESETS: Record<
   nvidia: {
     transport: "direct",
     baseUrl: "https://integrate.api.nvidia.com/v1",
-    model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    model: "nvidia/nemotron-nano-12b-v2-vl",
     local: false,
     vision: true,
     maxTokens: 4096,
@@ -432,6 +443,86 @@ export const PROVIDER_PRESETS: Record<
     model: "meta-llama/llama-4-scout-17b-16e-instruct",
     local: false,
     vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+    reasoningEffort: "auto",
+  },
+  mistral: {
+    transport: "direct",
+    baseUrl: "https://api.mistral.ai/v1",
+    model: "pixtral-large-latest",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+    reasoningEffort: "auto",
+  },
+  xai: {
+    transport: "direct",
+    baseUrl: "https://api.x.ai/v1",
+    model: "grok-2-vision-latest",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+    reasoningEffort: "auto",
+  },
+  together: {
+    transport: "direct",
+    baseUrl: "https://api.together.xyz/v1",
+    model: "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+    reasoningEffort: "auto",
+  },
+  fireworks: {
+    transport: "direct",
+    baseUrl: "https://api.fireworks.ai/inference/v1",
+    model: "accounts/fireworks/models/llama4-scout-instruct-basic",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+    reasoningEffort: "auto",
+  },
+  cerebras: {
+    transport: "direct",
+    baseUrl: "https://api.cerebras.ai/v1",
+    model: "llama-3.3-70b",
+    local: false,
+    vision: false,
+    maxTokens: 4096,
+    temperature: 0.2,
+    reasoningEffort: "auto",
+  },
+  sambanova: {
+    transport: "direct",
+    baseUrl: "https://api.sambanova.ai/v1",
+    model: "Llama-4-Maverick-17B-128E-Instruct",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+    reasoningEffort: "auto",
+  },
+  huggingface: {
+    transport: "direct",
+    baseUrl: "https://router.huggingface.co/v1",
+    model: "Qwen/Qwen2.5-VL-72B-Instruct",
+    local: false,
+    vision: true,
+    maxTokens: 4096,
+    temperature: 0.2,
+    reasoningEffort: "auto",
+  },
+  perplexity: {
+    transport: "direct",
+    baseUrl: "https://api.perplexity.ai",
+    model: "sonar-pro",
+    local: false,
+    vision: false,
     maxTokens: 4096,
     temperature: 0.2,
     reasoningEffort: "auto",
@@ -482,9 +573,15 @@ export function createDefaultConfig(): SkyfallConfig {
       fallback: [],
       profiles: {
         "opencode-zen": { preset: "opencode-zen", ...PROVIDER_PRESETS["opencode-zen"], consentToSendFrames: false },
+        openai: { preset: "openai", ...PROVIDER_PRESETS.openai, consentToSendFrames: false },
+        anthropic: { preset: "anthropic", ...PROVIDER_PRESETS.anthropic, consentToSendFrames: false },
+        google: { preset: "google", ...PROVIDER_PRESETS.google, consentToSendFrames: false },
+        openrouter: { preset: "openrouter", ...PROVIDER_PRESETS.openrouter, consentToSendFrames: false },
+        nvidia: { preset: "nvidia", ...PROVIDER_PRESETS.nvidia, consentToSendFrames: false },
+        groq: { preset: "groq", ...PROVIDER_PRESETS.groq, consentToSendFrames: false },
         deepseek: { preset: "deepseek", ...PROVIDER_PRESETS.deepseek, consentToSendFrames: false },
         ollama: { preset: "ollama", ...PROVIDER_PRESETS.ollama, consentToSendFrames: true },
-        google: { preset: "google", ...PROVIDER_PRESETS.google, consentToSendFrames: false },
+        lmstudio: { preset: "lmstudio", ...PROVIDER_PRESETS.lmstudio, consentToSendFrames: true },
       },
     },
     capture: {
@@ -604,9 +701,15 @@ export function createDefaultConfig(): SkyfallConfig {
       crashReports: false,
       providerConsent: {
         "opencode-zen": false,
+        openai: false,
+        anthropic: false,
+        google: false,
+        openrouter: false,
+        nvidia: false,
+        groq: false,
         deepseek: false,
         ollama: true,
-        google: false,
+        lmstudio: true,
       },
       shareFramesWithCloud: false,
       shareAudioWithCloud: false,
@@ -629,6 +732,14 @@ export function createDefaultConfig(): SkyfallConfig {
         "openrouter.ai",
         "integrate.api.nvidia.com",
         "api.groq.com",
+        "api.mistral.ai",
+        "api.x.ai",
+        "api.together.xyz",
+        "api.fireworks.ai",
+        "api.cerebras.ai",
+        "api.sambanova.ai",
+        "router.huggingface.co",
+        "api.perplexity.ai",
         "127.0.0.1",
         "localhost",
       ],
@@ -652,7 +763,7 @@ export function createDefaultConfig(): SkyfallConfig {
   };
 }
 
-type StringSpec = { kind: "string"; enum?: readonly string[] };
+type StringSpec = { kind: "string"; enum?: readonly string[]; optional?: boolean };
 type NumberSpec = { kind: "number"; min?: number; max?: number; integer?: boolean };
 type BooleanSpec = { kind: "boolean" };
 type ObjectSpec = { kind: "object"; fields: Record<string, FieldSpec> };
@@ -680,6 +791,7 @@ const arr = (items: FieldSpec): ArraySpec => ({ kind: "array", items });
 const providerProfileSpec = obj({
   preset: str(),
   transport: str(["direct", "auto", "gateway"]),
+  apiFormat: { kind: "string", enum: ["openai", "anthropic"], optional: true },
   baseUrl: str(),
   model: str(),
   local: bool(),
@@ -935,8 +1047,9 @@ function validateValue(
         errors.push(`${path}: expected object`);
         return;
       }
-      for (const key of Object.keys(spec.fields)) {
+      for (const [key, fieldSpec] of Object.entries(spec.fields)) {
         if (!(key in value)) {
+          if (fieldSpec.kind === "string" && fieldSpec.optional) continue;
           errors.push(`${path}.${key}: missing`);
         }
       }
@@ -944,6 +1057,9 @@ function validateValue(
         const fieldSpec = spec.fields[key];
         if (!fieldSpec) {
           errors.push(`${path}.${key}: unknown setting`);
+          continue;
+        }
+        if (value[key] === undefined && fieldSpec.kind === "string" && fieldSpec.optional) {
           continue;
         }
         validateValue(value[key], fieldSpec, `${path}.${key}`, errors);

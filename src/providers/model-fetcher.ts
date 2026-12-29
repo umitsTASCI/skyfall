@@ -1,5 +1,9 @@
 import type { ProviderProfile } from "../config/schema.ts";
-import { modelsUrl } from "./openai-compatible.ts";
+import {
+  candidateOpenAIModelsUrls,
+  describeNetworkError,
+  isAnthropicCompatible,
+} from "./http.ts";
 import { anthropicModelsUrl } from "./anthropic.ts";
 
 export interface FetchedModel {
@@ -132,12 +136,27 @@ function isGoogleEndpoint(providerId: string, profile: ProviderProfile): boolean
 }
 
 function isAnthropicEndpoint(providerId: string, profile: ProviderProfile): boolean {
-  if (providerId === "anthropic" || profile.preset === "anthropic") return true;
+  return isAnthropicCompatible({
+    id: providerId,
+    preset: profile.preset,
+    baseUrl: profile.baseUrl,
+    apiFormat: profile.apiFormat,
+  });
+}
+
+function modelHeadersFor(baseUrl: string, apiKey: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   try {
-    return new URL(profile.baseUrl).hostname.toLowerCase() === "api.anthropic.com";
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) {
+      headers["HTTP-Referer"] = "https://github.com/skyfall";
+      headers["X-Title"] = "Skyfall";
+    }
   } catch {
-    return false;
+    // Invalid URLs surface from fetch.
   }
+  return headers;
 }
 
 function isOllamaEndpoint(providerId: string, profile: ProviderProfile): boolean {
@@ -301,25 +320,31 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
       return { ok: true, models: sortModels(models) };
     }
 
-    // 4. Generic OpenAI-compatible /models (OpenAI, OpenRouter, NVIDIA, Groq, DeepSeek, LM Studio, Custom)
-    const headers: Record<string, string> = {};
-    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    const res = await fetchJsonWithTimeout(fetchImpl, modelsUrl(baseUrl), headers, timeoutMs, apiKey);
+    // 4. Generic OpenAI-compatible /models (OpenAI, OpenRouter, NVIDIA, Groq, DeepSeek, Mistral, xAI, Together, Fireworks, Cerebras, SambaNova, HuggingFace, LM Studio, Custom)
+    const headers = modelHeadersFor(baseUrl, apiKey);
+    const candidates = candidateOpenAIModelsUrls(baseUrl);
+    let res = await fetchJsonWithTimeout(fetchImpl, candidates[0]!, headers, timeoutMs, apiKey);
+    if (!res.ok && res.status === 404 && candidates.length > 1) {
+      res = await fetchJsonWithTimeout(fetchImpl, candidates[1]!, headers, timeoutMs, apiKey);
+    }
     if (!res.ok) {
       return {
         ok: false,
         models: [],
         error:
           res.status === 401 || res.status === 403
-            ? `API anahtarı reddedildi (HTTP ${res.status}).`
-            : `Model listesi alınamadı (HTTP ${res.status})${res.errorText ? `: ${res.errorText.slice(0, 120)}` : ""}`,
+            ? `API key rejected (HTTP ${res.status}).`
+            : `Could not fetch model list (HTTP ${res.status})${res.errorText ? `: ${res.errorText.slice(0, 120)}` : ""}`,
       };
     }
-    const rawList = Array.isArray((res.json as { data?: unknown })?.data)
-      ? ((res.json as { data: Array<Record<string, unknown>> }).data)
-      : Array.isArray(res.json)
-        ? (res.json as Array<Record<string, unknown>>)
-        : [];
+    const payload = res.json as { data?: unknown; models?: unknown } | unknown[];
+    const rawList = Array.isArray((payload as { data?: unknown })?.data)
+      ? ((payload as { data: Array<Record<string, unknown>> }).data)
+      : Array.isArray((payload as { models?: unknown })?.models)
+        ? ((payload as { models: Array<Record<string, unknown>> }).models)
+        : Array.isArray(payload)
+          ? (payload as Array<Record<string, unknown>>)
+          : [];
     const models: FetchedModel[] = [];
     const seen = new Set<string>();
     for (const item of rawList) {
@@ -349,11 +374,11 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
     }
     return { ok: true, models: sortModels(models) };
   } catch (error) {
-    const raw = error instanceof Error ? error.message : "ağ hatası";
+    const raw = describeNetworkError(error, "network error");
     return {
       ok: false,
       models: [],
-      error: redactKey(`Model listesi alınamadı: ${raw}`, apiKey),
+      error: redactKey(`Could not fetch model list: ${raw}`, apiKey),
     };
   }
 }

@@ -126,7 +126,7 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
 
   const initial = host.getState();
   assert.deepEqual(initial.catalog.providers, []);
-  assert.equal(initial.providers.some((item) => item.id === "openrouter"), false);
+  assert.equal(initial.providers.some((item) => item.id === "mistral"), false);
 
   const result = await host.refreshCatalog();
   assert.equal(result.ok, true);
@@ -139,7 +139,7 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
   // Existing built-in profiles are not overwritten or duplicated.
   assert.equal(state.config.providers.active, "opencode-zen");
   assert.equal(profiles["opencode-zen"]?.model, "deepseek-v4.1-flash-free");
-  assert.equal(profiles.deepseek?.model, "deepseek-flash");
+  assert.equal(profiles.deepseek?.model, "deepseek-chat");
   // Discovered `opencode` maps onto the existing `opencode-zen` profile.
   assert.equal(Object.hasOwn(profiles, "opencode"), false);
   assert.deepEqual(Object.keys(profiles).sort(), [
@@ -150,17 +150,20 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
     "free-api",
     "google",
     "groq",
+    "lmstudio",
     "mystery-gw",
+    "nvidia",
     "ollama",
+    "openai",
     "opencode-zen",
     "openrouter",
   ]);
 
   assert.deepEqual(profiles.openrouter, {
     preset: "openrouter",
-    transport: "auto",
+    transport: "direct",
     baseUrl: "https://openrouter.ai/api/v1",
-    model: "openrouter/free-vision",
+    model: "google/gemini-2.5-flash",
     local: false,
     vision: true,
     consentToSendFrames: false,
@@ -168,12 +171,13 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
     temperature: 0.2,
     reasoningEffort: "auto",
   });
-  assert.equal(profiles.anthropic?.transport, "gateway");
+  assert.equal(profiles.anthropic?.transport, "direct");
+  assert.equal(profiles.anthropic?.apiFormat, "anthropic");
   // Google is a built-in direct Gemini profile now; the catalog must not
   // rewrite its transport or base URL.
   assert.equal(profiles.google?.transport, "direct");
   assert.equal(profiles.google?.baseUrl, "https://generativelanguage.googleapis.com/v1beta/openai");
-  assert.equal(profiles.google?.model, "gemini-flash-latest");
+  assert.equal(profiles.google?.model, "gemini-2.5-flash");
   assert.equal(profiles["cloudflare-workers-ai"]?.transport, "gateway");
   assert.equal(profiles["mystery-gw"]?.transport, "gateway");
   assert.equal(profiles["mystery-gw"]?.baseUrl, "");
@@ -181,9 +185,9 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
   assert.equal(profiles["free-api"]?.transport, "direct");
   assert.equal(profiles["free-api"]?.local, true);
   assert.equal(profiles.bonsai?.transport, "direct");
-  assert.equal(profiles.groq?.transport, "auto");
-  assert.equal(profiles.groq?.vision, false);
-  assert.equal(profiles.groq?.model, "");
+  assert.equal(profiles.groq?.transport, "direct");
+  assert.equal(profiles.groq?.vision, true);
+  assert.equal(profiles.groq?.model, "meta-llama/llama-4-scout-17b-16e-instruct");
 
   // Newly added remote provider hosts join the allowlist; loopback hosts do not duplicate.
   const hosts = state.config.network.allowedHosts;
@@ -202,7 +206,7 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
 
   // Profiles are persisted to disk.
   const persisted = loadConfig(configPath);
-  assert.equal(persisted.providers.profiles.openrouter?.model, "openrouter/free-vision");
+  assert.equal(persisted.providers.profiles.openrouter?.model, "google/gemini-2.5-flash");
 
   const byId = new Map(state.providers.map((item) => [item.id, item]));
   const zen = byId.get("opencode-zen");
@@ -221,23 +225,23 @@ test("catalog: refresh auto-adds every discovered provider, persists profiles an
   assert.equal(openrouter.online, null);
   assert.equal(openrouter.imageModels, 2);
   assert.equal(openrouter.modelImageCapable, true);
-  assert.equal(openrouter.requiresKey, false);
+  assert.equal(openrouter.requiresKey, true);
   assert.equal(openrouter.consentRequired, true);
   assert.equal(openrouter.consentGiven, false);
-  assert.deepEqual(openrouter.blockers.map((item) => item.code), ["consent_required"]);
+  assert.ok(openrouter.blockers.some((item) => item.code === "consent_required"));
 
   const anthropic = byId.get("anthropic");
   assert.ok(anthropic);
-  assert.equal(anthropic.transport, "gateway");
-  assert.equal(anthropic.requiresKey, false);
+  assert.equal(anthropic.transport, "direct");
+  assert.equal(anthropic.requiresKey, true);
   assert.equal(anthropic.discovered, true);
 
   const groq = byId.get("groq");
   assert.ok(groq);
   assert.equal(groq.imageModels, 0);
-  assert.equal(groq.modelImageCapable, false);
-  assert.equal(groq.vision, false);
-  assert.ok(groq.blockers.some((item) => item.code === "missing_model"));
+  assert.equal(groq.modelImageCapable, true);
+  assert.equal(groq.vision, true);
+  assert.ok(groq.blockers.some((item) => item.code === "consent_required"));
 
   const freeApi = byId.get("free-api");
   assert.ok(freeApi);
@@ -315,7 +319,7 @@ test("catalog: refresh never overwrites existing profiles and flags non-image cu
   const deepseek = summaries.get("deepseek");
   assert.ok(deepseek);
   assert.equal(deepseek.discovered, true);
-  assert.equal(deepseek.modelImageCapable, true);
+  assert.equal(deepseek.modelImageCapable, false);
   assert.equal(deepseek.blockers.some((item) => item.code === "model_not_image_capable"), false);
   host.dispose();
 });
@@ -409,7 +413,7 @@ test("catalog: errors keep the last known providers and concurrent refreshes sha
           error: "OpenCode CLI bulunamadı.",
         };
       }
-      return makeCatalog([provider("groq", { name: "Groq", baseUrl: "https://api.groq.com/openai/v1" })], 1500);
+      return makeCatalog([provider("mistral", { name: "Mistral", baseUrl: "https://api.mistral.ai/v1" })], 1500);
     },
   });
 
@@ -417,20 +421,20 @@ test("catalog: errors keep the last known providers and concurrent refreshes sha
   assert.equal(thrown.ok, false);
   assert.match(thrown.errors[0] ?? "", /cli patladı/);
   assert.equal(host.getState().catalog.providers.length, 0);
-  assert.equal(host.getState().config.providers.profiles.groq, undefined);
+  assert.equal(host.getState().config.providers.profiles.mistral, undefined);
 
   mode = "ok";
   const ok = await host.refreshCatalog();
   assert.equal(ok.ok, true);
   assert.equal(host.getState().catalog.providers.length, 1);
-  assert.equal(host.getState().config.providers.profiles.groq?.transport, "auto");
+  assert.equal(host.getState().config.providers.profiles.mistral?.transport, "direct");
 
   mode = "error";
   const failed = await host.refreshCatalog();
   assert.equal(failed.ok, false);
   assert.match(failed.errors[0] ?? "", /OpenCode CLI bulunamadı/);
   // Last known providers survive a transient discovery error, with its error attached.
-  assert.deepEqual(host.getState().catalog.providers.map((item) => item.id), ["groq"]);
+  assert.deepEqual(host.getState().catalog.providers.map((item) => item.id), ["mistral"]);
   assert.equal(host.getState().catalog.error, "OpenCode CLI bulunamadı.");
 
   // Two concurrent refreshes share one in-flight discovery.
@@ -507,11 +511,11 @@ test("catalog: selectProvider and selectModel allow any chat model while keeping
   assert.ok(states.length > beforeEvents);
   let state = host.getState();
   assert.equal(state.config.providers.active, "openrouter");
-  assert.equal(state.config.providers.profiles.openrouter?.model, "openrouter/free-vision");
+  assert.equal(state.config.providers.profiles.openrouter?.model, "google/gemini-2.5-flash");
   assert.equal(state.config.providers.profiles.openrouter?.vision, true);
   assert.equal(loadConfig(configPath).providers.active, "openrouter");
   // Selecting a provider is not consent and does not invent an API key.
-  assert.equal(state.config.privacy.providerConsent.openrouter, undefined);
+  assert.equal(state.config.privacy.providerConsent.openrouter, false);
   assert.ok(
     state.providers
       .find((item) => item.id === "openrouter")
@@ -560,10 +564,10 @@ test("catalog: discovered profiles accept API keys and gateway profiles need no 
     helper: null,
     loadCatalog: async () => sampleCatalog(),
   });
-  assert.equal((await host.setApiKey("openrouter", "sk-before-discovery")).ok, false);
+  assert.equal((await host.setApiKey("mistral", "sk-before-discovery")).ok, false);
   await host.refreshCatalog();
 
-  // API keys work for auto-added profiles immediately after discovery.
+  // API keys work for built-in direct profiles immediately.
   const saved = await host.setApiKey("openrouter", "sk-openrouter-test-key");
   assert.equal(saved.ok, true);
   const openrouter = host.getState().providers.find((item) => item.id === "openrouter");
@@ -578,21 +582,20 @@ test("catalog: discovered profiles accept API keys and gateway profiles need no 
     [],
   );
   assert.equal((await host.clearApiKey("openrouter")).ok, true);
-  // Auto transport presets fall back to the keyless OpenCode gateway, so no
-  // missing-key blocker remains after the Skyfall key is removed.
+  // Direct presets require a Skyfall API key once cleared.
   assert.deepEqual(
     host.getState().providers.find((item) => item.id === "openrouter")?.blockers.map((item) => item.code),
-    [],
+    ["missing_api_key"],
   );
 
-  // Gateway profiles never ask for a Skyfall API key.
-  const anthropic = host.getState().providers.find((item) => item.id === "anthropic");
-  assert.ok(anthropic);
-  assert.equal(anthropic.requiresKey, false);
-  assert.deepEqual(anthropic.blockers.map((item) => item.code), ["consent_required"]);
-  host.updateConfig({ privacy: { providerConsent: { anthropic: true } } });
+  // Gateway-only profiles never ask for a Skyfall API key.
+  const cf = host.getState().providers.find((item) => item.id === "cloudflare-workers-ai");
+  assert.ok(cf);
+  assert.equal(cf.requiresKey, false);
+  assert.deepEqual(cf.blockers.map((item) => item.code), ["consent_required"]);
+  host.updateConfig({ privacy: { providerConsent: { "cloudflare-workers-ai": true } } });
   assert.deepEqual(
-    host.getState().providers.find((item) => item.id === "anthropic")?.blockers,
+    host.getState().providers.find((item) => item.id === "cloudflare-workers-ai")?.blockers,
     [],
   );
   host.dispose();
@@ -661,6 +664,13 @@ test("catalog: gateway profiles are probed and run through the default gateway t
     },
   });
   await host.refreshCatalog();
+  host.updateConfig({
+    providers: {
+      profiles: {
+        anthropic: { transport: "gateway", model: "claude-vision" },
+      },
+    },
+  });
 
   // Probe is still policy-gated by consent and makes no CLI calls before it.
   const blocked = await host.testProvider("anthropic");
@@ -803,7 +813,15 @@ test("catalog: auto transport falls back to the gateway when the direct endpoint
   // Point the auto-transport profile at a refused loopback port so the direct
   // OpenAI-compatible attempt fails fast, then the gateway takes over.
   const setup = host.updateConfig({
-    providers: { profiles: { openrouter: { baseUrl: "http://127.0.0.1:1/v1" } } },
+    providers: {
+      profiles: {
+        openrouter: {
+          transport: "auto",
+          baseUrl: "http://127.0.0.1:1/v1",
+          model: "openrouter/free-vision",
+        },
+      },
+    },
     privacy: { providerConsent: { openrouter: true } },
   });
   assert.equal(setup.ok, true);

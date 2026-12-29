@@ -1,3 +1,9 @@
+import {
+  candidateOpenAIChatUrls,
+  describeNetworkError,
+  openAIChatCompletionsUrl,
+  openAIModelsUrl,
+} from "./http.ts";
 import { type ReasoningEffort } from "../config/schema.ts";
 import { TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "./prompt.ts";
 import {
@@ -50,7 +56,7 @@ export function resolveWatchdogLimits(
   reasoningTimeoutMs: number | undefined,
 ): { totalMs: number | undefined; idleMs: number; reasoningMs: number } {
   const totalMs = timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : undefined;
-  const fallback = Math.min(20_000, totalMs ?? 20_000);
+  const fallback = Math.min(45_000, totalMs ?? 45_000);
   const idleMs = idleTimeoutMs === undefined ? fallback : Math.max(0, idleTimeoutMs);
   const reasoningMs = reasoningTimeoutMs === undefined ? fallback : Math.max(0, reasoningTimeoutMs);
   return { totalMs, idleMs, reasoningMs };
@@ -157,15 +163,11 @@ interface StreamPayload {
 // completions endpoint (`https://host/v1/chat/completions`). Both must reach
 // the same endpoint instead of doubling the path.
 export function chatCompletionsUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
-  if (/\/chat\/completions$/i.test(trimmed)) return trimmed;
-  return `${trimmed}/chat/completions`;
+  return openAIChatCompletionsUrl(baseUrl);
 }
 
 export function modelsUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
-  const root = trimmed.replace(/\/chat\/completions$/i, "");
-  return `${root}/models`;
+  return openAIModelsUrl(baseUrl);
 }
 
 // Backoff between transport-level retries; resolves early when the turn aborts.
@@ -291,7 +293,13 @@ export function buildUserContent(
 const OPENAI_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i;
 
 const TOOLS_UNSUPPORTED_RE =
-  /(tools?|function.?call|tool_choice|tool.?use).*(not supported|unsupported|unknown field|unrecognized|not allowed|does not support|invalid parameter|minItems|maxItems|minimum|maximum|schema)|(not supported|unsupported|does not support).*(tools?|function.?call|tool_choice|tool.?use)|no endpoints found that support tool|tool_use_failed|failed to call a function|failed_generation|does not support tools/i;
+  /(tools?|function.?call|tool_choice|tool.?use).*(not supported|unsupported|unknown field|unrecognized|not allowed|does not support|invalid parameter|minItems|maxItems|minimum|maximum|schema)|(not supported|unsupported|does not support).*(tools?|function.?call|tool_choice|tool.?use)|no endpoints found that support tool|tool_use_failed|failed to call a function|failed_generation|does not support tools|function calling is not|does not support function|tools is not supported|invalid_request_error.*tools|unsupported.*tool/i;
+
+const VISION_REJECTED_RE =
+  /(?:image|images|vision|visual|multimodal|multi-modal|image_url|content[-_ ]?type|inline_data|media_type|screenshot)[\s\S]{0,120}?(?:not support(?:ed)?|unsupported|not allowed|disabl(?:ed|es)|not enabled|reject(?:ed|s)?|invalid|unable|cannot|can't|only supports? text|text[- ]only|not available|too (?:large|big|small)|must be)|(?:not support(?:ed)?|unsupported|not allowed|disabl(?:ed|es)|not enabled|only supports? text|text[- ]only|cannot|can't|does not accept|doesn't accept|reject(?:ed|s)?)[\s\S]{0,80}?(?:image|images|vision|visual|multimodal|multi-modal|content[-_ ]?type|inline_data|screenshot)|(?:only supports? text|text[- ]only|enable[-_ ]?multimodal|no endpoints? found that support (?:image|vision|multimodal))|(?:content|messages?(?:\[\d+\])?\.content)[\s\S]{0,40}?(?:must|should|expected|needs? to|has to) be (?:a )?(?:plain )?string|expected (?:a )?string[\s\S]{0,40}?got (?:an? )?array|(?:array|multi-?part)[\s\S]{0,40}?(?:not supported|unsupported|not allowed)/i;
+
+const EXTRA_HISTORY_FIELD_RE =
+  /(reasoning_content|extra_content|extra_forbidden|unrecognized|unknown field|additional propert)/i;
 
 const MAX_TOKENS_PARAM_RE =
   /(max_tokens|max_completion_tokens).*(not supported|unsupported|use ['"`]?max_completion_tokens|invalid|unknown)/i;
@@ -309,7 +317,7 @@ const STREAM_UNSUPPORTED_RE =
   /stream.*(not supported|unsupported|must be false|not allowed)/i;
 
 const REASONING_PARAM_UNSUPPORTED_RE =
-  /(reasoning_effort|reasoning|thinking|enable_thinking|chat_template_kwargs|thinking_config|thinking_budget).*(not supported|unsupported|unknown|unrecognized|invalid|not allowed|unexpected|extra_forbidden|does not support|must be|expected|valid values?|literal_error|enum)|(not supported|unsupported|unknown|unrecognized|invalid|unexpected).*(reasoning_effort|reasoning|thinking|enable_thinking|chat_template_kwargs)/i;
+  /(reasoning_effort|reasoning|thinking|enable_thinking|chat_template_kwargs|thinking_config|thinking_budget).*(not supported|unsupported|unknown|unrecognized|invalid|not allowed|unexpected|extra_forbidden|does not support|must be|expected|valid values?|literal_error|enum)|(not supported|unsupported|unknown|unrecognized|invalid|unexpected).*(reasoning_effort|reasoning|thinking|enable_thinking|chat_template_kwargs)|invalid value.*none|none.*not.*valid|extra_forbidden|unrecognized request argument/i;
 
 function splitInlineThinkTags(raw: string): { text: string; reasoning: string } {
   if (!raw || !/<think>/i.test(raw)) return { text: raw, reasoning: "" };
@@ -355,6 +363,15 @@ function isOpenRouterUrl(baseUrl: string): boolean {
   try {
     const host = new URL(baseUrl).hostname.toLowerCase();
     return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
+function isDeepSeekUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "api.deepseek.com" || host.endsWith(".deepseek.com");
   } catch {
     return false;
   }
@@ -414,6 +431,8 @@ function serializeMessages(
   withTools: boolean,
   injectTextFallback: boolean,
   mergeSystemIntoUser: boolean,
+  includeAssistantReasoning: boolean,
+  includeToolExtraContent: boolean,
 ): Array<Record<string, unknown>> {
   const raw: Array<Record<string, unknown>> = [];
   let injectedSystem = false;
@@ -457,7 +476,7 @@ function serializeMessages(
           .join("\n");
         const content = msg.content ? `${msg.content}\n${callSummary}` : callSummary;
         const entry: Record<string, unknown> = { role: "assistant", content };
-        if (msg.reasoning && msg.reasoning.length > 0) {
+        if (includeAssistantReasoning && msg.reasoning && msg.reasoning.length > 0) {
           entry.reasoning_content = msg.reasoning;
         }
         raw.push(entry);
@@ -467,7 +486,7 @@ function serializeMessages(
         role: "assistant",
         content: msg.content ?? "",
       };
-      if (msg.reasoning && msg.reasoning.length > 0) {
+      if (includeAssistantReasoning && msg.reasoning && msg.reasoning.length > 0) {
         entry.reasoning_content = msg.reasoning;
       }
       if (withTools && msg.toolCalls && msg.toolCalls.length > 0) {
@@ -475,7 +494,9 @@ function serializeMessages(
           id: tc.id,
           type: "function",
           function: { name: tc.name, arguments: tc.argumentsJson },
-          ...(tc.extraContent !== undefined ? { extra_content: tc.extraContent } : {}),
+          ...(includeToolExtraContent && tc.extraContent !== undefined
+            ? { extra_content: tc.extraContent }
+            : {}),
         }));
       }
       raw.push(entry);
@@ -613,6 +634,10 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   private omitToolChoice = false;
   private mergeSystemIntoUser = false;
   private disableStream = false;
+  private stripVision = false;
+  private includeAssistantReasoning: boolean;
+  private includeToolExtraContent: boolean;
+  private resolvedChatUrl: string | null = null;
   private effectiveReasoningEffort: ReasoningEffort;
   private omitReasoning = false;
   private omitReasoningEffortKeepTemplate = false;
@@ -623,6 +648,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   // user efforts still win and a 400 on the parameter falls back cleanly.
   private autoThinkingOff: boolean;
   private forceThinkingOff = false;
+  private forceThinkingOffSent = false;
   private thinkingRecoveryDisabled = false;
 
   constructor(options: OpenAICompatibleOptions) {
@@ -637,6 +663,27 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     this.omitTemperature = isReasoningSeries;
     this.effectiveReasoningEffort = options.reasoningEffort ?? "auto";
     this.autoThinkingOff = isNvidiaNimUrl(options.baseUrl);
+    this.includeAssistantReasoning =
+      isDeepSeekUrl(options.baseUrl) || isOpenRouterUrl(options.baseUrl);
+    this.includeToolExtraContent = isGeminiOpenAIUrl(options.baseUrl);
+  }
+
+  private get effectiveVision(): boolean {
+    return this.supportsVision && !this.stripVision;
+  }
+
+  private activeChatUrl(): string {
+    return this.resolvedChatUrl ?? chatCompletionsUrl(this.options.baseUrl);
+  }
+
+  private tryFallbackChatUrl(status: number | undefined): boolean {
+    if (status !== 404) return false;
+    const candidates = candidateOpenAIChatUrls(this.options.baseUrl);
+    const current = this.activeChatUrl();
+    const next = candidates.find((candidate) => candidate !== current);
+    if (!next || this.resolvedChatUrl === next) return false;
+    this.resolvedChatUrl = next;
+    return true;
   }
 
   // Builds the provider-specific reasoning controls for one request body.
@@ -648,6 +695,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
       if (this.forceThinkingOff) effort = "off";
       else if (isNvidiaNimUrl(baseUrl) && this.autoThinkingOff) effort = "off";
     }
+    this.forceThinkingOffSent = configured === "auto" && this.forceThinkingOff && effort === "off";
     if (effort === null) return;
     if (isOpenRouterUrl(baseUrl)) {
       body.reasoning = effort === "off" ? { enabled: false } : { effort };
@@ -710,6 +758,13 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   // Returns true when a retry with a reduced parameter shape should happen.
   private adaptReasoningParamError(error: ProviderError): boolean {
     if (error.status !== 400 && error.status !== 422) return false;
+    if (this.forceThinkingOffSent && this.effectiveReasoningEffort === "auto" && this.forceThinkingOff) {
+      // Roll back speculative thinking-off recovery on ANY 400/422 (even terse ones).
+      this.forceThinkingOff = false;
+      this.forceThinkingOffSent = false;
+      this.thinkingRecoveryDisabled = true;
+      return true;
+    }
     if (!REASONING_PARAM_UNSUPPORTED_RE.test(error.message)) return false;
     if (this.effectiveReasoningEffort === "auto") {
       if (isNvidiaNimUrl(this.options.baseUrl) && this.autoThinkingOff) {
@@ -760,11 +815,14 @@ export class OpenAICompatibleProvider implements PlannerProvider {
 
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
     const hadTools = Boolean(request.tools && request.tools.length > 0);
+    const hadImages = request.messages.some(
+      (msg) => Array.isArray(msg.images) && msg.images.length > 0,
+    );
     let transportRetries = 0;
     let httpRetries = 0;
     let thinkingRecoveries = 0;
     let stallRetries = 0;
-    for (let attempt = 0; attempt < 16; attempt++) {
+    for (let attempt = 0; attempt < 18; attempt++) {
       const useTools = !this.toolsUnsupported && hadTools;
       try {
         const result = await this.executeTurn(request, useTools, hadTools && !useTools);
@@ -828,6 +886,19 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           continue;
         }
         const status = error.status;
+        if (this.tryFallbackChatUrl(status)) {
+          continue;
+        }
+        if (
+          hadImages &&
+          this.effectiveVision &&
+          (status === 415 ||
+            ((status === 400 || status === 404 || status === 413 || status === 422) &&
+              VISION_REJECTED_RE.test(error.message)))
+        ) {
+          this.stripVision = true;
+          continue;
+        }
         if (useTools && (status === 400 || status === 404 || status === 422)) {
           if (!this.omitToolChoice && TOOL_CHOICE_UNSUPPORTED_RE.test(error.message)) {
             this.omitToolChoice = true;
@@ -840,6 +911,22 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         }
         if (status === 400 || status === 422) {
           if (this.adaptReasoningParamError(error)) continue;
+          if (
+            this.includeAssistantReasoning &&
+            EXTRA_HISTORY_FIELD_RE.test(error.message) &&
+            /reasoning_content|extra_forbidden|unrecognized|unknown field|additional/i.test(error.message)
+          ) {
+            this.includeAssistantReasoning = false;
+            continue;
+          }
+          if (
+            this.includeToolExtraContent &&
+            EXTRA_HISTORY_FIELD_RE.test(error.message) &&
+            /extra_content|extra_forbidden|unrecognized|unknown field|additional/i.test(error.message)
+          ) {
+            this.includeToolExtraContent = false;
+            continue;
+          }
           if (!this.useMaxCompletionTokens && MAX_TOKENS_PARAM_RE.test(error.message)) {
             this.useMaxCompletionTokens = true;
             continue;
@@ -854,6 +941,12 @@ export class OpenAICompatibleProvider implements PlannerProvider {
           }
           if (!this.disableStream && STREAM_UNSUPPORTED_RE.test(error.message)) {
             this.disableStream = true;
+            continue;
+          }
+          // Last-resort fallback: if the server rejected a tool-bearing request
+          // with a terse 400/422, retry once without native tools.
+          if (useTools && !this.toolsUnsupported) {
+            this.toolsUnsupported = true;
             continue;
           }
         }
@@ -873,13 +966,15 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   ): Promise<ProviderTurnResult> {
     const { baseUrl, model, apiKey, temperature, maxTokens, headers, timeoutMs } = this.options;
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const url = chatCompletionsUrl(baseUrl);
+    const url = this.activeChatUrl();
     const messages = serializeMessages(
       request.messages,
-      this.supportsVision,
+      this.effectiveVision,
       withTools,
       injectTextFallback,
       this.mergeSystemIntoUser,
+      this.includeAssistantReasoning,
+      this.includeToolExtraContent,
     );
     const tools = withTools ? serializeTools(request.tools) : undefined;
     const body: Record<string, unknown> = {
@@ -946,7 +1041,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         if (request.signal?.aborted) return { text: "", toolCalls: [], finishReason: "aborted" };
         const watchdogError = watchdogFailure();
         if (watchdogError) throw watchdogError;
-        const raw = error instanceof Error ? error.message : "network error";
+        const raw = describeNetworkError(error, "network error");
         const message = redactKey(raw, apiKey);
         throw new ProviderError(`Provider request failed: ${message}`, {
           transport: true,
@@ -1183,10 +1278,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   }
 
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
+    const hadImages = Array.isArray(prompt.images) && prompt.images.length > 0;
     let transportRetries = 0;
     let httpRetries = 0;
     let stallRetries = 0;
-    for (let attempt = 0; attempt < 12; attempt++) {
+    for (let attempt = 0; attempt < 14; attempt++) {
       let yielded = false;
       try {
         for await (const chunk of this.executeStream(prompt)) {
@@ -1217,6 +1313,22 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         if (retryableHttpError(error, prompt.signal) && httpRetries < 1) {
           httpRetries++;
           await waitForRetry(350, prompt.signal);
+          continue;
+        }
+        if (this.tryFallbackChatUrl(error.status)) {
+          continue;
+        }
+        if (
+          hadImages &&
+          this.effectiveVision &&
+          (error.status === 415 ||
+            ((error.status === 400 ||
+              error.status === 404 ||
+              error.status === 413 ||
+              error.status === 422) &&
+              VISION_REJECTED_RE.test(error.message)))
+        ) {
+          this.stripVision = true;
           continue;
         }
         if (error.status === 400 || error.status === 422) {
@@ -1250,17 +1362,17 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   private async *executeStream(prompt: ProviderPrompt): AsyncIterable<string> {
     const { baseUrl, model, apiKey, temperature, maxTokens, headers, timeoutMs } = this.options;
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const url = chatCompletionsUrl(baseUrl);
+    const url = this.activeChatUrl();
     const messages = this.mergeSystemIntoUser
       ? [
           {
             role: "user",
-            content: mergeUserContent(prompt.system, buildUserContent(prompt, this.supportsVision)),
+            content: mergeUserContent(prompt.system, buildUserContent(prompt, this.effectiveVision)),
           },
         ]
       : [
           { role: "system", content: prompt.system },
-          { role: "user", content: buildUserContent(prompt, this.supportsVision) },
+          { role: "user", content: buildUserContent(prompt, this.effectiveVision) },
         ];
     const body: Record<string, unknown> = {
       model,
@@ -1325,7 +1437,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         if (prompt.signal?.aborted) return;
         const watchdogError = watchdogFailure();
         if (watchdogError) throw watchdogError;
-        const raw = error instanceof Error ? error.message : "network error";
+        const raw = describeNetworkError(error, "network error");
         const message = redactKey(raw, apiKey);
         // Keep the original error as a cause only when it carries no secret.
         throw new ProviderError(`Provider request failed: ${message}`, {

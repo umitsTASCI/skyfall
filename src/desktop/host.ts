@@ -8,6 +8,7 @@ import {
   mergeConfig,
   parseConfig,
   type AgentMode,
+  type ProviderApiFormat,
   type ProviderProfile,
   type ProviderTransport,
   type ReasoningEffort,
@@ -69,6 +70,8 @@ import {
 } from "../native/helper-client.ts";
 import { OpenAICompatibleProvider } from "../providers/openai-compatible.ts";
 import { AnthropicProvider } from "../providers/anthropic.ts";
+import { isAnthropicCompatible } from "../providers/http.ts";
+import { findOpenCodeBinary, type OpenCodeRunner } from "../providers/opencode-cli.ts";
 import {
   fetchProviderModels as fetchLiveProviderModels,
   type FetchedModel,
@@ -89,7 +92,6 @@ import {
   GatewayPlannerProvider,
   gatewayProviderId,
 } from "../providers/gateway.ts";
-import type { OpenCodeRunner } from "../providers/opencode-cli.ts";
 import { FallbackPlannerProvider, type FallbackEntry } from "../providers/fallback.ts";
 import type { PlannerProvider, ProviderImage } from "../providers/types.ts";
 import { parseActionLine, redactAction, type Action } from "../protocol/actions.ts";
@@ -316,6 +318,7 @@ export interface AgentHostOptions {
   appVersion?: string;
   now?: () => number;
   perceptionOptions?: PerceptionOverrides;
+  providerFetchImpl?: typeof fetch;
   capabilityFetchImpl?: typeof fetch;
   capabilityTimeoutMs?: number;
   voice?: AgentHostVoiceFactories;
@@ -329,6 +332,7 @@ export interface AgentHostOptions {
 export type GatewaySleep = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 interface DefaultProviderFactoryOverrides {
+  fetchImpl?: typeof fetch;
   gatewayBinary?: string | null;
   gatewayRunner?: OpenCodeRunner;
   gatewaySleep?: GatewaySleep;
@@ -340,8 +344,24 @@ interface PendingApproval {
   timer: NodeJS.Timeout;
 }
 
-const GATEWAY_PROVIDER_IDS = new Set(["anthropic", "cloudflare-workers-ai"]);
-const DIRECT_PROVIDER_IDS = new Set(["google"]);
+const GATEWAY_PROVIDER_IDS = new Set(["cloudflare-workers-ai"]);
+const DIRECT_PROVIDER_IDS = new Set([
+  "google",
+  "anthropic",
+  "openai",
+  "openrouter",
+  "nvidia",
+  "groq",
+  "deepseek",
+  "mistral",
+  "xai",
+  "together",
+  "fireworks",
+  "cerebras",
+  "sambanova",
+  "huggingface",
+  "perplexity",
+]);
 
 // Dedicated Gemini Live voice key lives in the same encrypted vault under a
 // reserved id that is never a provider profile.
@@ -425,6 +445,11 @@ function describeRunFailure(
   if (!raw) return "Görev başarısız oldu.";
   const codeMatch = /HTTP\s*(\d{3})/i.exec(raw);
   const code = codeMatch ? Number(codeMatch[1]) : undefined;
+  const clipDetail = (text: string): string => {
+    const cleaned = text.replace(/\s+/g, " ").trim();
+    return cleaned.length > 160 ? `${cleaned.slice(0, 157)}…` : cleaned;
+  };
+  const detailAfterHttp = raw.replace(/^.*?HTTP\s*\d{3}\s*:?\s*/i, "").trim();
   if (code === 401 || code === 403) {
     return `Sağlayıcı API anahtarını reddetti (HTTP ${code}). Ayarlar → Sağlayıcılar'dan anahtarı kontrol edin.`;
   }
@@ -434,14 +459,28 @@ function describeRunFailure(
     if (/content safety screening/i.test(raw)) {
       return "Sağlayıcı ekran görüntüsünü şu anda kabul etmiyor ve görev tamamlanamadı. Görsel bir model seçin veya biraz sonra tekrar deneyin.";
     }
-    return "Sağlayıcı şu anda yanıt vermiyor (HTTP 503). Biraz sonra tekrar deneyin.";
+    return `Sağlayıcı şu anda yanıt vermiyor (HTTP 503).${detailAfterHttp ? ` ${clipDetail(detailAfterHttp)}` : " Biraz sonra tekrar deneyin."}`;
   }
   if (code !== undefined && code >= 500) {
-    return `Sağlayıcı sunucu hatası verdi (HTTP ${code}). Biraz sonra tekrar deneyin.`;
+    return `Sağlayıcı sunucu hatası verdi (HTTP ${code}).${detailAfterHttp ? ` ${clipDetail(detailAfterHttp)}` : " Biraz sonra tekrar deneyin."}`;
   }
-  if (code !== undefined) return `Sağlayıcı isteği reddetti (HTTP ${code}).`;
-  if (/fetch failed|network|socket|ECONN|ENOTFOUND|ETIMEDOUT|timeout|zaman aşım/i.test(raw)) {
-    return "Sağlayıcıya ulaşılamadı (ağ hatası). İnternet bağlantınızı kontrol edip tekrar deneyin.";
+  if (code !== undefined) {
+    return `Sağlayıcı isteği reddetti (HTTP ${code})${detailAfterHttp ? `: ${clipDetail(detailAfterHttp)}` : "."}`;
+  }
+  if (/ECONNREFUSED/i.test(raw)) {
+    return "Sunucuya bağlanılamadı (ECONNREFUSED) — yerel sunucu çalışıyor mu ve port doğru mu?";
+  }
+  if (/ENOTFOUND|EAI_AGAIN|ERR_NAME_NOT_RESOLVED/i.test(raw)) {
+    return "Sağlayıcı alan adı çözümlenemedi (DNS). İnternet veya Base URL adresini kontrol edin.";
+  }
+  if (/CERT_|ERR_TLS_|ERR_SSL_/i.test(raw)) {
+    return `TLS/SSL sertifika hatası: ${clipDetail(raw)}`;
+  }
+  if (/ERR_PROXY|ERR_TUNNEL/i.test(raw)) {
+    return "Proxy bağlantı hatası. Ayarlar → Ağ & Proxy bölümünü kontrol edin.";
+  }
+  if (/fetch failed|network|socket|ECONN|ETIMEDOUT|timeout|zaman aşım/i.test(raw)) {
+    return `Sağlayıcıya ulaşılamadı (ağ hatası): ${clipDetail(raw)}`;
   }
   return raw.length > 220 ? `${raw.slice(0, 217)}…` : raw;
 }
@@ -467,10 +506,13 @@ function transportForDiscovered(provider: DiscoveredProvider): ProviderTransport
   return "auto";
 }
 
-async function loadDefaultCatalog(): Promise<ProviderCatalog> {
+async function loadDefaultCatalog(fetchImpl?: typeof fetch): Promise<ProviderCatalog> {
   const catalog = await discoverProviders();
   if (catalog.error || catalog.providers.length === 0) return catalog;
-  return await probeLoopbackProviders(catalog);
+  return await probeLoopbackProviders(
+    catalog,
+    fetchImpl ? { fetchImpl } : {},
+  );
 }
 
 function defaultProviderFactory(
@@ -479,8 +521,14 @@ function defaultProviderFactory(
 ): PlannerProvider {
   const { id, profile, config, apiKey } = input;
   const stepTimeoutMs = Math.max(1000, config.agent.stepTimeoutMs);
+  const useAnthropic = isAnthropicCompatible({
+    id,
+    preset: profile.preset,
+    baseUrl: profile.baseUrl,
+    apiFormat: profile.apiFormat,
+  });
   const createDirect = (): PlannerProvider => {
-    if (profile.preset === "anthropic" || id === "anthropic") {
+    if (useAnthropic) {
       return new AnthropicProvider({
         id,
         baseUrl: profile.baseUrl,
@@ -490,6 +538,7 @@ function defaultProviderFactory(
         temperature: profile.temperature,
         maxTokens: profile.maxTokens,
         reasoningEffort: profile.reasoningEffort,
+        ...(overrides.fetchImpl ? { fetchImpl: overrides.fetchImpl } : {}),
         timeoutMs: stepTimeoutMs,
       });
     }
@@ -502,8 +551,13 @@ function defaultProviderFactory(
       temperature: profile.temperature,
       maxTokens: profile.maxTokens,
       reasoningEffort: profile.reasoningEffort,
+      ...(overrides.fetchImpl ? { fetchImpl: overrides.fetchImpl } : {}),
       timeoutMs: stepTimeoutMs,
     });
+  };
+  const hasGateway = (): boolean => {
+    if (overrides.gatewayBinary !== undefined) return Boolean(overrides.gatewayBinary);
+    return findOpenCodeBinary() !== null;
   };
   const createGateway = (): PlannerProvider =>
     new GatewayPlannerProvider({
@@ -519,22 +573,20 @@ function defaultProviderFactory(
       ...(overrides.gatewaySleep === undefined ? {} : { sleep: overrides.gatewaySleep }),
     });
   if (profile.transport === "gateway") {
-    if (
-      (profile.preset === "anthropic" || id === "anthropic") &&
-      apiKey &&
-      parseEndpoint(profile.baseUrl) !== null
-    ) {
-      return new AutoTransportPlannerProvider(createDirect(), createGateway);
+    if (useAnthropic && apiKey && parseEndpoint(profile.baseUrl) !== null) {
+      return new AutoTransportPlannerProvider(createDirect(), createGateway, { hasGateway });
     }
     return createGateway();
   }
   const direct = createDirect();
   if (profile.transport === "auto") {
     // Built-in/discovered profiles without a Skyfall key use OpenCode's own
-    // credentials through the keyless gateway instead of sending an
-    // unauthenticated direct request that would be rejected with 401/403.
-    if (autoTransportUsesGateway(profile, apiKey !== undefined)) return createGateway();
-    return new AutoTransportPlannerProvider(direct, createGateway);
+    // credentials through the keyless gateway only when OpenCode CLI exists;
+    // otherwise stay direct so missing-key/direct errors surface clearly.
+    if (autoTransportUsesGateway(profile, apiKey !== undefined) && hasGateway()) {
+      return createGateway();
+    }
+    return new AutoTransportPlannerProvider(direct, createGateway, { hasGateway });
   }
   return direct;
 }
@@ -628,8 +680,10 @@ export class AgentHost {
   private readonly appVersion: string;
   private readonly now: () => number;
   private readonly perceptionOverrides: PerceptionOverrides;
+  private readonly providerFetchImpl: typeof fetch | undefined;
   private readonly capabilityFetchImpl: typeof fetch | undefined;
   private readonly capabilityTimeoutMs: number | undefined;
+  private helperStartPromise: Promise<void> | null = null;
   private readonly createTts: (
     mode: SkyfallConfig["voice"]["tts"],
     options?: SapiTtsOptions,
@@ -768,7 +822,9 @@ export class AgentHost {
   constructor(options: AgentHostOptions = {}) {
     this.configPath = options.configPath ?? defaultConfigPath();
     this.appVersion = options.appVersion ?? "0.0.1";
+    const effectiveFetch = options.providerFetchImpl ?? options.capabilityFetchImpl;
     const factoryOverrides: DefaultProviderFactoryOverrides = {
+      ...(effectiveFetch === undefined ? {} : { fetchImpl: effectiveFetch }),
       ...(options.gatewayBinary === undefined ? {} : { gatewayBinary: options.gatewayBinary }),
       ...(options.gatewayRunner === undefined ? {} : { gatewayRunner: options.gatewayRunner }),
       ...(options.gatewaySleep === undefined ? {} : { gatewaySleep: options.gatewaySleep }),
@@ -776,7 +832,7 @@ export class AgentHost {
     this.gatewayBinary = options.gatewayBinary;
     this.gatewayRunner = options.gatewayRunner;
     this.gatewaySleep = options.gatewaySleep;
-    this.loadCatalog = options.loadCatalog ?? loadDefaultCatalog;
+    this.loadCatalog = options.loadCatalog ?? (() => loadDefaultCatalog(effectiveFetch));
     this.now = options.now ?? (() => Date.now());
     this.catalog = emptyCatalog(this.now);
     this.providerFactory =
@@ -784,7 +840,8 @@ export class AgentHost {
     this.emitFn = options.emit ?? (() => {});
     this.cursorOverlaySink = options.cursorOverlay;
     this.perceptionOverrides = options.perceptionOptions ?? {};
-    this.capabilityFetchImpl = options.capabilityFetchImpl;
+    this.providerFetchImpl = options.providerFetchImpl;
+    this.capabilityFetchImpl = options.capabilityFetchImpl ?? options.providerFetchImpl;
     this.capabilityTimeoutMs = options.capabilityTimeoutMs;
     this.createTts =
       options.voice?.createTts ?? ((mode, ttsOptions) => createTtsEngine(mode, ttsOptions ?? {}));
@@ -878,22 +935,46 @@ export class AgentHost {
     });
   }
 
-  async start(): Promise<void> {
-    await this.ensureVaultLoaded();
-    await this.ensureMemoryLoaded();
-    if (this.helper && !this.helper.running) {
-      this.helperInfo = { running: false };
+  private startHelperAsync(): Promise<void> {
+    if (!this.helper || this.helper.running) return Promise.resolve();
+    if (this.helperStartPromise) return this.helperStartPromise;
+    this.helperInfo = { running: false };
+    const helper = this.helper;
+    let run!: Promise<void>;
+    run = (async () => {
       try {
-        const ping = await this.helper.start();
+        const ping = await helper.start();
+        if (this.disposed) return;
         this.applyPing(ping);
       } catch (error) {
+        if (this.disposed) return;
         this.helperInfo = {
           running: false,
           lastError: error instanceof Error ? error.message : "Native helper failed to start.",
         };
+      } finally {
+        if (this.helperStartPromise === run) this.helperStartPromise = null;
+        if (!this.disposed) this.emitState();
       }
+    })();
+    this.helperStartPromise = run;
+    return run;
+  }
+
+  async start(options: { waitForHelper?: boolean } = {}): Promise<void> {
+    await Promise.all([this.ensureVaultLoaded(), this.ensureMemoryLoaded()]);
+    const waitForHelper = options.waitForHelper !== false;
+    if (this.helper && !this.helper.running) {
+      const helperPromise = this.startHelperAsync();
+      if (waitForHelper) await helperPromise;
     }
-    await this.queueIntegrationSync();
+    const integrationsEnabled =
+      this.config.integrations.mcp.enabled || this.config.integrations.cli.enabled;
+    if (waitForHelper || integrationsEnabled) {
+      await this.queueIntegrationSync();
+    } else {
+      void this.queueIntegrationSync();
+    }
     this.emitState();
   }
 
@@ -907,7 +988,27 @@ export class AgentHost {
       // Re-run the config normalizer so editable fields keep their canonical
       // form (for example Google profiles always target /v1beta/openai).
       const next = coerceConfig(mergeConfig(previous, patch));
-      this.ensureCustomProfileHosts(next);
+      const patchObj =
+        typeof patch === "object" && patch !== null && !Array.isArray(patch)
+          ? (patch as Record<string, unknown>)
+          : null;
+      const patchNetwork =
+        patchObj && typeof patchObj.network === "object" && patchObj.network !== null
+          ? (patchObj.network as Record<string, unknown>)
+          : null;
+      const patchProviders =
+        patchObj && typeof patchObj.providers === "object" && patchObj.providers !== null
+          ? (patchObj.providers as Record<string, unknown>)
+          : null;
+      const explicitlyEditedAllowlist = Boolean(patchNetwork && "allowedHosts" in patchNetwork);
+      const patchedProfiles =
+        patchProviders &&
+        typeof patchProviders.profiles === "object" &&
+        patchProviders.profiles !== null &&
+        !Array.isArray(patchProviders.profiles)
+          ? (patchProviders.profiles as Record<string, unknown>)
+          : null;
+      this.ensureCustomProfileHosts(next, patchedProfiles, explicitlyEditedAllowlist);
       const state = this.persistConfig(previous, next);
       return { ok: true, state };
     } catch (error) {
@@ -922,11 +1023,25 @@ export class AgentHost {
     return this.updateConfig({ agent: { mode: mode as AgentMode } });
   }
 
-  // Custom base-URL profiles managed from the UI stay reachable under the
-  // network allowlist; editing their URL adds the new host automatically.
-  private ensureCustomProfileHosts(config: SkyfallConfig): void {
-    for (const profile of Object.values(config.providers.profiles)) {
-      if (profile.preset !== "custom") continue;
+  // Custom base-URL profiles (and any profile whose baseUrl was explicitly
+  // updated by the user when allowedHosts was not explicitly edited) stay
+  // reachable under the network allowlist.
+  private ensureCustomProfileHosts(
+    config: SkyfallConfig,
+    patchedProfiles: Record<string, unknown> | null = null,
+    explicitlyEditedAllowlist = false,
+  ): void {
+    if (explicitlyEditedAllowlist) return;
+    for (const [id, profile] of Object.entries(config.providers.profiles)) {
+      const patchedEntry = patchedProfiles?.[id];
+      const baseUrlExplicitlyPatched =
+        typeof patchedEntry === "object" &&
+        patchedEntry !== null &&
+        !Array.isArray(patchedEntry) &&
+        "baseUrl" in patchedEntry &&
+        typeof (patchedEntry as { baseUrl?: unknown }).baseUrl === "string" &&
+        Object.keys(patchedEntry).length <= 3;
+      if (profile.preset !== "custom" && !baseUrlExplicitlyPatched) continue;
       const endpoint = parseEndpoint(profile.baseUrl);
       if (endpoint && !hostAllowed(endpoint.hostname, config.network.allowedHosts)) {
         config.network.allowedHosts.push(endpoint.hostname);
@@ -1160,7 +1275,8 @@ export class AgentHost {
     if (typeof raw.baseUrl !== "string" || raw.baseUrl.trim().length === 0) {
       return { ok: false, errors: ["Base URL gerekli."] };
     }
-    const baseUrl = raw.baseUrl.trim().replace(/\/+$/, "");
+    const rawBaseUrl = raw.baseUrl.trim().replace(/\/+$/, "");
+    const baseUrl = geminiOpenAIBaseUrl(rawBaseUrl);
     const endpoint = parseEndpoint(baseUrl);
     if (!endpoint) {
       return { ok: false, errors: ["Base URL geçerli bir http(s) adresi olmalı."] };
@@ -1183,6 +1299,10 @@ export class AgentHost {
       raw.transport === "auto" || raw.transport === "gateway" || raw.transport === "direct"
         ? raw.transport
         : "direct";
+    const apiFormat: ProviderApiFormat | undefined =
+      raw.apiFormat === "anthropic" || raw.apiFormat === "openai"
+        ? raw.apiFormat
+        : undefined;
     const local = isLoopbackHost(endpoint.hostname);
     const vision = raw.vision !== false;
     const consent = raw.consent === true;
@@ -1195,6 +1315,7 @@ export class AgentHost {
     const profile: ProviderProfile = {
       preset: "custom",
       transport,
+      ...(apiFormat === undefined ? {} : { apiFormat }),
       baseUrl,
       model,
       local,
@@ -2565,8 +2686,10 @@ export class AgentHost {
     this.activePointer = pointer;
     const framesAllowed = framesAllowedPre && perception !== null;
     if (framesAllowed && perception) {
-      // Do not block turn 1 on local OCR when live screenshots go to the vision model.
+      // Do not block turn 1 on local OCR when live screenshots go to the vision
+      // model, and tighten UIA scan wait so turns feel snappy.
       perception.setOcrWaitMs(0);
+      perception.setScanWaitMs(200);
     }
     const session = new AgentSession({
       provider: planner,
@@ -2576,6 +2699,7 @@ export class AgentHost {
       agentPreset: activeAgentPreset(config.agent),
       maxTurns: config.agent.maxTurns,
       maxSteps: config.agent.maxStepsPerTask,
+      parallelCapture: !config.vision.somEnabled || !config.vision.somOverlay,
       signal: controller.signal,
       ...(framesAllowed
         ? {
@@ -7088,6 +7212,14 @@ export class AgentHost {
       openrouter: "OpenRouter",
       nvidia: "NVIDIA",
       groq: "Groq",
+      mistral: "Mistral AI",
+      xai: "xAI (Grok)",
+      together: "Together AI",
+      fireworks: "Fireworks AI",
+      cerebras: "Cerebras",
+      sambanova: "SambaNova",
+      huggingface: "Hugging Face",
+      perplexity: "Perplexity",
     };
     const mergedCatalogProviders = [...this.catalog.providers];
     const providers: ProviderSummary[] = Object.entries(config.providers.profiles).map(
@@ -7148,6 +7280,7 @@ export class AgentHost {
             id,
           preset: profile.preset,
           transport: profile.transport,
+          ...(profile.apiFormat === undefined ? {} : { apiFormat: profile.apiFormat }),
           model: profile.model,
           baseUrl: profile.baseUrl,
           local,

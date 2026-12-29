@@ -129,7 +129,7 @@ export function perceptionOptionsFromConfig(
       firstFrameWaitMs: 500,
       scanWaitMs: 350,
       staleScanMs: Math.max(800, Math.round(1000 / analyzeHz)),
-      updateIntervalMs: 250,
+      updateIntervalMs: 1000,
       retryDelayMs: 120,
       now: () => Date.now(),
     };

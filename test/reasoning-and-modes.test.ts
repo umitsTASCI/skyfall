@@ -449,16 +449,16 @@ test("AgentHost supports setMode and custom provider reasoningEffort persistence
   }
 });
 
-test("resolveWatchdogLimits defaults idle and reasoning deadlines to min(20s, timeoutMs)", () => {
+test("resolveWatchdogLimits defaults idle and reasoning deadlines to min(45s, timeoutMs)", () => {
   assert.deepEqual(resolveWatchdogLimits(undefined, undefined, undefined), {
     totalMs: undefined,
-    idleMs: 20_000,
-    reasoningMs: 20_000,
+    idleMs: 45_000,
+    reasoningMs: 45_000,
   });
   assert.deepEqual(resolveWatchdogLimits(90_000, undefined, undefined), {
     totalMs: 90_000,
-    idleMs: 20_000,
-    reasoningMs: 20_000,
+    idleMs: 45_000,
+    reasoningMs: 45_000,
   });
   assert.deepEqual(resolveWatchdogLimits(5_000, undefined, undefined), {
     totalMs: 5_000,

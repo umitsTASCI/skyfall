@@ -6,8 +6,14 @@ import {
 } from "../desktop/policy.ts";
 import { AnthropicProvider, anthropicMessagesUrl, anthropicModelsUrl } from "./anthropic.ts";
 import { GatewayPlannerProvider, gatewayProviderId } from "./gateway.ts";
+import {
+  candidateOpenAIChatUrls,
+  candidateOpenAIModelsUrls,
+  describeNetworkError,
+  isAnthropicCompatible,
+} from "./http.ts";
 import { findOpenCodeBinary, type OpenCodeRunner } from "./opencode-cli.ts";
-import { OpenAICompatibleProvider, chatCompletionsUrl, modelsUrl } from "./openai-compatible.ts";
+import { OpenAICompatibleProvider } from "./openai-compatible.ts";
 import { ProviderError } from "./types.ts";
 
 // Explicit, user-triggered capability probe for one provider profile. It sends
@@ -50,8 +56,8 @@ export interface ProbeOptions {
   gatewaySleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
-const DEFAULT_TIMEOUT_MS = 8000;
-const DEFAULT_GATEWAY_TIMEOUT_MS = 20000;
+const DEFAULT_TIMEOUT_MS = 25000;
+const DEFAULT_GATEWAY_TIMEOUT_MS = 35000;
 const MIN_STEP_TIMEOUT_MS = 100;
 const TEXT_PROBE_SYSTEM = "You are a connection probe. Follow the instruction exactly.";
 const TEXT_PROBE_USER = "Reply with the single word: OK";
@@ -66,12 +72,27 @@ const VISION_UNSUPPORTED =
 const PROBE_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i;
 
 function isAnthropicProfile(providerId: string, profile: ProviderProfile): boolean {
-  if (providerId === "anthropic" || profile.preset === "anthropic") return true;
+  return isAnthropicCompatible({
+    id: providerId,
+    preset: profile.preset,
+    baseUrl: profile.baseUrl,
+    apiFormat: profile.apiFormat,
+  });
+}
+
+function probeExtraHeaders(baseUrl: string): Record<string, string> {
   try {
-    return new URL(profile.baseUrl).hostname.toLowerCase() === "api.anthropic.com";
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) {
+      return {
+        "HTTP-Referer": "https://github.com/skyfall",
+        "X-Title": "Skyfall",
+      };
+    }
   } catch {
-    return false;
+    // Ignore invalid URLs.
   }
+  return {};
 }
 
 function redact(text: string, apiKey: string | undefined): string {
@@ -80,7 +101,7 @@ function redact(text: string, apiKey: string | undefined): string {
 }
 
 function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message.length > 0 ? error.message : fallback;
+  return describeNetworkError(error, fallback);
 }
 
 function baseResult(
@@ -181,21 +202,31 @@ export async function probeProviderCapabilities(
     const timer = setTimeout(() => controller.abort(new Error("Model list timeout")), remaining());
     timer.unref?.();
     try {
-      const headers: Record<string, string> = { accept: "application/json" };
+      const headers: Record<string, string> = {
+        accept: "application/json",
+        ...probeExtraHeaders(profile.baseUrl),
+      };
       if (isAnthropic) {
         headers["anthropic-version"] = "2023-06-01";
         if (apiKey) headers["x-api-key"] = apiKey;
       } else if (apiKey) {
         headers.authorization = `Bearer ${apiKey}`;
       }
-      const response = await fetchImpl(
-        isAnthropic ? anthropicModelsUrl(profile.baseUrl) : modelsUrl(profile.baseUrl),
-        {
+      const modelCandidates = isAnthropic
+        ? [anthropicModelsUrl(profile.baseUrl)]
+        : candidateOpenAIModelsUrls(profile.baseUrl);
+      let response = await fetchImpl(modelCandidates[0]!, {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+      if (!response.ok && response.status === 404 && modelCandidates.length > 1) {
+        response = await fetchImpl(modelCandidates[1]!, {
           method: "GET",
           headers,
           signal: controller.signal,
-        },
-      );
+        });
+      }
       // Any HTTP response proves the endpoint is reachable, even when it
       // rejects the request or does not implement /models.
       if (result.reachable === null) result.reachable = true;
@@ -237,6 +268,7 @@ export async function probeProviderCapabilities(
           supportsVision: profile.vision,
           temperature: 0,
           maxTokens: 512,
+          reasoningEffort: profile.reasoningEffort,
           fetchImpl,
           timeoutMs: remaining(),
         })
@@ -250,6 +282,7 @@ export async function probeProviderCapabilities(
           // Reasoning-capable models can spend several hundred tokens before the
           // final answer; 512 tokens avoids false negatives on probes.
           maxTokens: 512,
+          reasoningEffort: profile.reasoningEffort,
           fetchImpl,
           timeoutMs: remaining(),
         });
@@ -306,7 +339,7 @@ export async function probeProviderCapabilities(
             headers,
             body: JSON.stringify({
               model: profile.model,
-              max_tokens: 64,
+              max_tokens: 256,
               messages: [
                 {
                   role: "user",
@@ -330,12 +363,13 @@ export async function probeProviderCapabilities(
         const headers: Record<string, string> = {
           "content-type": "application/json",
           accept: "application/json",
+          ...probeExtraHeaders(profile.baseUrl),
         };
         if (apiKey) headers.authorization = `Bearer ${apiKey}`;
         const body: Record<string, unknown> = {
           model: profile.model,
           stream: false,
-          [useCompletionTokens ? "max_completion_tokens" : "max_tokens"]: 64,
+          [useCompletionTokens ? "max_completion_tokens" : "max_tokens"]: 256,
           messages: [
             {
               role: "user",
@@ -347,12 +381,22 @@ export async function probeProviderCapabilities(
           ],
         };
         if (!omitTemp) body.temperature = 0;
-        return await fetchImpl(chatCompletionsUrl(profile.baseUrl), {
+        const chatCandidates = candidateOpenAIChatUrls(profile.baseUrl);
+        let res = await fetchImpl(chatCandidates[0]!, {
           method: "POST",
           headers,
           body: JSON.stringify(body),
           signal: controller.signal,
         });
+        if (!res.ok && res.status === 404 && chatCandidates.length > 1) {
+          res = await fetchImpl(chatCandidates[1]!, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          });
+        }
+        return res;
       };
 
       const isReasoningSeries = PROBE_COMPLETION_TOKENS_MODEL_RE.test(profile.model);

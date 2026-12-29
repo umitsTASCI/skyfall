@@ -167,6 +167,24 @@ function normalizeRawConfig(raw: unknown): unknown {
         }
       }
     }
+    // Migrate legacy broken DeepSeek default model (`deepseek-flash` does not
+    // exist on api.deepseek.com and DeepSeek chat is text-only).
+    if ((id === "deepseek" || preset === "deepseek") && value.model === "deepseek-flash") {
+      value.model = "deepseek-chat";
+      value.vision = false;
+    }
+    // Migrate legacy Anthropic gateway profile onto direct HTTP when it points
+    // at Anthropic's real API endpoint and predates explicit apiFormat.
+    if (
+      (id === "anthropic" || preset === "anthropic") &&
+      value.transport === "gateway" &&
+      value.apiFormat === undefined &&
+      typeof value.baseUrl === "string" &&
+      /api\.anthropic\.com/i.test(value.baseUrl)
+    ) {
+      value.transport = "direct";
+      value.apiFormat = "anthropic";
+    }
     // A stale local:true flag on a remote endpoint is misleading in the UI and
     // config exports. Loopback truth is preserved; only remote URLs are cleared.
     if (value.local === true && typeof value.baseUrl === "string" && value.baseUrl.trim()) {

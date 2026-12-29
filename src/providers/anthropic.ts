@@ -1,4 +1,9 @@
 import type { ReasoningEffort } from "../config/schema.ts";
+import {
+  describeNetworkError,
+  resolveAnthropicMessagesUrl,
+  resolveAnthropicModelsUrl,
+} from "./http.ts";
 import { ANTHROPIC_THINKING_BUDGETS } from "./reasoning.ts";
 import {
   ProviderError,
@@ -29,19 +34,39 @@ export interface AnthropicProviderOptions {
 const ANTHROPIC_THINKING_UNSUPPORTED_RE =
   /(thinking|budget_tokens).*(not supported|unsupported|unknown|unrecognized|invalid|not allowed|does not support)|(not supported|unsupported|invalid).*(thinking|budget_tokens)/i;
 
+const ANTHROPIC_VISION_REJECTED_RE =
+  /(?:image|images|vision|visual|multimodal|media_type|base64)[\s\S]{0,120}?(?:not support(?:ed)?|unsupported|not allowed|invalid|unable|cannot|can't|only supports? text|text[- ]only)|(?:not support(?:ed)?|unsupported|not allowed|invalid)[\s\S]{0,80}?(?:image|images|vision|media_type)/i;
+
+const ANTHROPIC_RETRYABLE_STATUSES = new Set([429, 502, 503, 504, 529]);
+
 const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
 const ANTHROPIC_VERSION = "2023-06-01";
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 
 export function anthropicMessagesUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
-  if (/\/messages$/i.test(trimmed)) return trimmed;
-  return `${trimmed}/messages`;
+  return resolveAnthropicMessagesUrl(baseUrl);
 }
 
 export function anthropicModelsUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "").replace(/\/messages$/i, "");
-  return `${trimmed}/models`;
+  return resolveAnthropicModelsUrl(baseUrl);
+}
+
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function redactKey(text: string, apiKey: string | undefined): string {
@@ -140,6 +165,10 @@ function convertMessages(
       merged.push({ role: item.role, content: item.blocks });
     }
   }
+  // Anthropic requires the conversation to begin with a user message.
+  if (merged.length > 0 && merged[0]?.role !== "user") {
+    merged.unshift({ role: "user", content: [{ type: "text", text: "Continue." }] });
+  }
   return { system: systemParts.join("\n\n"), messages: merged };
 }
 
@@ -170,6 +199,7 @@ export class AnthropicProvider implements PlannerProvider {
   readonly supportsVision: boolean;
   private readonly options: AnthropicProviderOptions;
   private thinkingUnsupported = false;
+  private stripVision = false;
 
   constructor(options: AnthropicProviderOptions) {
     if (!options.model.trim()) throw new ProviderError("Anthropic model is required.");
@@ -177,6 +207,10 @@ export class AnthropicProvider implements PlannerProvider {
     this.id = options.id ?? "anthropic";
     this.model = options.model;
     this.supportsVision = options.supportsVision !== false;
+  }
+
+  private get effectiveVision(): boolean {
+    return this.supportsVision && !this.stripVision;
   }
 
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
@@ -196,17 +230,49 @@ export class AnthropicProvider implements PlannerProvider {
 
   async turn(request: ProviderTurnRequest): Promise<ProviderTurnResult> {
     const effort = this.options.reasoningEffort ?? "auto";
-    const wantsThinking =
-      effort !== "auto" && effort !== "off" && !this.thinkingUnsupported;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const useThinking = wantsThinking && !this.thinkingUnsupported;
+    const hadImages = request.messages.some(
+      (msg) => Array.isArray(msg.images) && msg.images.length > 0,
+    );
+    let transportRetries = 0;
+    let httpRetries = 0;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const useThinking =
+        effort !== "auto" && effort !== "off" && !this.thinkingUnsupported;
       try {
         return await this.executeTurn(request, useThinking);
       } catch (error) {
+        if (request.signal?.aborted || !(error instanceof ProviderError)) throw error;
+        if (
+          error.transport &&
+          !/timeout/i.test(error.message) &&
+          transportRetries < 1
+        ) {
+          transportRetries++;
+          await waitForRetry(350, request.signal);
+          continue;
+        }
+        if (
+          !error.transport &&
+          error.status !== undefined &&
+          ANTHROPIC_RETRYABLE_STATUSES.has(error.status) &&
+          httpRetries < 1
+        ) {
+          httpRetries++;
+          await waitForRetry(350, request.signal);
+          continue;
+        }
+        if (
+          hadImages &&
+          this.effectiveVision &&
+          (error.status === 415 ||
+            ((error.status === 400 || error.status === 422) &&
+              ANTHROPIC_VISION_REJECTED_RE.test(error.message)))
+        ) {
+          this.stripVision = true;
+          continue;
+        }
         if (
           useThinking &&
-          !request.signal?.aborted &&
-          error instanceof ProviderError &&
           (error.status === 400 || error.status === 422) &&
           ANTHROPIC_THINKING_UNSUPPORTED_RE.test(error.message)
         ) {
@@ -235,7 +301,7 @@ export class AnthropicProvider implements PlannerProvider {
     } = this.options;
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const url = anthropicMessagesUrl(baseUrl);
-    const converted = convertMessages(request.messages, this.supportsVision);
+    const converted = convertMessages(request.messages, this.effectiveVision);
     const tools = convertTools(request.tools);
 
     const budgetTokens =
@@ -286,7 +352,7 @@ export class AnthropicProvider implements PlannerProvider {
         });
       } catch (error) {
         if (request.signal?.aborted) return { text: "", toolCalls: [], finishReason: "aborted" };
-        const raw = error instanceof Error ? error.message : "network error";
+        const raw = describeNetworkError(error, "network error");
         const message = redactKey(raw, apiKey);
         throw new ProviderError(`Anthropic request failed: ${message}`, {
           transport: true,

@@ -410,19 +410,27 @@ export function shouldFallbackToGateway(error: unknown, signal?: AbortSignal): b
   return true;
 }
 
+const MISSING_GATEWAY_CLI_RE = /OpenCode CLI bulunamadı/i;
+
 export class AutoTransportPlannerProvider implements PlannerProvider {
   readonly id: string;
   readonly model: string;
   readonly supportsVision: boolean;
   private readonly primary: PlannerProvider;
   private readonly fallback: () => PlannerProvider;
+  private readonly hasGateway: (() => boolean) | undefined;
 
-  constructor(primary: PlannerProvider, fallback: () => PlannerProvider) {
+  constructor(
+    primary: PlannerProvider,
+    fallback: () => PlannerProvider,
+    options?: { hasGateway?: () => boolean },
+  ) {
     this.id = primary.id;
     this.model = primary.model;
     this.supportsVision = primary.supportsVision;
     this.primary = primary;
     this.fallback = fallback;
+    this.hasGateway = options?.hasGateway;
   }
 
   async *stream(prompt: ProviderPrompt): AsyncIterable<string> {
@@ -436,18 +444,21 @@ export class AutoTransportPlannerProvider implements PlannerProvider {
       return;
     } catch (error) {
       if (emitted || !shouldFallbackToGateway(error, prompt.signal)) throw error;
+      if (this.hasGateway && !this.hasGateway()) throw error;
       primaryError = error;
     }
     if (prompt.signal?.aborted) return;
     try {
       yield* this.fallback().stream(prompt);
     } catch (fallbackError) {
-      // Never hide why the direct attempt failed: the gateway's own error
-      // (often just missing CLI credentials) is combined with the root cause.
-      const primaryMessage =
-        primaryError instanceof Error ? primaryError.message : String(primaryError ?? "unknown error");
       const fallbackMessage =
         fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+      // When OpenCode CLI isn't installed, never bury the real direct HTTP error.
+      if (MISSING_GATEWAY_CLI_RE.test(fallbackMessage)) {
+        throw primaryError;
+      }
+      const primaryMessage =
+        primaryError instanceof Error ? primaryError.message : String(primaryError ?? "unknown error");
       if (!fallbackMessage) {
         throw fallbackError;
       }
@@ -484,6 +495,7 @@ export class AutoTransportPlannerProvider implements PlannerProvider {
       return await this.primary.turn(request);
     } catch (error) {
       if (!shouldFallbackToGateway(error, request.signal)) throw error;
+      if (this.hasGateway && !this.hasGateway()) throw error;
       primaryError = error;
     }
     if (request.signal?.aborted) return { text: "", toolCalls: [], finishReason: "stop" };
@@ -511,10 +523,13 @@ export class AutoTransportPlannerProvider implements PlannerProvider {
       }
       return { text, toolCalls: [], finishReason: "stop" };
     } catch (fallbackError) {
-      const primaryMessage =
-        primaryError instanceof Error ? primaryError.message : String(primaryError ?? "unknown error");
       const fallbackMessage =
         fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+      if (MISSING_GATEWAY_CLI_RE.test(fallbackMessage)) {
+        throw primaryError;
+      }
+      const primaryMessage =
+        primaryError instanceof Error ? primaryError.message : String(primaryError ?? "unknown error");
       if (!fallbackMessage) throw fallbackError;
       throw new ProviderError(`${fallbackMessage} · doğrudan istek: ${primaryMessage}`, {
         ...(fallbackError instanceof ProviderError && fallbackError.status !== undefined

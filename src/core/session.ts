@@ -93,6 +93,8 @@ export interface SessionOptions {
   probeSecureField?: () => Promise<boolean> | boolean;
   onEvent?: (event: SessionEvent) => void;
   sleep?: (ms: number) => Promise<void>;
+  /** When true, captureFrame runs concurrently with getWorld (e.g. SoM overlay off). */
+  parallelCapture?: boolean;
   signal?: AbortSignal;
   getContext?: () => PlannerPromptContext | null;
 }
@@ -564,6 +566,17 @@ export class AgentSession {
   ): Promise<{ world: WorldState | null; frame: ProviderImage | null }> {
     const getWorld = this.options.getWorld;
     const captureFrame = this.options.captureFrame;
+    const canParallelize = this.options.parallelCapture === true && !crop;
+    if (canParallelize && getWorld && captureFrame && attachFrames) {
+      const [worldRes, frameRes] = await Promise.allSettled([
+        Promise.resolve(getWorld({ fresh: true })),
+        Promise.resolve(captureFrame({})),
+      ]);
+      return {
+        world: worldRes.status === "fulfilled" ? worldRes.value : null,
+        frame: frameRes.status === "fulfilled" ? frameRes.value : null,
+      };
+    }
     // Scan UIA targets FIRST so the screenshot SoM badges use the EXACT same
     // target list and IDs sent to the model (eliminates Turn-1 / mid-turn race).
     let world: WorldState | null = null;

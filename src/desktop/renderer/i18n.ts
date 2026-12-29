@@ -656,6 +656,13 @@ const TR: Dict = {
   "palette.quick.plan.title": "Adım planı çıkar",
   "palette.quick.plan.prompt": "Şu görevi küçük ve doğrulanabilir adımlara böl: ",
   "palette.recent_hint": "Görev alanına yükle; düzenleyip çalıştır",
+  "palette.section.settings": "AYARLAR",
+  "palette.settings_hint": "Ayarlar sekmesini aç",
+  "session.entry_copy": "Kopyala",
+  "session.entry_copied": "Kopyalandı",
+  "session.entry_copy_failed": "Kopyalanamadı",
+  "session.entry_speak": "Seslendir",
+  "session.entry_speak_failed": "Seslendirilemedi",
 };
 
 const EN: Dict = {
@@ -1247,6 +1254,13 @@ const EN: Dict = {
   "palette.quick.plan.title": "Make step plan",
   "palette.quick.plan.prompt": "Break this task into small, verifiable steps: ",
   "palette.recent_hint": "Load into the task box to edit and run",
+  "palette.section.settings": "SETTINGS",
+  "palette.settings_hint": "Open settings tab",
+  "session.entry_copy": "Copy",
+  "session.entry_copied": "Copied",
+  "session.entry_copy_failed": "Copy failed",
+  "session.entry_speak": "Read aloud",
+  "session.entry_speak_failed": "Could not read aloud",
 };
 
 const DE: Dict = {
@@ -1533,6 +1547,13 @@ const DE: Dict = {
   "palette.quick.plan.title": "Schrittplan erstellen",
   "palette.quick.plan.prompt": "Teile diese Aufgabe in kleine, überprüfbare Schritte auf: ",
   "palette.recent_hint": "Ins Aufgabenfeld laden, bearbeiten und ausführen",
+  "palette.section.settings": "EINSTELLUNGEN",
+  "palette.settings_hint": "Einstellungsseite öffnen",
+  "session.entry_copy": "Kopieren",
+  "session.entry_copied": "Kopiert",
+  "session.entry_copy_failed": "Kopieren fehlgeschlagen",
+  "session.entry_speak": "Vorlesen",
+  "session.entry_speak_failed": "Vorlesen fehlgeschlagen",
   "tray.quit": "Beenden",
 };
 
@@ -1802,6 +1823,13 @@ const ES: Dict = {
   "palette.quick.plan.title": "Crear plan de pasos",
   "palette.quick.plan.prompt": "Divide esta tarea en pasos pequeños y verificables: ",
   "palette.recent_hint": "Cargar en el cuadro de tarea para editar y ejecutar",
+  "palette.section.settings": "AJUSTES",
+  "palette.settings_hint": "Abrir pestaña de ajustes",
+  "session.entry_copy": "Copiar",
+  "session.entry_copied": "Copiado",
+  "session.entry_copy_failed": "No se pudo copiar",
+  "session.entry_speak": "Leer en voz alta",
+  "session.entry_speak_failed": "No se pudo leer en voz alta",
   "tray.quit": "Salir",
 };
 
@@ -2071,6 +2099,13 @@ const FR: Dict = {
   "palette.quick.plan.title": "Créer un plan d’étapes",
   "palette.quick.plan.prompt": "Décompose cette tâche en petites étapes vérifiables : ",
   "palette.recent_hint": "Charger dans la zone de tâche pour modifier et exécuter",
+  "palette.section.settings": "PARAMÈTRES",
+  "palette.settings_hint": "Ouvrir l’onglet des paramètres",
+  "session.entry_copy": "Copier",
+  "session.entry_copied": "Copié",
+  "session.entry_copy_failed": "Échec de la copie",
+  "session.entry_speak": "Lire à voix haute",
+  "session.entry_speak_failed": "Lecture à voix haute impossible",
   "tray.quit": "Quitter",
 };
 
@@ -2341,6 +2376,13 @@ const RU: Dict = {
   "palette.quick.plan.prompt":
     "Разбей эту задачу на небольшие проверяемые шаги: ",
   "palette.recent_hint": "Загрузить в поле задачи для правки и запуска",
+  "palette.section.settings": "НАСТРОЙКИ",
+  "palette.settings_hint": "Открыть вкладку настроек",
+  "session.entry_copy": "Копировать",
+  "session.entry_copied": "Скопировано",
+  "session.entry_copy_failed": "Не удалось скопировать",
+  "session.entry_speak": "Прочитать вслух",
+  "session.entry_speak_failed": "Не удалось прочитать вслух",
   "tray.quit": "Выход",
 };
 

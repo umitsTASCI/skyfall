@@ -1,5 +1,6 @@
 import type {
   AgentMode,
+  ProviderApiFormat,
   ProviderTransport,
   ReasoningEffort,
   SkyfallConfig,
@@ -15,6 +16,7 @@ export interface ProviderSummary {
   name: string;
   preset: string;
   transport: ProviderTransport;
+  apiFormat?: ProviderApiFormat;
   model: string;
   baseUrl: string;
   local: boolean;
@@ -298,6 +300,7 @@ export interface AddProviderInput {
   consent?: boolean;
   consentToSendFrames?: boolean;
   transport?: ProviderTransport;
+  apiFormat?: ProviderApiFormat;
   reasoningEffort?: ReasoningEffort;
 }
 
