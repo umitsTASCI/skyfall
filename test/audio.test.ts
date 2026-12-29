@@ -209,7 +209,10 @@ const TEST_SETTINGS: VoiceAudioSettings = {
 function feedChunk(engineContext: FakeAudioContext, amplitude: number): void {
   const processor = engineContext.processors.at(-1);
   assert.ok(processor?.onaudioprocess, "audio processor callback is installed");
-  const chunk = new Float32Array(2048).fill(amplitude);
+  // Alternate polarity so the test signal is AC and survives the VAD high-pass
+  // filter the same way a real voice signal does.
+  const chunk = new Float32Array(2048);
+  for (let i = 0; i < chunk.length; i++) chunk[i] = i % 2 === 0 ? amplitude : -amplitude;
   processor.onaudioprocess({ inputBuffer: { getChannelData: () => chunk } });
 }
 
@@ -264,6 +267,7 @@ test("audio: stop() supersedes an in-flight start and releases the late stream",
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
+          voiceIsolation: true,
           channelCount: 1,
         },
         video: false,
@@ -313,10 +317,14 @@ test("audio: live capture detects speech, emits levels, partials and a silence u
     assert.equal(engine.isSpeaking, false);
     assert.deepEqual(recorder.events, []);
 
-    // Speech crosses the adaptive threshold after two above-threshold chunks.
-    feedChunk(ctx, 0.02);
+    // Speech must persist across three consecutive 21 ms chunks so a click,
+    // door or cough cannot open a recording.
+    feedChunk(ctx, 0.03);
     assert.equal(engine.isSpeaking, false);
-    feedChunk(ctx, 0.02);
+    feedChunk(ctx, 0.03);
+    assert.equal(engine.isSpeaking, false);
+    assert.deepEqual(recorder.events, []);
+    feedChunk(ctx, 0.03);
     assert.equal(engine.isSpeaking, true);
     assert.deepEqual(recorder.events, ["speech_start"]);
 
@@ -357,6 +365,7 @@ test("audio: live capture detects speech, emits levels, partials and a silence u
     engine.updateSettings({ ...settings, minSpeechMs: 600 });
     feedChunk(ctx, 0.08);
     feedChunk(ctx, 0.08);
+    feedChunk(ctx, 0.08);
     assert.equal(engine.isSpeaking, true);
     await wait(85);
     feedChunk(ctx, 0.0004);
@@ -369,6 +378,42 @@ test("audio: live capture detects speech, emits levels, partials and a silence u
     assert.deepEqual(recorder.events, ["speech_start", "speech_start", "stopped"]);
     assert.equal(track.stopped, true);
     assert.equal(ctx.closed, true);
+  } finally {
+    restore();
+  }
+});
+
+test("audio: steady room noise raises the gate instead of triggering commands", async () => {
+  const restore = installBrowserFakes(async () => fakeStream().stream);
+  try {
+    FakeAudioContext.instances = [];
+    const recorder = makeRecorder();
+    const engine = new VoiceAudioEngine(recorder.callbacks);
+    await engine.start({ ...TEST_SETTINGS, silenceMs: 200 });
+    const ctx = FakeAudioContext.instances.at(-1)!;
+
+    // Short transients cannot open a recording on their own.
+    feedChunk(ctx, 0.08);
+    feedChunk(ctx, 0.08);
+    assert.equal(engine.isSpeaking, false);
+    feedChunk(ctx, 0.002);
+    assert.deepEqual(recorder.events, []);
+
+    // Steady background noise is learned as the floor instead of crossing the
+    // gate; after ~0.7 s the same moderate level no longer triggers speech.
+    for (let i = 0; i < 40; i++) feedChunk(ctx, 0.012);
+    assert.equal(engine.isSpeaking, false);
+    for (let i = 0; i < 4; i++) feedChunk(ctx, 0.03);
+    assert.equal(engine.isSpeaking, false);
+    assert.deepEqual(recorder.events, []);
+
+    // Near-field speech clearly above the raised floor still works.
+    feedChunk(ctx, 0.08);
+    feedChunk(ctx, 0.08);
+    feedChunk(ctx, 0.08);
+    assert.equal(engine.isSpeaking, true);
+    assert.deepEqual(recorder.events, ["speech_start"]);
+    engine.stop();
   } finally {
     restore();
   }
@@ -397,6 +442,8 @@ test("audio: TTS playback suppresses mic triggers unless barge-in needs louder s
     engineA.setTtsSpeaking(false);
     feedChunk(ctxA, 0.3);
     feedChunk(ctxA, 0.3);
+    assert.equal(engineA.isSpeaking, false);
+    feedChunk(ctxA, 0.3);
     assert.equal(engineA.isSpeaking, true);
     assert.deepEqual(noBarge.events, ["speech_start"]);
     // Updating settings while TTS is active resets the VAD cleanly.
@@ -418,7 +465,8 @@ test("audio: TTS playback suppresses mic triggers unless barge-in needs louder s
     for (let i = 0; i < 4; i++) feedChunk(ctxB, 0.02);
     assert.equal(engineB.isSpeaking, false);
     assert.deepEqual(barge.events, []);
-    feedChunk(ctxB, 0.16);
+    for (let i = 0; i < 3; i++) feedChunk(ctxB, 0.16);
+    assert.equal(engineB.isSpeaking, false);
     feedChunk(ctxB, 0.16);
     assert.equal(engineB.isSpeaking, true);
     assert.deepEqual(barge.events, ["speech_start"]);
@@ -461,9 +509,13 @@ test("audio: cloud mic stream is gated while Skyfall speaks and reopens on barge
 
     // Loud sustained user speech triggers the local barge-in VAD; from that
     // moment the utterance streams again so Gemini hears the interruption.
+    for (let i = 0; i < 3; i++) feedChunk(ctx, 0.16);
+    assert.equal(engine.isSpeaking, false);
+    assert.equal(chunks.length, 1);
     feedChunk(ctx, 0.16);
     assert.equal(engine.isSpeaking, true);
     assert.equal(recorder.events.at(-1), "speech_start");
+    assert.equal(chunks.length, 1);
     feedChunk(ctx, 0.16);
     assert.equal(chunks.length, 2);
 
@@ -521,7 +573,10 @@ test("audio: setMuted keeps the mic graph alive and drops all outgoing audio unt
     const ctx = FakeAudioContext.instances.at(-1);
     assert.ok(ctx);
     feedChunk(ctx, 0.3);
-    assert.equal(audioChunks.length, 1);
+    feedChunk(ctx, 0.3);
+    assert.equal(engine.isSpeaking, false);
+    feedChunk(ctx, 0.3);
+    assert.equal(audioChunks.length, 3);
     assert.equal(engine.isSpeaking, true);
     assert.deepEqual(recorder.events, ["speech_start"]);
 
@@ -546,8 +601,12 @@ test("audio: setMuted keeps the mic graph alive and drops all outgoing audio unt
     engine.setMuted(false);
     assert.equal(engine.isMuted, false);
     feedChunk(ctx, 0.3);
-    assert.equal(audioChunks.length, chunksAtMute + 1);
+    feedChunk(ctx, 0.3);
+    assert.equal(audioChunks.length, chunksAtMute + 2);
     assert.equal(recorder.levels.length, levelsAtMute + 1);
+    assert.equal(engine.isSpeaking, false);
+    feedChunk(ctx, 0.3);
+    assert.equal(audioChunks.length, chunksAtMute + 3);
     assert.equal(engine.isSpeaking, true);
     assert.equal(recorder.events.length, eventsAtMute + 1);
     assert.equal(recorder.events.at(-1), "speech_start");
@@ -555,7 +614,7 @@ test("audio: setMuted keeps the mic graph alive and drops all outgoing audio unt
     await wait(45);
     feedChunk(ctx, 0.3);
     assert.ok(recorder.levels.length > before);
-    assert.equal(audioChunks.length, chunksAtMute + 2);
+    assert.equal(audioChunks.length, chunksAtMute + 4);
 
     engine.stop();
     assert.equal(engine.isMuted, false);

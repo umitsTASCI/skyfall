@@ -45,7 +45,21 @@ const TARGET_SAMPLE_RATE = 16000;
 // 1024 samples at 48 kHz ≈ 21 ms, keeping mic-to-server latency low.
 const PROCESSOR_BUFFER = 1024;
 const PRE_ROLL_CHUNKS = 6;
-const MIN_NOISE_FLOOR = 0.0018;
+const MIN_NOISE_FLOOR = 0.002;
+// Cap the adaptive floor so steady room noise raises the gate instead of
+// triggering it forever; the cap keeps normal near-mic speech detectable.
+const MAX_NOISE_FLOOR = 0.016;
+const START_THRESHOLD_MIN = 0.02;
+const KEEP_THRESHOLD_MIN = 0.008;
+// Voice must persist across consecutive 21 ms chunks so clicks, doors and
+// short coughs cannot open a recording.
+const SPEECH_CONFIRM_CHUNKS = 3;
+const BARGE_IN_CONFIRM_CHUNKS = 4;
+const NOISE_WINDOW_CHUNKS = 32;
+const NOISE_SEED_CHUNKS = 8;
+const NOISE_PERCENTILE = 0.2;
+// Filter rumble, fans and desk thumps below speech before gating on energy.
+const HIGH_PASS_HZ = 90;
 
 export type VoiceCueKind = "listen" | "stop" | "heard" | "sent" | "wake" | "error";
 
@@ -196,7 +210,10 @@ export class VoiceAudioEngine {
   // the cloud, so the server cannot mistake Skyfall's own voice or loud PC
   // audio for a user interruption. Local VAD keeps running for barge-in.
   private playbackActive = false;
-  private noiseFloor = 0.004;
+  private noiseFloor = MIN_NOISE_FLOOR;
+  private noiseWindow: number[] = [];
+  private hpPrevInput = 0;
+  private hpPrevOutput = 0;
   private speaking = false;
   private aboveCount = 0;
   private speechStartAt = 0;
@@ -210,6 +227,7 @@ export class VoiceAudioEngine {
 
   constructor(callbacks: VoiceAudioCallbacks) {
     this.callbacks = callbacks;
+    this.resetNoiseProfile();
   }
 
   get isActive(): boolean {
@@ -258,15 +276,16 @@ export class VoiceAudioEngine {
     }
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-        video: false,
-      });
+      const audio: MediaTrackConstraints & { voiceIsolation?: boolean } = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        // Chromium voice isolation keeps the near-field speaker and suppresses
+        // background voices/noise; unsupported builds ignore the ideal hint.
+        voiceIsolation: true,
+        channelCount: 1,
+      };
+      stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
     } catch (error) {
       const name = error instanceof DOMException ? error.name : "";
       if (name === "NotAllowedError" || name === "SecurityError") {
@@ -329,6 +348,7 @@ export class VoiceAudioEngine {
       this.active = true;
       this.ttsSpeaking = false;
       this.playbackActive = false;
+      this.resetNoiseProfile();
       this.resetVad(true);
       if (this.settings.effects) playVoiceCue("listen", true);
       this.emitLevel(0, 0, false);
@@ -396,7 +416,7 @@ export class VoiceAudioEngine {
       // playback echo: drop the in-progress utterance and keep listening.
       if (this.speaking) this.resetVad(false);
     }
-    if (next) this.aboveCount = 0;
+    this.aboveCount = 0;
   }
 
   // Synchronous gate driven by the renderer the instant a Gemini audio chunk
@@ -463,7 +483,27 @@ export class VoiceAudioEngine {
     this.muted = false;
     this.ttsSpeaking = false;
     this.playbackActive = false;
+    this.resetNoiseProfile();
     this.resetVad(true);
+  }
+
+  private resetNoiseProfile(): void {
+    this.noiseWindow = new Array<number>(NOISE_SEED_CHUNKS).fill(MIN_NOISE_FLOOR);
+    this.noiseFloor = MIN_NOISE_FLOOR;
+    this.hpPrevInput = 0;
+    this.hpPrevOutput = 0;
+  }
+
+  // A low percentile over the recent ambient window rises with steady room
+  // noise but ignores short loud transients. It only samples while idle and
+  // not playing TTS, so the user's own voice and speaker echo never raise it.
+  private updateNoiseFloor(rms: number): void {
+    this.noiseWindow.push(rms);
+    if (this.noiseWindow.length > NOISE_WINDOW_CHUNKS) this.noiseWindow.shift();
+    const sorted = [...this.noiseWindow].sort((a, b) => a - b);
+    const index = Math.floor((sorted.length - 1) * NOISE_PERCENTILE);
+    const sample = sorted[index] ?? MIN_NOISE_FLOOR;
+    this.noiseFloor = Math.min(MAX_NOISE_FLOOR, Math.max(MIN_NOISE_FLOOR, sample));
   }
 
   private resetVad(clearPreRoll: boolean): void {
@@ -497,16 +537,24 @@ export class VoiceAudioEngine {
     const now = performance.now();
     const chunk = new Float32Array(input.length);
     chunk.set(input);
+    const inputRate = this.ctx.sampleRate > 0 ? this.ctx.sampleRate : 48000;
+    const rc = 1 / (2 * Math.PI * HIGH_PASS_HZ);
+    const alpha = rc / (rc + 1 / inputRate);
     let sumSquares = 0;
+    let filteredSquares = 0;
     let peak = 0;
     for (let i = 0; i < chunk.length; i++) {
       const sample = chunk[i] ?? 0;
       sumSquares += sample * sample;
       const abs = Math.abs(sample);
       if (abs > peak) peak = abs;
+      const filtered = alpha * (this.hpPrevOutput + sample - this.hpPrevInput);
+      this.hpPrevInput = sample;
+      this.hpPrevOutput = filtered;
+      filteredSquares += filtered * filtered;
     }
     const rms = Math.sqrt(sumSquares / Math.max(1, chunk.length));
-    const inputRate = this.ctx.sampleRate;
+    const voiceRms = Math.sqrt(filteredSquares / Math.max(1, chunk.length));
 
     // Cloud Live streaming: forward every chunk (~21 ms at 48 kHz) as raw
     // 16 kHz mono PCM16 so Gemini's server VAD hears the continuous mic.
@@ -526,37 +574,31 @@ export class VoiceAudioEngine {
       }
     }
 
-    if (!this.speaking) {
-      // Track the ambient noise floor only while idle so speech never raises
-      // the threshold that detects it.
-      if (rms < Math.max(0.02, this.noiseFloor * 2.5)) {
-        this.noiseFloor = Math.max(
-          MIN_NOISE_FLOOR,
-          this.noiseFloor * 0.985 + rms * 0.015,
-        );
-      }
+    if (!this.speaking && !this.ttsSpeaking && !this.playbackActive) {
+      this.updateNoiseFloor(voiceRms);
     }
-    let startThreshold = Math.max(0.012, this.noiseFloor * 3.2);
-    let keepThreshold = Math.max(0.006, this.noiseFloor * 1.9);
-    if (this.ttsSpeaking) {
+    let startThreshold = Math.max(START_THRESHOLD_MIN, this.noiseFloor * 3.2);
+    let keepThreshold = Math.max(KEEP_THRESHOLD_MIN, this.noiseFloor * 1.9);
+    let confirmChunks = SPEECH_CONFIRM_CHUNKS;
+    if (this.ttsSpeaking || this.playbackActive) {
       if (!this.settings.bargeIn) {
         startThreshold = 1;
         keepThreshold = 1;
       } else {
         // Barge-in while Skyfall speaks: require clearly louder speech so
         // speaker echo (already attenuated by AEC) cannot interrupt TTS.
-        startThreshold = Math.max(startThreshold * 2.4, 0.038);
-        keepThreshold = Math.max(keepThreshold * 2.2, 0.03);
+        startThreshold = Math.max(startThreshold * 2.2, 0.036);
+        keepThreshold = Math.max(keepThreshold * 2.0, 0.026);
+        confirmChunks = BARGE_IN_CONFIRM_CHUNKS;
       }
     }
 
     if (!this.speaking) {
       this.preRoll.push(chunk);
       if (this.preRoll.length > PRE_ROLL_CHUNKS) this.preRoll.shift();
-      if (rms >= startThreshold) {
+      if (voiceRms >= startThreshold) {
         this.aboveCount++;
-        const immediate = rms >= startThreshold * 2.6;
-        if (this.aboveCount >= 2 || immediate) {
+        if (this.aboveCount >= confirmChunks) {
           this.speaking = true;
           this.speechStartAt = now;
           this.lastVoiceAt = now;
@@ -579,7 +621,7 @@ export class VoiceAudioEngine {
     } else {
       this.utterance.push(chunk);
       this.utteranceSamples += chunk.length;
-      if (rms >= keepThreshold) this.lastVoiceAt = now;
+      if (voiceRms >= keepThreshold) this.lastVoiceAt = now;
       const elapsedMs = now - this.speechStartAt;
       if (now - this.lastVoiceAt >= this.settings.silenceMs) {
         this.finalize("silence", inputRate, now);

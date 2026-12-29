@@ -4488,6 +4488,7 @@ export class AgentHost {
     // only existed so the microphone could hear over music.
     this.syncAudioDuck();
     if (muted) {
+      this.liveFollowUpUntil = 0;
       this.livePartial = undefined;
       const partialAbort = this.livePartialAbort;
       this.livePartialAbort = null;
@@ -4502,6 +4503,7 @@ export class AgentHost {
         // Capture mute is best effort; host-side gating still blocks audio.
       }
     }
+    if (!muted && this.liveBackend === "local") this.armPushToTalkWindow();
     this.emit("skyfall:voice-level", { rms: 0, peak: 0, speaking: false });
     if (muted && this.livePhase === "hearing") {
       this.setLivePhase("listening");
@@ -4887,6 +4889,7 @@ export class AgentHost {
     await started;
     if (this.disposed || token !== this.liveSessionToken || !this.liveActive) return;
     this.setLivePhase("listening", token);
+    this.armPushToTalkWindow();
   }
 
   private geminiSystemInstruction(): string {
@@ -6264,6 +6267,23 @@ export class AgentHost {
     this.emitState();
   }
 
+  // True while a local run or its spoken reply owns the floor. Ambient speech
+  // is still transcribed then, but only a wake-word command may interrupt.
+  private liveOutputBusy(): boolean {
+    return this.running || this.pendingSpeaks > 0 || this.livePhase === "speaking";
+  }
+
+  // Starting a live session or unmuting with push-to-talk enabled opens a
+  // single activation window, so the first command needs no wake word. The
+  // first accepted command consumes it; room chatter is ambient afterwards.
+  private armPushToTalkWindow(): void {
+    const voice = this.config.voice;
+    if (!voice.pushToTalk || voice.wakeWord.trim().length === 0) return;
+    const windowMs = Math.max(0, voice.followUpMs);
+    if (windowMs <= 0) return;
+    this.liveFollowUpUntil = this.now() + windowMs;
+  }
+
   private notifyTtsSpeaking(speaking: boolean): void {
     this.syncAudioDuck();
     const capture = this.captureController;
@@ -6405,14 +6425,10 @@ export class AgentHost {
         this.setLivePhase("hearing");
         return;
       }
-      const voice = this.config.voice;
-      if (!voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) return;
-      if (voice.bargeIn && (this.pendingSpeaks > 0 || this.running)) {
-        // Barge-in: silence TTS, drop the active run and start a fresh turn.
-        if (this.pendingSpeaks > 0) this.stopSpeakingInternal();
-        if (this.running) this.cancelInternal();
-        this.notifyTtsSpeaking(false);
-        this.emitAgent({ type: "voice", event: { kind: "barge_in" }, at: this.now() });
+      if (this.liveOutputBusy()) {
+        // Voice activity during a run or spoken reply is not a command by
+        // itself; processLiveUtterance only interrupts on a wake-word command.
+        return;
       }
       this.livePartial = undefined;
       this.setLivePhase("hearing");
@@ -6501,23 +6517,13 @@ export class AgentHost {
     if (this.voiceMuted) return;
     const voice = this.config.voice;
     if (!voice.enabled || voice.stt === "off" || voice.stt === "provider") return;
-    if (this.running && voice.bargeIn) {
-      // A barge-in cancelled the previous run; wait briefly for its abort to
-      // settle before admitting the new command.
-      const deadline = Date.now() + 3000;
-      while (
-        this.running &&
-        !this.disposed &&
-        this.liveActive &&
-        token === this.liveSessionToken &&
-        Date.now() < deadline
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 15));
-      }
-      if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+    const busyAtCapture = this.liveOutputBusy();
+    // While a run or spoken reply owns the floor the phase stays untouched
+    // until the utterance proves to be a directed wake-word command.
+    if (!busyAtCapture) {
+      this.livePartial = undefined;
+      this.setLivePhase("thinking", token);
     }
-    this.livePartial = undefined;
-    this.setLivePhase("thinking", token);
     let text = "";
     try {
       const whisper = this.ensureWhisperService();
@@ -6545,36 +6551,79 @@ export class AgentHost {
       const message = error instanceof Error ? error.message : "Konuşma tanınamadı.";
       this.sttError = message;
       this.emitVoiceError("stt", code, message);
-      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      if (!busyAtCapture && this.livePhase === "thinking") this.setLivePhase("listening", token);
       return;
     }
     if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
     const current = this.config.voice;
     const now = this.now();
+    const restoreIdlePhase = () => {
+      if (!busyAtCapture && this.livePhase === "thinking") this.setLivePhase("listening", token);
+    };
     if (!text) {
-      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      restoreIdlePhase();
+      return;
+    }
+    const busyNow = busyAtCapture || this.liveOutputBusy();
+    if (busyNow && !current.bargeIn) {
+      // Barge-in off: anything captured while Skyfall holds the floor is ignored.
+      restoreIdlePhase();
       return;
     }
     const extracted = extractWakeCommand(text, current.wakeWord);
-    const gated = !current.pushToTalk && current.wakeWord.trim().length > 0;
-    const followUp = gated && now <= this.liveFollowUpUntil;
+    const gated = current.wakeWord.trim().length > 0;
+    // Room speech over a run or reply is never a command, and the follow-up
+    // window only applies to an idle next turn. Interrupting needs a wake word.
+    const followUp = gated && !busyNow && now <= this.liveFollowUpUntil;
     if (gated && !extracted.hadWakeWord && !followUp) {
       // Ambient speech without the wake word is dropped and never logged.
       this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "wake_word" }, at: now });
-      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      restoreIdlePhase();
       this.emitState();
       return;
     }
     const command = extracted.command;
     if (!command) {
       this.emitAgent({ type: "voice", event: { kind: "stopped", reason: "empty" }, at: now });
-      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      restoreIdlePhase();
       this.emitState();
       return;
     }
-    if (gated) {
-      this.liveFollowUpUntil = now + Math.max(0, current.followUpMs);
+    if (busyNow) {
+      // Only a directed wake-word command reaches this point while busy.
+      if (this.pendingSpeaks > 0) this.stopSpeakingInternal();
+      if (this.running) this.cancelInternal();
+      this.notifyTtsSpeaking(false);
+      this.emitAgent({ type: "voice", event: { kind: "barge_in" }, at: now });
+      if (this.running) {
+        // A barge-in cancelled the previous run; wait briefly for its abort to
+        // settle before admitting the new command.
+        const deadline = Date.now() + 3000;
+        while (
+          this.running &&
+          !this.disposed &&
+          this.liveActive &&
+          token === this.liveSessionToken &&
+          Date.now() < deadline
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        if (this.disposed || !this.liveActive || token !== this.liveSessionToken) return;
+      }
     }
+    if (gated) {
+      if (extracted.hadWakeWord && !current.pushToTalk) {
+        // Hands-free mode: only an explicit wake word opens (or refreshes) the
+        // follow-up window, so room chatter cannot chain new commands.
+        this.liveFollowUpUntil = now + Math.max(0, current.followUpMs);
+      } else {
+        // Push-to-talk activation is single-use, and a wake-word command never
+        // leaves a wake-free window open for room conversation.
+        this.liveFollowUpUntil = 0;
+      }
+    }
+    this.livePartial = undefined;
+    this.setLivePhase("thinking", token);
     this.sttError = undefined;
     this.emitAgent({
       type: "voice",
@@ -6584,7 +6633,9 @@ export class AgentHost {
     const accepted = this.run(command);
     if (!accepted.accepted) {
       this.emitVoiceError("stt", accepted.code, accepted.message);
-      if (this.livePhase === "thinking") this.setLivePhase("listening", token);
+      if (this.livePhase === "thinking" && !this.running && this.pendingSpeaks === 0) {
+        this.setLivePhase("listening", token);
+      }
       this.emitState();
       return;
     }
@@ -6897,7 +6948,9 @@ export class AgentHost {
         // Thread reconfiguration is best effort.
       }
     }
-    if (disabledNow) this.liveFollowUpUntil = 0;
+    if (disabledNow || !nextVoice.pushToTalk || prevVoice.wakeWord !== nextVoice.wakeWord) {
+      this.liveFollowUpUntil = 0;
+    }
   }
 
   private defaultWhisperSummary(): WhisperSummary {

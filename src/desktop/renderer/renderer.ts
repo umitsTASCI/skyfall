@@ -6897,7 +6897,7 @@ function buildVoiceTab(panel: HTMLElement): void {
   addGroup(panel, lx("GİRİŞ"), [
     fToggle(lx("Sesli komut etkin"), "voice.enabled"),
     fToggle(lx("Bas-konuş"), "voice.pushToTalk", {
-      help: lx("Bas-konuş kapalıyken her komut uyandırma kelimesiyle başlamalıdır; canlı modda uyandırma sonrası takip penceresi açılır."),
+      help: lx("Canlı modda odadaki sesler yok sayılır: komutlar uyandırma kelimesiyle başlar. Bas-konuş açıkken mikrofonu açtıktan sonraki ilk komut, kapalıyken uyandırma sonrası takip komutu uyandırma kelimesi olmadan kabul edilir."),
     }),
     fText(lx("Skyfall'ı ekrana getir kısayolu"), "voice.hotkey", {
       help: lx("Varsayılan Ctrl+Shift+Space. Skyfall'ı ekrana geri getirir, mikrofonu açmaz. Esc ekrandan gizler."),

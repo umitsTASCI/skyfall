@@ -3077,9 +3077,10 @@ test("host: live voice gates ambient speech behind wake word and honours follow-
     );
     await waitIdle();
 
-    // After followUpMs expires, ambient speech is dropped again.
-    clock += 6000;
-    await say("başka şey");
+    // A bare follow-up does not extend the window: room speech right after it
+    // is dropped even though the original followUpMs has not elapsed.
+    clock += 1000;
+    await say("odaya söylenen söz");
     await waitFor(
       () =>
         sink.events.filter(
@@ -3087,23 +3088,137 @@ test("host: live voice gates ambient speech behind wake word and honours follow-
         ).length === 2,
     );
     await waitIdle();
+    assert.equal(JSON.stringify(sink.events).includes("odaya söylenen söz"), false);
+
+    // A new wake-word command starts a fresh turn.
+    await say("skyfall tekrar kaydet");
+    await waitFor(() =>
+      sink.events.some((event) => event.type === "run_started" && event.task === "tekrar kaydet"),
+    );
+    await waitIdle();
     const runTasks = sink.events.flatMap((event) => (event.type === "run_started" ? [event.task] : []));
-    assert.deepEqual(runTasks, ["kaydet", "not defterini aç"]);
+    assert.deepEqual(runTasks, ["kaydet", "not defterini aç", "tekrar kaydet"]);
     const transcripts = sink.events.flatMap((event) =>
       event.type === "voice" && event.event.kind === "transcript" ? [[event.event.text, event.event.wake]] : [],
     );
     assert.deepEqual(transcripts, [
       ["kaydet", true],
       ["not defterini aç", false],
+      ["tekrar kaydet", true],
     ]);
-    assert.equal(JSON.stringify(sink.events).includes("başka şey"), false);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("host: live voice push-to-talk arms one follow-up window then requires the wake word", async () => {
+  const sink = liveEmitSink();
+  const capture = fakeLiveCapture();
+  const whisper = fakeLiveWhisper({ installed: true });
+  const tts = fakeLiveTts();
+  let clock = 1_000_000;
+  const host = new AgentHost({
+    configPath: testConfigPath(),
+    helper: null,
+    now: () => clock,
+    emit: sink.emit,
+    providerFactory: scriptedFactory('{"action":"done","message":"tamam"}\n'),
+    voice: {
+      createTts: () => tts.engine,
+      createCapture: () => capture.controller,
+      createWhisper: (options) => {
+        whisper.attach(options);
+        return whisper.service;
+      },
+    },
+  });
+  try {
+    configureLiveHost(host, { pushToTalk: true, wakeWord: "skyfall", followUpMs: 5000 });
+    assert.deepEqual(host.startListening("button"), { ok: true });
+    await waitFor(() => capture.starts.length === 1);
+    host.handleVoiceCaptureEvent({ type: "started" });
+    await waitFor(() => host.getState().voice.live.phase === "listening");
+
+    const say = (text: string) => {
+      whisper.setText(text);
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 800, reason: "silence" });
+    };
+    const waitIdle = async () => {
+      await waitFor(
+        () =>
+          host.getState().voice.live.phase === "listening" &&
+          !host.getState().agent.running &&
+          !host.getState().voice.speaking,
+      );
+    };
+    const droppedCount = () =>
+      sink.events.filter(
+        (event) =>
+          event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "wake_word",
+      ).length;
+
+    // Starting the session arms the push-to-talk window: a bare command works.
+    await say("ilk komut");
+    await waitFor(() =>
+      sink.events.some((event) => event.type === "run_started" && event.task === "ilk komut"),
+    );
+    await waitIdle();
+
+    // The first accepted command consumes the window; room speech is dropped
+    // even before the original window would have expired.
+    clock += 1000;
+    await say("odadaki konuşma");
+    await waitFor(() => droppedCount() === 1);
+    await waitIdle();
+    assert.equal(JSON.stringify(sink.events).includes("odadaki konuşma"), false);
+
+    // A wake-word command works, but with push-to-talk on it opens no
+    // wake-free follow-up window.
+    await say("skyfall ikinci komut");
+    await waitFor(() =>
+      sink.events.some((event) => event.type === "run_started" && event.task === "ikinci komut"),
+    );
+    await waitIdle();
+    clock += 1000;
+    await say("takip komutu");
+    await waitFor(() => droppedCount() === 2);
+    await waitIdle();
+    assert.equal(JSON.stringify(sink.events).includes("takip komutu"), false);
+
+    // Muting and unmuting re-arms one fresh activation window.
+    assert.deepEqual(host.setVoiceMuted(true), { ok: true });
+    assert.deepEqual(host.setVoiceMuted(false), { ok: true });
+    await say("yeni komut");
+    await waitFor(() =>
+      sink.events.some((event) => event.type === "run_started" && event.task === "yeni komut"),
+    );
+    await waitIdle();
+
+    // After that command the window is closed again: room chatter is dropped.
+    clock += 6000;
+    await say("başka oda sohbeti");
+    await waitFor(() => droppedCount() === 3);
+    await waitIdle();
+    assert.equal(JSON.stringify(sink.events).includes("başka oda sohbeti"), false);
+
+    const runTasks = sink.events.flatMap((event) => (event.type === "run_started" ? [event.task] : []));
+    assert.deepEqual(runTasks, ["ilk komut", "ikinci komut", "yeni komut"]);
+    const transcripts = sink.events.flatMap((event) =>
+      event.type === "voice" && event.event.kind === "transcript" ? [[event.event.text, event.event.wake]] : [],
+    );
+    assert.deepEqual(transcripts, [
+      ["ilk komut", false],
+      ["ikinci komut", true],
+      ["yeni komut", false],
+    ]);
   } finally {
     host.dispose();
   }
 });
 
 test("host: live voice barge-in stops TTS and cancels an active run; barge-in off ignores speech during output", async () => {
-  // Barge-in enabled.
+  // Barge-in enabled: room speech during a run or reply is ignored; only a
+  // wake-word command interrupts.
   {
     const sink = liveEmitSink();
     const capture = fakeLiveCapture();
@@ -3127,7 +3242,11 @@ test("host: live voice barge-in stops TTS and cancels an active run; barge-in of
             });
             return;
           }
-          yield '{"action":"done","message":"ikinci tamam"}\n';
+          if (prompts === 2) {
+            yield '{"action":"done","message":"ikinci tamam"}\n';
+            return;
+          }
+          yield '{"action":"done","message":"üçüncü tamam"}\n';
         },
       }),
       voice: {
@@ -3149,39 +3268,83 @@ test("host: live voice barge-in stops TTS and cancels an active run; barge-in of
       whisper.setText("ilk görev");
       host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 900, reason: "silence" });
       await waitFor(() => host.getState().agent.running === true);
-      await waitFor(() => sink.events.some((event) => event.type === "run_started"));
-
-      // Speaking over a running task cancels it and moves to hearing.
-      host.handleVoiceCaptureEvent({ type: "speech_start" });
       await waitFor(() =>
-        sink.events.some((event) => event.type === "voice" && event.event.kind === "barge_in"),
+        sink.events.some((event) => event.type === "run_started" && event.task === "ilk görev"),
       );
-      assert.equal(host.getState().voice.live.phase, "hearing");
-      await waitFor(() => sink.events.some((event) => event.type === "finished" && event.status === "aborted"));
-      await waitFor(() => host.getState().agent.running === false);
-      assert.equal(capture.tts.at(-1), false);
 
-      // The next utterance runs the fresh command and speaks its reply.
-      whisper.setText("ikinci görev");
+      // Room chatter during a running task neither cancels it nor changes phase.
+      host.handleVoiceCaptureEvent({ type: "speech_start" });
+      whisper.setText("odadaki sohbet");
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 700, reason: "silence" });
+      await waitFor(() =>
+        sink.events.some(
+          (event) =>
+            event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "wake_word",
+        ),
+      );
+      assert.equal(host.getState().voice.live.phase, "thinking");
+      assert.equal(host.getState().agent.running, true);
+      assert.equal(prompts, 1);
+      assert.equal(
+        sink.events.some((event) => event.type === "voice" && event.event.kind === "barge_in"),
+        false,
+      );
+      assert.equal(JSON.stringify(sink.events).includes("odadaki sohbet"), false);
+
+      // Speaking over a running task only interrupts with a wake-word command.
+      whisper.setText("skyfall ikinci görev");
       host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 900, reason: "silence" });
       await waitFor(() =>
         sink.events.some((event) => event.type === "run_started" && event.task === "ikinci görev"),
+      );
+      await waitFor(() => sink.events.some((event) => event.type === "finished" && event.status === "aborted"));
+      await waitFor(() =>
+        sink.events.some((event) => event.type === "voice" && event.event.kind === "barge_in"),
       );
       await waitFor(() => tts.spoken.includes("ikinci tamam"));
       await waitFor(() => host.getState().voice.live.phase === "speaking");
       assert.equal(host.getState().voice.speaking, true);
       assert.equal(tts.pendingCount() >= 1, true);
+      const bargeAfterRun = sink.events.filter(
+        (event) => event.type === "voice" && event.event.kind === "barge_in",
+      );
+      assert.equal(bargeAfterRun.length, 1);
 
-      // Speaking while TTS plays stops the speech and returns to hearing.
+      // Room chatter while TTS plays does not stop the reply.
+      const spokenBefore = tts.spoken.length;
       host.handleVoiceCaptureEvent({ type: "speech_start" });
-      await waitFor(() => host.getState().voice.live.phase === "hearing");
-      assert.ok(tts.stops() >= 1);
-      assert.equal(host.getState().voice.speaking, false);
-      assert.equal(capture.tts.at(-1), false);
+      whisper.setText("yine oda");
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 700, reason: "silence" });
+      await waitFor(
+        () =>
+          sink.events.filter(
+            (event) =>
+              event.type === "voice" && event.event.kind === "stopped" && event.event.reason === "wake_word",
+          ).length === 2,
+      );
+      assert.equal(host.getState().voice.live.phase, "speaking");
+      assert.equal(host.getState().voice.speaking, true);
+      assert.equal(tts.stops(), 0);
+      assert.equal(tts.spoken.length, spokenBefore);
+      assert.equal(JSON.stringify(sink.events).includes("yine oda"), false);
+
+      // A wake-word command over TTS stops the speech and runs the fresh turn.
+      whisper.setText("skyfall dur");
+      host.handleVoiceCaptureEvent({ type: "utterance", wavBase64: LIVE_WAV, durationMs: 900, reason: "silence" });
+      await waitFor(() => tts.stops() >= 1);
+      await waitFor(() =>
+        sink.events.some((event) => event.type === "run_started" && event.task === "dur"),
+      );
       const bargeEvents = sink.events.filter(
         (event) => event.type === "voice" && event.event.kind === "barge_in",
       );
       assert.equal(bargeEvents.length, 2);
+      await waitFor(() => tts.spoken.includes("üçüncü tamam"));
+      await waitFor(() => host.getState().voice.live.phase === "speaking");
+      assert.equal(host.getState().voice.speaking, true);
+      tts.finishNext();
+      await waitFor(() => host.getState().voice.live.phase === "listening");
+      assert.equal(capture.tts.at(-1), false);
       await waitFor(() => host.getState().agent.running === false);
     } finally {
       host.dispose();
