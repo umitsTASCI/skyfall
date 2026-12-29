@@ -33,6 +33,8 @@ export interface DiscoveredProvider {
   totalModels: number;
   // Only image-input-capable models are ever included here.
   models: DiscoveredModel[];
+  /** Set on synthetic entries merged from a custom profile's fetched live list. */
+  profileId?: string;
 }
 
 export interface ProviderCatalog {

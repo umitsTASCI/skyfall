@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { AgentHost } from "../src/desktop/host.ts";
 import { canSendFramesToProvider } from "../src/desktop/policy.ts";
 import type { AgentEventView, HostChannel, HostState } from "../src/desktop/bridge.ts";
+import { catalogProviderFor } from "../src/desktop/renderer/provider-models.ts";
 import type { SecretVault } from "../src/config/vault.ts";
 import type {
   DiscoveredModel,
@@ -636,6 +637,166 @@ test("custom provider: frame consent is explicit and cloud sharing needs both co
     assert.equal(JSON.stringify(state).includes("sk-cloud-frame"), false);
     host.dispose();
   } finally {
+    vault.entries.clear();
+  }
+});
+
+test("custom provider: fetched live models populate the catalog and resolve through the UI helper", async () => {
+  const configPath = testConfigPath();
+  const vault = new MemoryVault();
+  const catalog: ProviderCatalog = {
+    generatedAt: 1000,
+    source: "opencode",
+    providers: [
+      discoveredProvider("opencode", [model("zen-vision")], {
+        baseUrl: "https://opencode.ai/zen/v1",
+      }),
+      discoveredProvider("mistral", [model("mistral/free-vision")], {
+        baseUrl: "https://api.mistral.ai/v1",
+      }),
+    ],
+  };
+  let fetchCalls = 0;
+  const host = new AgentHost({
+    configPath,
+    vault,
+    helper: null,
+    loadCatalog: async () => catalog,
+    capabilityFetchImpl: async (url) => {
+      fetchCalls += 1;
+      assert.equal(String(url), "http://127.0.0.1:43210/v1/models");
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: "qwen2.5-vl-7b", name: "Qwen VL", vision: true },
+            { id: "llama-3.2-3b", name: "Llama 3.2" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  try {
+    // Add the custom profile first, then load the catalog that has a colliding
+    // `mistral` entry. Existing custom profiles are never replaced by catalog
+    // discovery.
+    const added = await host.addProvider({
+      id: "mistral",
+      baseUrl: "http://127.0.0.1:43210/v1",
+      model: "llama-3.2-3b",
+    });
+    assert.equal(added.ok, true);
+    assert.equal((await host.refreshCatalog()).ok, true);
+    let state = host.getState();
+    let summary = state.providers.find((provider) => provider.id === "mistral");
+    assert.ok(summary);
+    assert.equal(summary.modelsSource, undefined);
+    // Before the live fetch, the custom profile must not inherit the catalog
+    // entry that shares its id.
+    assert.equal(catalogProviderFor(summary, state.catalog), undefined);
+
+    const fetched = await host.fetchProviderModels("mistral");
+    assert.equal(fetched.ok, true);
+    assert.equal(fetched.count, 2);
+    assert.equal(fetchCalls, 1);
+    state = host.getState();
+    summary = state.providers.find((provider) => provider.id === "mistral");
+    assert.ok(summary);
+    assert.equal(summary.modelsSource, "fetched");
+    assert.equal(summary.discovered, true);
+    assert.equal(summary.imageModels, 1);
+    // The selected text-only model syncs profile.vision to false.
+    assert.equal(state.config.providers.profiles.mistral?.vision, false);
+    assert.equal(summary.modelImageCapable, false);
+    const resolved = catalogProviderFor(summary, state.catalog);
+    assert.ok(resolved);
+    assert.equal(resolved.profileId, "mistral");
+    assert.deepEqual(
+      resolved.models.map((item) => item.id),
+      ["qwen2.5-vl-7b", "llama-3.2-3b"],
+    );
+    // The colliding catalog entry is replaced by the profile's own fetched list.
+    assert.equal(
+      state.catalog.providers.filter(
+        (provider) => provider.id === "mistral" && provider.profileId === "mistral",
+      ).length,
+      1,
+    );
+    // Choosing the fetched vision model updates profile.vision from live metadata.
+    assert.equal(host.selectModel("mistral", "qwen2.5-vl-7b").ok, true);
+    summary = host.getState().providers.find((provider) => provider.id === "mistral");
+    assert.equal(summary?.model, "qwen2.5-vl-7b");
+    assert.equal(summary?.modelImageCapable, true);
+    assert.equal(host.getState().config.providers.profiles.mistral?.vision, true);
+  } finally {
+    host.dispose();
+    vault.entries.clear();
+  }
+});
+
+test("custom provider: a custom profile named opencode keeps the built-in OpenCode catalog entry intact", async () => {
+  const configPath = testConfigPath();
+  const vault = new MemoryVault();
+  const catalog: ProviderCatalog = {
+    generatedAt: 1000,
+    source: "opencode",
+    providers: [
+      discoveredProvider("opencode", [model("zen-vision")], {
+        baseUrl: "https://opencode.ai/zen/v1",
+      }),
+    ],
+  };
+  const host = new AgentHost({
+    configPath,
+    vault,
+    helper: null,
+    loadCatalog: async () => catalog,
+    capabilityFetchImpl: async (url) => {
+      assert.equal(String(url), "http://127.0.0.1:43211/v1/models");
+      return new Response(
+        JSON.stringify({ data: [{ id: "local-proxy-model", vision: true }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  try {
+    assert.equal((await host.refreshCatalog()).ok, true);
+    const added = await host.addProvider({
+      id: "opencode",
+      baseUrl: "http://127.0.0.1:43211/v1",
+      model: "local-proxy-model",
+    });
+    assert.equal(added.ok, true);
+    const fetched = await host.fetchProviderModels("opencode");
+    assert.equal(fetched.ok, true);
+    const state = host.getState();
+    const customSummary = state.providers.find((provider) => provider.id === "opencode");
+    const zenSummary = state.providers.find((provider) => provider.id === "opencode-zen");
+    assert.ok(customSummary);
+    assert.ok(zenSummary);
+    assert.equal(customSummary.modelsSource, "fetched");
+    assert.equal(zenSummary.modelsSource, "catalog");
+    assert.deepEqual(
+      catalogProviderFor(customSummary, state.catalog)?.models.map((item) => item.id),
+      ["local-proxy-model"],
+    );
+    assert.deepEqual(
+      catalogProviderFor(zenSummary, state.catalog)?.models.map((item) => item.id),
+      ["zen-vision"],
+    );
+    assert.ok(
+      state.catalog.providers.some(
+        (provider) =>
+          provider.id === "opencode" && provider.models.some((item) => item.id === "zen-vision"),
+      ),
+    );
+    assert.ok(
+      state.catalog.providers.some(
+        (provider) => provider.id === "custom:opencode" && provider.profileId === "opencode",
+      ),
+    );
+  } finally {
+    host.dispose();
     vault.entries.clear();
   }
 });

@@ -7319,8 +7319,15 @@ export class AgentHost {
         const fetchError = this.fetchedModelErrors.get(id);
         const usingFetched = fetched !== undefined && fetched.length > 0;
         if (usingFetched) {
-          const catalogId =
+          const baseCatalogId =
             profile.preset === "opencode-zen" && !discovered ? "opencode" : (discovered?.id ?? id);
+          // Custom profiles own their synthetic catalog entry. Keep it out of
+          // the `opencode` id slot, which is aliased to the built-in
+          // `opencode-zen` profile by the UI.
+          const catalogId =
+            profile.preset === "custom" && baseCatalogId === "opencode"
+              ? `custom:${id}`
+              : baseCatalogId;
           const mergedModels = fetched.map((m) => ({
             id: m.id,
             name: m.name,
@@ -7341,6 +7348,7 @@ export class AgentHost {
             online: true,
             totalModels: mergedModels.length,
             models: mergedModels,
+            ...(profile.preset === "custom" ? { profileId: id } : {}),
           };
           if (existingIdx >= 0) mergedCatalogProviders[existingIdx] = entry;
           else mergedCatalogProviders.push(entry);

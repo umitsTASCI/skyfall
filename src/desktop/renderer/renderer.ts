@@ -45,6 +45,7 @@ import {
   type AgentSnippet,
 } from "../../agents/snippets.ts";
 import { rankPaletteItems } from "./palette-search.ts";
+import { catalogProviderFor } from "./provider-models.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -4966,18 +4967,6 @@ function providerBlockerHint(blockers: readonly { code: string }[]): string {
   return parts.length > 0 ? lxT(" Kalan engel: {{0}}", [parts.join(" ")]) : "";
 }
 
-function catalogProviderFor(provider: ProviderSummary): DiscoveredProvider | undefined {
-  if (!state) return undefined;
-  // Custom base-URL profiles never inherit catalog model gating.
-  if (provider.preset === "custom") return undefined;
-  const direct = state.catalog.providers.find((item) => item.id === provider.id);
-  if (direct) return direct;
-  if (provider.preset === "opencode-zen") {
-    return state.catalog.providers.find((item) => item.id === "opencode");
-  }
-  return undefined;
-}
-
 function providerSelectDisabled(_provider: ProviderSummary): boolean {
   // Keep offline local servers selectable so users can edit URL/port or fetch models.
   return false;
@@ -4995,6 +4984,21 @@ function buildProviderEntries(): ProviderListEntry[] {
   const seen = new Set<string>();
   const summaries = state.providers;
   for (const discovered of state.catalog.providers) {
+    // Synthetic entries merged from a custom profile's fetched live list are
+    // listed under that profile id, never aliased onto a catalog profile.
+    if (discovered.profileId) {
+      const owner = summaries.find((item) => item.id === discovered.profileId);
+      if (owner && !seen.has(owner.id)) {
+        seen.add(owner.id);
+        const resolved = catalogProviderFor(owner, state.catalog);
+        entries.push({
+          profileId: owner.id,
+          summary: owner,
+          ...(resolved === undefined ? {} : { discovered: resolved }),
+        });
+      }
+      continue;
+    }
     const profileId =
       discovered.id === "opencode" && summaries.some((item) => item.id === "opencode-zen")
         ? "opencode-zen"
@@ -5021,7 +5025,7 @@ function buildProviderEntries(): ProviderListEntry[] {
       return a.name.localeCompare(b.name, "tr");
     });
   for (const provider of rest) {
-    const discovered = catalogProviderFor(provider);
+    const discovered = catalogProviderFor(provider, state.catalog);
     entries.push({
       profileId: provider.id,
       summary: provider,
@@ -5060,6 +5064,29 @@ async function chooseModelFromCatalog(providerId: string, modelId: string): Prom
     setSaveStatus(lx("Model seçildi."), "ok");
   } catch (error) {
     setSaveStatus((error instanceof Error ? error.message : lx("Model seçilemedi.")), "error");
+  }
+}
+
+async function refreshProviderModels(providerId: string, providerName: string): Promise<void> {
+  modelsFetchingFor = providerId;
+  setSaveStatus(lxT("{{0}} modelleri çekiliyor…", [providerName]), null);
+  renderSettingsTab(true);
+  try {
+    const result = await skyfall.fetchProviderModels(providerId);
+    applyState(result.state);
+    if (!result.ok) {
+      setSaveStatus((result.error ?? lx("Modeller çekilemedi.")), "error");
+    } else {
+      setSaveStatus(lxT("{{0}} model alındı.", [result.count]), "ok");
+    }
+  } catch (error) {
+    setSaveStatus(
+      (error instanceof Error ? error.message : lx("Modeller çekilemedi.")),
+      "error",
+    );
+  } finally {
+    modelsFetchingFor = null;
+    renderSettingsTab(true);
   }
 }
 
@@ -5573,6 +5600,18 @@ function buildProviderTab(panel: HTMLElement): void {
         (hint ? lxT("Sağlayıcı eklendi ve etkinleştirildi.{{0}}", [hint]) : lx("Sağlayıcı eklendi ve etkinleştirildi. Bağlantıyı test edip çalıştırabilirsiniz.")),
         hint ? null : "ok",
       );
+      // Populate the model list right away for a newly saved Base URL profile
+      // when its endpoint is local, or cloud access is explicitly consented
+      // and allowed. Unconsented cloud profiles stay untouched until the user
+      // permits them and triggers "Modelleri çek".
+      if (
+        added &&
+        added.preset === "custom" &&
+        (added.local ||
+          (addConsentInput.checked && !result.state.config.privacy.localOnly))
+      ) {
+        void refreshProviderModels(added.id, added.name);
+      }
     } catch (error) {
       addSubmitButton.disabled = false;
       addSubmitButton.textContent = lx("Sağlayıcıyı ekle ve seç");
@@ -5596,7 +5635,7 @@ function buildProviderTab(panel: HTMLElement): void {
     addNote(panel, lx("Etkin sağlayıcı profili bulunamadı."));
     return;
   }
-  const discovered = catalogProviderFor(active);
+  const discovered = catalogProviderFor(active, state.catalog);
 
   const summaryGroup = h("section", "settings-group");
   summaryGroup.append(h("div", "settings-group-title", lx("SEÇİLİ SAĞLAYICI")));
@@ -5840,28 +5879,7 @@ function buildProviderTab(panel: HTMLElement): void {
   fetchModelsButton.id = "provider-fetch-models";
   fetchModelsButton.disabled = fetchingModels;
   fetchModelsButton.addEventListener("click", () => {
-    void (async () => {
-      modelsFetchingFor = active.id;
-      setSaveStatus(lxT("{{0}} modelleri çekiliyor…", [active.name]), null);
-      renderSettingsTab(true);
-      try {
-        const result = await skyfall.fetchProviderModels(active.id);
-        applyState(result.state);
-        if (!result.ok) {
-          setSaveStatus((result.error ?? lx("Modeller çekilemedi.")), "error");
-        } else {
-          setSaveStatus(lxT("{{0}} model alındı.", [result.count]), "ok");
-        }
-      } catch (error) {
-        setSaveStatus(
-          (error instanceof Error ? error.message : lx("Modeller çekilemedi.")),
-          "error",
-        );
-      } finally {
-        modelsFetchingFor = null;
-        renderSettingsTab(true);
-      }
-    })();
+    void refreshProviderModels(active.id, active.name);
   });
   modelBar.append(modelBarText, fetchModelsButton);
   modelGroup.append(modelBar);
@@ -5877,78 +5895,6 @@ function buildProviderTab(panel: HTMLElement): void {
           lx("Özel sağlayıcı: model adını ve base URL'yi elle girip kaydedin. Görüntü desteği varsayılan olarak açıktır; kapatmak için gelişmiş profil ayarlarını kullanın."),
         ),
       );
-      const customModelRow = h("div", "model-search-row key-row");
-      const customModelInput = h("input", "inp");
-      customModelInput.id = "provider-custom-model-input";
-      customModelInput.type = "text";
-      customModelInput.autocomplete = "off";
-      customModelInput.spellcheck = false;
-      customModelInput.placeholder = lx("Model kimliği (örn. gpt-4o-mini)");
-      customModelInput.setAttribute("aria-label", lx("Özel sağlayıcı modeli"));
-      customModelInput.value = active.model;
-      const customModelSave = h("button", "btn btn-sm", lx("Modeli kaydet"));
-      customModelSave.type = "button";
-      customModelSave.id = "provider-custom-model-save";
-      const saveCustomModel = async (): Promise<void> => {
-        const value = customModelInput.value.trim();
-        if (!value) {
-          setSaveStatus(lx("Model adı gerekli."), "error");
-          return;
-        }
-        customModelSave.disabled = true;
-        try {
-          const result = await skyfall.selectModel(active.id, value);
-          customModelSave.disabled = false;
-          if (!result.ok) {
-            setSaveStatus((result.errors[0] ?? lx("Model kaydedilemedi.")), "error");
-            return;
-          }
-          applyState(result.state);
-          renderSettingsTab(true);
-          setSaveStatus(lx("Model kaydedildi."), "ok");
-        } catch (error) {
-          customModelSave.disabled = false;
-          setSaveStatus((error instanceof Error ? error.message : lx("Model kaydedilemedi.")), "error");
-        }
-      };
-      customModelSave.addEventListener("click", () => {
-        void saveCustomModel();
-      });
-      customModelInput.addEventListener("keydown", (event) => {
-        if (event.key !== "Enter") return;
-        event.preventDefault();
-        void saveCustomModel();
-      });
-      customModelRow.append(customModelInput, customModelSave);
-      modelGroup.append(customModelRow);
-      const customUrlRow = h("div", "model-search-row key-row");
-      const customUrlInput = h("input", "inp");
-      customUrlInput.id = "provider-custom-base-url-input";
-      customUrlInput.type = "text";
-      customUrlInput.autocomplete = "off";
-      customUrlInput.spellcheck = false;
-      customUrlInput.placeholder = "https://api.example.com/v1";
-      customUrlInput.setAttribute("aria-label", lx("Özel sağlayıcı base URL"));
-      customUrlInput.value = active.baseUrl;
-      const customUrlSave = h("button", "btn btn-ghost btn-sm", lx("Base URL kaydet"));
-      customUrlSave.type = "button";
-      customUrlSave.id = "provider-custom-base-url-save";
-      customUrlSave.addEventListener("click", () => {
-        const value = customUrlInput.value.trim();
-        if (!value) {
-          setSaveStatus(lx("Base URL gerekli."), "error");
-          return;
-        }
-        const providerId = active.id;
-        customUrlSave.disabled = true;
-        void savePatch({ providers: { profiles: { [providerId]: { baseUrl: value } } } }).then(
-          () => {
-            renderSettingsTab(true);
-          },
-        );
-      });
-      customUrlRow.append(customUrlInput, customUrlSave);
-      modelGroup.append(customUrlRow);
     } else {
       modelGroup.append(
         h(
@@ -6039,7 +5985,80 @@ function buildProviderTab(panel: HTMLElement): void {
     renderModels();
     modelGroup.append(listWrap);
   }
-  if (active.preset !== "custom") {
+  if (active.preset === "custom") {
+    const customModelRow = h("div", "model-search-row key-row");
+    const customModelInput = h("input", "inp");
+    customModelInput.id = "provider-custom-model-input";
+    customModelInput.type = "text";
+    customModelInput.autocomplete = "off";
+    customModelInput.spellcheck = false;
+    customModelInput.placeholder = lx("Model kimliği (örn. gpt-4o-mini)");
+    customModelInput.setAttribute("aria-label", lx("Özel sağlayıcı modeli"));
+    customModelInput.value = active.model;
+    const customModelSave = h("button", "btn btn-sm", lx("Modeli kaydet"));
+    customModelSave.type = "button";
+    customModelSave.id = "provider-custom-model-save";
+    const saveCustomModel = async (): Promise<void> => {
+      const value = customModelInput.value.trim();
+      if (!value) {
+        setSaveStatus(lx("Model adı gerekli."), "error");
+        return;
+      }
+      customModelSave.disabled = true;
+      try {
+        const result = await skyfall.selectModel(active.id, value);
+        customModelSave.disabled = false;
+        if (!result.ok) {
+          setSaveStatus((result.errors[0] ?? lx("Model kaydedilemedi.")), "error");
+          return;
+        }
+        applyState(result.state);
+        renderSettingsTab(true);
+        setSaveStatus(lx("Model kaydedildi."), "ok");
+      } catch (error) {
+        customModelSave.disabled = false;
+        setSaveStatus((error instanceof Error ? error.message : lx("Model kaydedilemedi.")), "error");
+      }
+    };
+    customModelSave.addEventListener("click", () => {
+      void saveCustomModel();
+    });
+    customModelInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      void saveCustomModel();
+    });
+    customModelRow.append(customModelInput, customModelSave);
+    modelGroup.append(customModelRow);
+    const customUrlRow = h("div", "model-search-row key-row");
+    const customUrlInput = h("input", "inp");
+    customUrlInput.id = "provider-custom-base-url-input";
+    customUrlInput.type = "text";
+    customUrlInput.autocomplete = "off";
+    customUrlInput.spellcheck = false;
+    customUrlInput.placeholder = "https://api.example.com/v1";
+    customUrlInput.setAttribute("aria-label", lx("Özel sağlayıcı base URL"));
+    customUrlInput.value = active.baseUrl;
+    const customUrlSave = h("button", "btn btn-ghost btn-sm", lx("Base URL kaydet"));
+    customUrlSave.type = "button";
+    customUrlSave.id = "provider-custom-base-url-save";
+    customUrlSave.addEventListener("click", () => {
+      const value = customUrlInput.value.trim();
+      if (!value) {
+        setSaveStatus(lx("Base URL gerekli."), "error");
+        return;
+      }
+      const providerId = active.id;
+      customUrlSave.disabled = true;
+      void savePatch({ providers: { profiles: { [providerId]: { baseUrl: value } } } }).then(
+        () => {
+          renderSettingsTab(true);
+        },
+      );
+    });
+    customUrlRow.append(customUrlInput, customUrlSave);
+    modelGroup.append(customUrlRow);
+  } else {
     const manualModelRow = h("div", "model-search-row key-row");
     const manualModelInput = h("input", "inp");
     manualModelInput.id = "provider-manual-model-input";
@@ -8403,7 +8422,7 @@ function renderOnboardingStepBody(body: HTMLDivElement, step: number): void {
       body.append(h("p", "tab-note", t(lang, "onboarding.key.local_note")));
     }
 
-    const discovered = catalogProviderFor(active);
+    const discovered = catalogProviderFor(active, state.catalog);
     if (discovered && discovered.models.length > 0) {
       const modelField = h("div", "field onboarding-field");
       const modelInfo = h("div", "field-info");
