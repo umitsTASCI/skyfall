@@ -48,6 +48,35 @@ test("installer script enforces transactional staging, rollback, hygiene gate an
   assert.match(readme, /Start Menu/);
 });
 
+test("release setup installer packages the offline payload and enforces transactional hygiene", () => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.scripts["package:setup"], "node scripts/package-setup.mjs");
+
+  const packageSetup = readFileSync(join(ROOT, "scripts", "package-setup.mjs"), "utf8");
+  assert.match(packageSetup, /Skyfall-Setup-\$\{version\}\.exe/);
+  assert.match(packageSetup, /Skyfall\.Payload\.zip/);
+  assert.match(packageSetup, /vault\\\.bin/);
+  assert.match(packageSetup, /memory\\\.bin/);
+  assert.match(packageSetup, /Skyfall\.Helper\.exe/);
+  assert.match(packageSetup, /Refusing symlink/);
+
+  const setupCs = readFileSync(join(ROOT, "scripts", "installer", "SkyfallSetup.cs"), "utf8");
+  assert.match(setupCs, /Skyfall\.Payload\.zip/);
+  assert.match(setupCs, /stagingDir/);
+  assert.match(setupCs, /backupDir/);
+  assert.match(setupCs, /userDataUntouched=true/);
+  assert.match(setupCs, /ReparsePoint/);
+  assert.match(setupCs, /vault\.bin/);
+  assert.match(setupCs, /memory\.bin/);
+  assert.match(setupCs, /Escapes|escapes the staging directory/);
+  assert.match(setupCs, /DesktopDir/);
+  assert.match(setupCs, /Skyfall\.lnk/);
+
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  assert.match(readme, /releases\/latest/);
+  assert.match(readme, /Skyfall-Setup-/);
+});
+
 test("uninstall: isSafeSkyfallTargetPath rejects symlinks/junctions when present", () => {
   const root = mkdtempSync(join(tmpdir(), "skyfall-sym-"));
   try {

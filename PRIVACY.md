@@ -38,7 +38,7 @@ All persistent state stays strictly inside your Windows user profile (`%LOCALAPP
   4. Screen frames (`privacy.shareFramesWithCloud` + per-profile `consentToSendFrames`) and audio (`privacy.shareAudioWithCloud`) each require separate opt-in toggles.
 
 ## 5. Clean Official Setup & Zero Bundled Secrets
-- Neither the GitHub repository nor the official installer (`npm run setup` / `scripts/install-windows.ps1`) contains any author API keys, tokens, `vault.bin`, `memory.bin`, `config.json`, or `.env` files.
+- Neither the GitHub repository, the GitHub Releases setup executable (`Skyfall-Setup-<version>.exe`, built by `scripts/package-setup.mjs`) nor the source installer (`npm run setup` / `scripts/install-windows.ps1`) contains any author API keys, tokens, `vault.bin`, `memory.bin`, `config.json`, or `.env` files.
 - Updates use transactional staging, payload hygiene checks, atomic directory swap, and automatic rollback on failure — **never modifying or deleting `%LOCALAPPDATA%\Skyfall`**.
 
 ## 6. Exercising Your Privacy Rights

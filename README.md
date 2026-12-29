@@ -201,10 +201,17 @@ Every irreversible action passes the local safety gate first, and **Esc ×2** st
 ### Requirements
 
 - Windows 10/11 x64
-- [Node.js](https://nodejs.org/) **22.13+**
-- [.NET SDK 10](https://dotnet.microsoft.com/download) (to build the native Windows helper)
+- [Node.js](https://nodejs.org/) **22.13+** and [.NET SDK 10](https://dotnet.microsoft.com/download) (only for installing or building from source)
 
-### Install (Desktop + Start Menu shortcuts)
+### Install from GitHub Releases (recommended — no commands)
+
+1. Open **[Releases → Latest](https://github.com/umitsTASCI/skyfall/releases/latest)**.
+2. Download **`Skyfall-Setup-<version>.exe`** and double-click it.
+3. Approve the Administrator/UAC prompt. Setup installs Skyfall to `C:\Program Files\Skyfall`, creates **Skyfall shortcuts on your Desktop and in the Start Menu**, and launches the app when finished.
+
+The setup executable is self-contained (Electron runtime, built app and native helper) and needs no Node.js or .NET installation. It never touches `%LOCALAPPDATA%\Skyfall` user data. Because the binary is currently unsigned, Windows SmartScreen may show a warning — choose **More info → Run anyway**. The same release also carries the in-app auto-update package.
+
+### Install from source (Desktop + Start Menu shortcuts)
 
 ```powershell
 git clone https://github.com/umitsTASCI/skyfall.git
@@ -250,6 +257,7 @@ On first launch the onboarding wizard walks you through provider, voice, privacy
 | `npm run setup` | Build, install to `C:\Program Files\Skyfall` and create **Desktop + Start Menu shortcuts** (asks for UAC once) |
 | `npm run uninstall:app` | Remove Skyfall, its Desktop/Start Menu shortcuts and startup entries |
 | `npm run package:update` | Build `release/skyfall-update-<version>.zip` + `release/latest.json` for GitHub auto-updates |
+| `npm run package:setup` | Build the standalone GitHub Releases installer `release/Skyfall-Setup-<version>.exe` (requires built app + helper) |
 | `npm run cli -- status` | Talk to the local integration bridge CLI (when enabled) |
 
 ---

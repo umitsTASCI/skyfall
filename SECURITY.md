@@ -15,6 +15,7 @@ Skyfall controls real Windows mouse, keyboard, window, and system interfaces, so
 - **Loopback-only integrations:** Optional MCP/CLI bridge is off by default, binds strictly to `127.0.0.1`, enforces `Host` and empty `Origin` checks, and validates a 256-bit bearer token in constant time.
 - **Zero-data-loss transactional setup & safe uninstaller:**
   - `scripts/install-windows.ps1` stages into a sibling temp directory, strips debug/sensitive files, verifies payload hygiene, checks running processes, swaps atomically, and rolls back automatically on failure without touching user data.
+  - The GitHub Releases setup executable (`Skyfall-Setup-<version>.exe`, `scripts/installer/SkyfallSetup.cs`) embeds an offline payload verified at package time; at install time it rejects path traversal, symlinks and sensitive files, requests UAC only for protected locations, stages into a sibling directory, swaps atomically with rollback and never touches `%LOCALAPPDATA%\Skyfall` or `%APPDATA%\skyfall`.
   - `scripts/uninstall-windows.ps1` and `src/desktop/uninstall.ts` enforce path depth, exact `Skyfall` / `Skyfall.lnk` basename, `.git` checkout refusal, and symlink/ReparsePoint rejection.
 
 ## Supported Versions
