@@ -12,7 +12,7 @@
   <img alt="Platform: Windows 10/11" src="https://img.shields.io/badge/platform-Windows%2010%2F11-4f8cff?style=flat-square&logo=windows11&logoColor=white">
   <img alt="Electron 45" src="https://img.shields.io/badge/Electron-45-47848f?style=flat-square&logo=electron&logoColor=white">
   <img alt="Node 22.13+" src="https://img.shields.io/badge/Node.js-22.13%2B-3c873a?style=flat-square&logo=nodedotjs&logoColor=white">
-  <img alt="Tests: 492 passing" src="https://img.shields.io/badge/tests-492%20passing-brightgreen?style=flat-square">
+  <img alt="Tests: 535 passing" src="https://img.shields.io/badge/tests-535%20passing-brightgreen?style=flat-square">
   <img alt="20 themes" src="https://img.shields.io/badge/themes-20%20%2B%20custom%20designer-a78bfa?style=flat-square">
   <img alt="6 languages" src="https://img.shields.io/badge/UI%20languages-6-fbbf24?style=flat-square">
   <img alt="Zero telemetry" src="https://img.shields.io/badge/telemetry-zero-ef4444?style=flat-square">
@@ -138,7 +138,8 @@ Every irreversible action passes the local safety gate first, and **Esc ×2** st
 ### 🪟 Desktop experience
 
 - **Floating panel** that stays always on top, with a collapsed orb launcher and live agent activity ticker.
-- **Command palette** (Skydive-style, `Ctrl+K`) with a blurred backdrop for quick actions and navigation.
+- **Command palette** (Skydive-style, `Ctrl+K`) with a blurred backdrop for quick actions and navigation: five localized quick commands (summarize screen, explain screen, solve error message, translate clipboard, make step plan), your saved **Command Library** prompts, recent tasks, actions, modes and thinking levels — every prompt loads into the composer for review and never auto-runs.
+- **Session transcript export** — save the current session as a Markdown file with localized heading, timestamps and role sections through the native save dialog (2 MB cap, renderer CSP unchanged).
 - **12-tab settings drawer** with Basic / Advanced / Expert levels and global search across every setting.
 - **System tray** with close-to-tray, Show / Hide / Quit menu, start-on-login and start-minimized.
 - **First-run onboarding wizard** with provider, voice, privacy and safety steps.
@@ -307,6 +308,15 @@ When activated, Skyfall appends the profile to the tool-loop system prompt, the 
 - Create, edit, activate, deactivate or delete from **Settings → Agent Behavior → Agent Profiles**.
 - Stored in your local `config.json` and validated on load.
 
+### Command Library (prompt snippets)
+
+Save the prompts you use most as reusable commands and pick them from the command palette (`Ctrl+K`).
+
+- Up to **40 commands**, each with a title (≤ 60 chars) and prompt (≤ 4000 chars).
+- Create, edit or delete from **Settings → Agent Behavior → Command Library**.
+- Selecting a command loads its prompt into the task box and focuses it for editing; it **never runs on its own** and does not bypass safety, approval or privacy rules.
+- Stored locally in `config.json` (`agent.snippets`), validated on load (unique ids, length limits) and sanitized before saving.
+
 ---
 
 ## 🔒 Privacy & security
@@ -325,13 +335,13 @@ See [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md) for the full policy 
 ## 🧪 Tests & quality
 
 ```text
-npm test            → 492 passing
+npm test            → 535 passing
 npm run typecheck   → clean
 npm run smoke       → SKYFALL_SMOKE_OK (rendererErrors: [])
 npm run check:release → hygiene gate passed
 ```
 
-- 45 test suites cover core protocol, session loop, providers, gateway, fallback, safety, vault, pointer, vision/OCR, voice, Whisper, Gemini Live/OpenAI Realtime, memory, calibration, i18n catalog integrity, themes, presets, config UX, integrations, shell prefs and release hygiene.
+- 48 test suites cover core protocol, session loop, providers, gateway, fallback, safety, vault, pointer, vision/OCR, voice, Whisper, Gemini Live/OpenAI Realtime, memory, calibration, i18n catalog integrity, themes, presets, command snippets, session transcript export, config UX, integrations, shell prefs and release hygiene.
 - The Electron smoke test boots the real desktop shell and verifies onboarding (4 steps), the local bridge, command palette, settings search, mode switching, reasoning control, floating panel, tray, vault and all 12 settings tabs — failing on any renderer error.
 - `npm run check:release` blocks tracked secrets, `.env`, vault/memory/config files, keys, certificates, databases and personal Windows user paths.
 
@@ -343,7 +353,7 @@ npm run check:release → hygiene gate passed
 src/
 ├─ core/            Session loop, protocol, state, safety gate, modes, memory
 ├─ providers/       OpenAI-compatible adapter, OpenCode gateway, prompt builder
-├─ agents/          Agent profile sanitization, activation and prompt boundary
+├─ agents/          Agent profiles, prompt boundary and Command Library snippet helpers
 ├─ voice/           Whisper STT, SAPI TTS, Gemini Live, OpenAI Realtime
 ├─ vision/          Frame capture pipeline, ring buffer, OCR, UIA targets
 ├─ desktop/         Electron main process, host runtime, tray, floating panel, bridge

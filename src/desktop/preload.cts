@@ -14,6 +14,7 @@ import type {
   ConfigFileExportResult,
   ConfigFileImportResult,
   ConfigUpdateResult,
+  SessionExportResult,
   FetchModelsResponse,
   HostState,
   IntegrationTokenResult,
@@ -40,6 +41,8 @@ const api: SkyfallBridge = {
     invoke("skyfall:export-config-file") as Promise<ConfigFileExportResult>,
   importConfigFile: () =>
     invoke("skyfall:import-config-file") as Promise<ConfigFileImportResult>,
+  exportSessionFile: (text: string) =>
+    invoke("skyfall:export-session-file", text) as Promise<SessionExportResult>,
   setApiKey: (providerId: string, key: string) =>
     invoke("skyfall:set-api-key", providerId, key) as Promise<ConfigUpdateResult>,
   clearApiKey: (providerId: string) =>

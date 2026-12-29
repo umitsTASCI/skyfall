@@ -1,5 +1,19 @@
 import { ACTION_KINDS, type ActionKind } from "../protocol/actions.ts";
 import type { SafetyDecision } from "../core/safety.ts";
+import {
+  AGENT_SNIPPET_ID_PATTERN,
+  AGENT_SNIPPET_LIMIT,
+  AGENT_SNIPPET_PROMPT_MAX,
+  AGENT_SNIPPET_TITLE_MAX,
+  type AgentSnippet,
+} from "../agents/snippets.ts";
+
+export type { AgentSnippet };
+export {
+  AGENT_SNIPPET_LIMIT,
+  AGENT_SNIPPET_PROMPT_MAX,
+  AGENT_SNIPPET_TITLE_MAX,
+};
 
 export const SUPPORTED_LANGUAGES = ["en", "tr", "de", "es", "fr", "ru"] as const;
 export type AppLanguage = (typeof SUPPORTED_LANGUAGES)[number];
@@ -260,6 +274,7 @@ export interface SkyfallConfig {
     confirmIrreversible: boolean;
     activePreset: string;
     presets: AgentPreset[];
+    snippets: AgentSnippet[];
   };
   safety: {
     killSwitch: {
@@ -575,6 +590,7 @@ export function createDefaultConfig(): SkyfallConfig {
       confirmIrreversible: true,
       activePreset: "",
       presets: [],
+      snippets: [],
     },
     safety: {
       killSwitch: { key: "Escape", presses: 2, windowMs: 600 },
@@ -700,6 +716,12 @@ const agentPresetSpec = obj({
   instructions: str(),
 });
 
+const agentSnippetSpec = obj({
+  id: str(),
+  title: str(),
+  prompt: str(),
+});
+
 const CONFIG_SPEC = obj({
   version: num(1, 1, true),
   general: obj({
@@ -820,6 +842,7 @@ const CONFIG_SPEC = obj({
     confirmIrreversible: bool(),
     activePreset: str(),
     presets: arr(agentPresetSpec),
+    snippets: arr(agentSnippetSpec),
   }),
   safety: obj({
     killSwitch: obj({
@@ -1057,6 +1080,42 @@ export function validateConfig(value: unknown): ValidationResult {
     if (typeof activePreset === "string" && activePreset.length > 0 && !seen.has(activePreset)) {
       errors.push(`config.agent.activePreset: unknown preset id "${activePreset}"`);
     }
+  }
+  if (isPlainObject(value) && isPlainObject(value.agent) && Array.isArray(value.agent.snippets)) {
+    const snippets = value.agent.snippets;
+    if (snippets.length > AGENT_SNIPPET_LIMIT) {
+      errors.push(`config.agent.snippets: at most ${AGENT_SNIPPET_LIMIT} snippets are allowed`);
+    }
+    const seen = new Set<string>();
+    snippets.forEach((entry, index) => {
+      if (!isPlainObject(entry)) return;
+      const id = entry.id;
+      const title = entry.title;
+      const prompt = entry.prompt;
+      if (typeof id === "string") {
+        if (!AGENT_SNIPPET_ID_PATTERN.test(id)) {
+          errors.push(`config.agent.snippets[${index}].id: expected 1-64 letters, digits, "_" or "-"`);
+        } else if (seen.has(id)) {
+          errors.push(`config.agent.snippets[${index}].id: duplicate snippet id "${id}"`);
+        } else {
+          seen.add(id);
+        }
+      }
+      if (typeof title === "string") {
+        const trimmed = title.trim();
+        if (trimmed.length < 1) errors.push(`config.agent.snippets[${index}].title: must not be empty`);
+        else if (trimmed.length > AGENT_SNIPPET_TITLE_MAX) {
+          errors.push(`config.agent.snippets[${index}].title: must be at most ${AGENT_SNIPPET_TITLE_MAX} characters`);
+        }
+      }
+      if (typeof prompt === "string") {
+        const trimmed = prompt.trim();
+        if (trimmed.length < 1) errors.push(`config.agent.snippets[${index}].prompt: must not be empty`);
+        else if (trimmed.length > AGENT_SNIPPET_PROMPT_MAX) {
+          errors.push(`config.agent.snippets[${index}].prompt: must be at most ${AGENT_SNIPPET_PROMPT_MAX} characters`);
+        }
+      }
+    });
   }
   return { ok: errors.length === 0, errors };
 }

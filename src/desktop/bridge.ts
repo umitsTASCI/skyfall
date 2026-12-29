@@ -313,6 +313,10 @@ export type ConfigFileImportResult =
   | { ok: true; state: HostState; fileName: string }
   | { ok: false; canceled?: true; errors?: string[] };
 
+export type SessionExportResult =
+  | { ok: true; fileName: string }
+  | { ok: false; canceled?: true; errors?: string[] };
+
 export type CatalogRefreshResult =
   | { ok: true; state: HostState }
   | { ok: false; errors: string[]; state?: HostState };
@@ -567,6 +571,7 @@ export interface SkyfallBridge {
   setMode(mode: AgentMode): Promise<ConfigUpdateResult>;
   exportConfigFile(): Promise<ConfigFileExportResult>;
   importConfigFile(): Promise<ConfigFileImportResult>;
+  exportSessionFile(text: string): Promise<SessionExportResult>;
   setApiKey(providerId: string, key: string): Promise<ConfigUpdateResult>;
   clearApiKey(providerId: string): Promise<ConfigUpdateResult>;
   addProvider(input: AddProviderInput): Promise<ConfigUpdateResult>;

@@ -132,6 +132,21 @@ const TR: Dict = {
 
   // Session & composer
   "session.voice_reply": "Sesli yanıt",
+  "session.export_button": "Dışa aktar",
+  "session.export_hint": "Oturum dökümünü Markdown dosyası olarak kaydet",
+  "session.export_empty": "Dışa aktarılacak oturum mesajı yok",
+  "session.export_dialog_title": "Skyfall oturum dökümünü kaydet",
+  "session.export_started": "Oturum dökümü hazırlanıyor…",
+  "session.export_heading": "Skyfall Oturum Dökümü",
+  "session.export_started_label": "Başlangıç",
+  "session.export_messages_label": "Mesaj sayısı",
+  "session.export_user": "Kullanıcı",
+  "session.export_saved": "Oturum dökümü kaydedildi: {{file}}",
+  "session.export_saved_button": "Kaydedildi",
+  "session.export_none": "Dışa aktarılacak oturum mesajı yok.",
+  "session.export_canceled": "Dışa aktarma iptal edildi.",
+  "session.export_failed": "Oturum dökümü dışa aktarılamadı.",
+  "session.export_failed_button": "Başarısız",
   "session.empty_title": "Nereden başlayalım?",
   "session.empty_lead":
     "Skyfall bu bilgisayarda çalışır; ekranını görür, senin adına tıklar ve yazar. Görevi yaz, her adım güvenlik kapısından geçsin.",
@@ -598,6 +613,49 @@ const TR: Dict = {
   "action.volume": "Sistem sesini ayarla",
   "action.say": "Sesli yanıt oluştur",
   "action.done": "Görevi bitir",
+
+  // Command library (prompt snippets)
+  "agent.snippets.title": "Komut Kitaplığı",
+  "agent.snippets.help":
+    "Sık kullandığınız istemleri kaydedin; komut paletinden (Ctrl+K) tek tıkla görev alanına yüklenir, otomatik çalışmaz. Yanıtlar yalnızca siz çalıştırınca üretilir; güvenlik, onay ve gizlilik kuralları değişmez.",
+  "agent.snippets.new": "Yeni komut",
+  "agent.snippets.empty":
+    "Henüz kayıtlı komut yok. Yeni bir komut ekleyerek sık kullandığınız istemleri komut paletine ekleyebilirsiniz.",
+  "agent.snippets.edit": "Düzenle",
+  "agent.snippets.delete": "Sil",
+  "agent.snippets.editor_new": "Yeni komut",
+  "agent.snippets.editor_edit": "Komutu düzenle",
+  "agent.snippets.title_label": "Başlık",
+  "agent.snippets.title_placeholder": "Örn. Ekranı özetle",
+  "agent.snippets.prompt_label": "İstem",
+  "agent.snippets.prompt_placeholder":
+    "Örn. Ekranımda ne olduğunu kısaca özetle ve en önemli noktaları çıkar.",
+  "agent.snippets.prompt_help":
+    "Komut paletinden seçildiğinde görev alanına yüklenir; otomatik çalışmaz.",
+  "agent.snippets.save": "Kaydet",
+  "agent.snippets.error_title_empty": "Komut başlığı boş olamaz.",
+  "agent.snippets.error_prompt_empty": "Komut istemi boş olamaz.",
+  "agent.snippets.error_too_long":
+    "Başlık en fazla 60, istem en fazla 4000 karakter olabilir.",
+  "agent.snippets.error_limit": "En fazla 40 komut kaydedebilirsiniz.",
+
+  // Palette quick commands and recent tasks
+  "palette.section.quick": "HIZLI KOMUTLAR",
+  "palette.section.snippets": "KOMUT KİTABI",
+  "palette.section.recent_tasks": "SON GÖREVLER",
+  "palette.quick.summarize.title": "Ekranı özetle",
+  "palette.quick.summarize.prompt":
+    "Ekranımda ne olduğunu kısaca özetle ve en önemli noktaları çıkar.",
+  "palette.quick.explain.title": "Ekranı açıkla",
+  "palette.quick.explain.prompt": "Şu an ekranımda görünen içeriği adım adım açıkla.",
+  "palette.quick.fix.title": "Hata mesajını çöz",
+  "palette.quick.fix.prompt":
+    "Ekrandaki hata mesajını oku, nedenini açıkla ve nasıl düzelteceğimi adım adım anlat.",
+  "palette.quick.translate.title": "Panoyu çevir",
+  "palette.quick.translate.prompt": "Panodaki metni oku ve İngilizceye çevir.",
+  "palette.quick.plan.title": "Adım planı çıkar",
+  "palette.quick.plan.prompt": "Şu görevi küçük ve doğrulanabilir adımlara böl: ",
+  "palette.recent_hint": "Görev alanına yükle; düzenleyip çalıştır",
 };
 
 const EN: Dict = {
@@ -676,6 +734,21 @@ const EN: Dict = {
   "approval.approve": "Approve and run",
 
   "session.voice_reply": "Voice reply",
+  "session.export_button": "Export",
+  "session.export_hint": "Save the session transcript as a Markdown file",
+  "session.export_empty": "No session messages to export",
+  "session.export_dialog_title": "Save Skyfall session transcript",
+  "session.export_started": "Preparing session transcript…",
+  "session.export_heading": "Skyfall Session Transcript",
+  "session.export_started_label": "Started",
+  "session.export_messages_label": "Messages",
+  "session.export_user": "User",
+  "session.export_saved": "Session transcript saved: {{file}}",
+  "session.export_saved_button": "Saved",
+  "session.export_none": "No session messages to export.",
+  "session.export_canceled": "Export canceled.",
+  "session.export_failed": "Session transcript could not be exported.",
+  "session.export_failed_button": "Failed",
   "session.empty_title": "Where should we start?",
   "session.empty_lead":
     "Skyfall runs locally on this PC; it sees your screen, clicks and types for you. Write a task and every step passes the local safety gate.",
@@ -1129,6 +1202,51 @@ const EN: Dict = {
   "action.volume": "Adjust system volume",
   "action.say": "Speak response",
   "action.done": "Finish task",
+
+  // Command library (prompt snippets)
+  "agent.snippets.title": "Command Library",
+  "agent.snippets.help":
+    "Save prompts you use often; they load into the task box from the command palette (Ctrl+K) with one click and never run on their own. Safety, approval and privacy rules are unchanged.",
+  "agent.snippets.new": "New command",
+  "agent.snippets.empty":
+    "No saved commands yet. Add a new command to put your frequently used prompts in the command palette.",
+  "agent.snippets.edit": "Edit",
+  "agent.snippets.delete": "Delete",
+  "agent.snippets.editor_new": "New command",
+  "agent.snippets.editor_edit": "Edit command",
+  "agent.snippets.title_label": "Title",
+  "agent.snippets.title_placeholder": "e.g. Summarize screen",
+  "agent.snippets.prompt_label": "Prompt",
+  "agent.snippets.prompt_placeholder":
+    "e.g. Briefly summarize what is on my screen and list the key points.",
+  "agent.snippets.prompt_help":
+    "Loads into the task box when picked from the command palette; it does not run automatically.",
+  "agent.snippets.save": "Save",
+  "agent.snippets.error_title_empty": "Command title cannot be empty.",
+  "agent.snippets.error_prompt_empty": "Command prompt cannot be empty.",
+  "agent.snippets.error_too_long":
+    "Title can be at most 60 and prompt at most 4000 characters.",
+  "agent.snippets.error_limit": "You can save at most 40 commands.",
+
+  // Palette quick commands and recent tasks
+  "palette.section.quick": "QUICK COMMANDS",
+  "palette.section.snippets": "COMMAND LIBRARY",
+  "palette.section.recent_tasks": "RECENT TASKS",
+  "palette.quick.summarize.title": "Summarize screen",
+  "palette.quick.summarize.prompt":
+    "Briefly summarize what is on my screen and list the key points.",
+  "palette.quick.explain.title": "Explain screen",
+  "palette.quick.explain.prompt":
+    "Explain what is currently shown on my screen, step by step.",
+  "palette.quick.fix.title": "Solve error message",
+  "palette.quick.fix.prompt":
+    "Read the error message on screen, explain the cause and tell me step by step how to fix it.",
+  "palette.quick.translate.title": "Translate clipboard",
+  "palette.quick.translate.prompt":
+    "Read the text on my clipboard and translate it into English.",
+  "palette.quick.plan.title": "Make step plan",
+  "palette.quick.plan.prompt": "Break this task into small, verifiable steps: ",
+  "palette.recent_hint": "Load into the task box to edit and run",
 };
 
 const DE: Dict = {
@@ -1359,6 +1477,62 @@ const DE: Dict = {
   "onboarding.next": "Weiter",
   "onboarding.finish": "Einrichtung abschließen",
   "onboarding.kicker": "ERSTEINRICHTUNG · {{step}}/{{total}}",
+  "session.export_button": "Exportieren",
+  "session.export_hint": "Sitzungsprotokoll als Markdown-Datei speichern",
+  "session.export_empty": "Keine Sitzungsnachrichten zum Exportieren",
+  "session.export_dialog_title": "Skyfall-Sitzungsprotokoll speichern",
+  "session.export_started": "Sitzungsprotokoll wird vorbereitet…",
+  "session.export_heading": "Skyfall-Sitzungsprotokoll",
+  "session.export_started_label": "Beginn",
+  "session.export_messages_label": "Nachrichten",
+  "session.export_user": "Benutzer",
+  "session.export_saved": "Sitzungsprotokoll gespeichert: {{file}}",
+  "session.export_saved_button": "Gespeichert",
+  "session.export_none": "Keine Sitzungsnachrichten zum Exportieren.",
+  "session.export_canceled": "Export abgebrochen.",
+  "session.export_failed": "Sitzungsprotokoll konnte nicht exportiert werden.",
+  "session.export_failed_button": "Fehlgeschlagen",
+  "agent.snippets.title": "Befehlsbibliothek",
+  "agent.snippets.help":
+    "Speichern Sie häufig genutzte Eingabeaufforderungen; sie werden über die Befehlspalette (Strg+K) mit einem Klick in das Aufgabenfeld geladen und nie automatisch ausgeführt. Sicherheits-, Freigabe- und Datenschutzregeln bleiben unverändert.",
+  "agent.snippets.new": "Neuer Befehl",
+  "agent.snippets.empty":
+    "Noch keine gespeicherten Befehle. Legen Sie einen neuen Befehl an, um häufig genutzte Eingabeaufforderungen in die Befehlspalette aufzunehmen.",
+  "agent.snippets.edit": "Bearbeiten",
+  "agent.snippets.delete": "Löschen",
+  "agent.snippets.editor_new": "Neuer Befehl",
+  "agent.snippets.editor_edit": "Befehl bearbeiten",
+  "agent.snippets.title_label": "Titel",
+  "agent.snippets.title_placeholder": "z. B. Bildschirm zusammenfassen",
+  "agent.snippets.prompt_label": "Eingabeaufforderung",
+  "agent.snippets.prompt_placeholder":
+    "z. B. Fasse kurz zusammen, was auf meinem Bildschirm zu sehen ist, und nenne die wichtigsten Punkte.",
+  "agent.snippets.prompt_help":
+    "Wird beim Auswählen aus der Befehlspalette in das Aufgabenfeld geladen; läuft nicht automatisch.",
+  "agent.snippets.save": "Speichern",
+  "agent.snippets.error_title_empty": "Der Befehlstitel darf nicht leer sein.",
+  "agent.snippets.error_prompt_empty": "Die Eingabeaufforderung darf nicht leer sein.",
+  "agent.snippets.error_too_long":
+    "Titel höchstens 60, Eingabeaufforderung höchstens 4000 Zeichen.",
+  "agent.snippets.error_limit": "Sie können höchstens 40 Befehle speichern.",
+  "palette.section.quick": "SCHNELLBEFEHLE",
+  "palette.section.snippets": "BEFEHLSBIBLIOTHEK",
+  "palette.section.recent_tasks": "LETZTE AUFGABEN",
+  "palette.quick.summarize.title": "Bildschirm zusammenfassen",
+  "palette.quick.summarize.prompt":
+    "Fasse kurz zusammen, was auf meinem Bildschirm zu sehen ist, und nenne die wichtigsten Punkte.",
+  "palette.quick.explain.title": "Bildschirm erklären",
+  "palette.quick.explain.prompt":
+    "Erkläre Schritt für Schritt, was gerade auf meinem Bildschirm zu sehen ist.",
+  "palette.quick.fix.title": "Fehlermeldung lösen",
+  "palette.quick.fix.prompt":
+    "Lies die Fehlermeldung auf dem Bildschirm, erkläre die Ursache und sage mir Schritt für Schritt, wie ich sie behebe.",
+  "palette.quick.translate.title": "Zwischenablage übersetzen",
+  "palette.quick.translate.prompt":
+    "Lies den Text in meiner Zwischenablage und übersetze ihn ins Englische.",
+  "palette.quick.plan.title": "Schrittplan erstellen",
+  "palette.quick.plan.prompt": "Teile diese Aufgabe in kleine, überprüfbare Schritte auf: ",
+  "palette.recent_hint": "Ins Aufgabenfeld laden, bearbeiten und ausführen",
   "tray.quit": "Beenden",
 };
 
@@ -1572,6 +1746,62 @@ const ES: Dict = {
   "onboarding.next": "Siguiente",
   "onboarding.finish": "Finalizar configuración",
   "onboarding.kicker": "CONFIGURACIÓN · {{step}}/{{total}}",
+  "session.export_button": "Exportar",
+  "session.export_hint": "Guardar la transcripción de la sesión como archivo Markdown",
+  "session.export_empty": "No hay mensajes de sesión para exportar",
+  "session.export_dialog_title": "Guardar transcripción de sesión de Skyfall",
+  "session.export_started": "Preparando la transcripción de la sesión…",
+  "session.export_heading": "Transcripción de sesión de Skyfall",
+  "session.export_started_label": "Inicio",
+  "session.export_messages_label": "Mensajes",
+  "session.export_user": "Usuario",
+  "session.export_saved": "Transcripción guardada: {{file}}",
+  "session.export_saved_button": "Guardado",
+  "session.export_none": "No hay mensajes de sesión para exportar.",
+  "session.export_canceled": "Exportación cancelada.",
+  "session.export_failed": "No se pudo exportar la transcripción de la sesión.",
+  "session.export_failed_button": "Error",
+  "agent.snippets.title": "Biblioteca de comandos",
+  "agent.snippets.help":
+    "Guarda las instrucciones que más usas; se cargan en el cuadro de tarea desde la paleta de comandos (Ctrl+K) con un clic y nunca se ejecutan solas. Las reglas de seguridad, aprobación y privacidad no cambian.",
+  "agent.snippets.new": "Nuevo comando",
+  "agent.snippets.empty":
+    "Aún no hay comandos guardados. Crea un comando nuevo para añadir tus instrucciones habituales a la paleta de comandos.",
+  "agent.snippets.edit": "Editar",
+  "agent.snippets.delete": "Eliminar",
+  "agent.snippets.editor_new": "Nuevo comando",
+  "agent.snippets.editor_edit": "Editar comando",
+  "agent.snippets.title_label": "Título",
+  "agent.snippets.title_placeholder": "p. ej. Resumir pantalla",
+  "agent.snippets.prompt_label": "Instrucción",
+  "agent.snippets.prompt_placeholder":
+    "p. ej. Resume brevemente lo que hay en mi pantalla y destaca los puntos clave.",
+  "agent.snippets.prompt_help":
+    "Se carga en el cuadro de tarea al elegirlo en la paleta de comandos; no se ejecuta automáticamente.",
+  "agent.snippets.save": "Guardar",
+  "agent.snippets.error_title_empty": "El título del comando no puede estar vacío.",
+  "agent.snippets.error_prompt_empty": "La instrucción del comando no puede estar vacía.",
+  "agent.snippets.error_too_long":
+    "El título admite como máximo 60 caracteres y la instrucción 4000.",
+  "agent.snippets.error_limit": "Puedes guardar como máximo 40 comandos.",
+  "palette.section.quick": "COMANDOS RÁPIDOS",
+  "palette.section.snippets": "BIBLIOTECA DE COMANDOS",
+  "palette.section.recent_tasks": "TAREAS RECIENTES",
+  "palette.quick.summarize.title": "Resumir pantalla",
+  "palette.quick.summarize.prompt":
+    "Resume brevemente lo que hay en mi pantalla y destaca los puntos clave.",
+  "palette.quick.explain.title": "Explicar pantalla",
+  "palette.quick.explain.prompt":
+    "Explica paso a paso lo que se ve ahora mismo en mi pantalla.",
+  "palette.quick.fix.title": "Resolver mensaje de error",
+  "palette.quick.fix.prompt":
+    "Lee el mensaje de error de la pantalla, explica la causa y dime paso a paso cómo solucionarlo.",
+  "palette.quick.translate.title": "Traducir portapapeles",
+  "palette.quick.translate.prompt":
+    "Lee el texto de mi portapapeles y tradúcelo al inglés.",
+  "palette.quick.plan.title": "Crear plan de pasos",
+  "palette.quick.plan.prompt": "Divide esta tarea en pasos pequeños y verificables: ",
+  "palette.recent_hint": "Cargar en el cuadro de tarea para editar y ejecutar",
   "tray.quit": "Salir",
 };
 
@@ -1785,6 +2015,62 @@ const FR: Dict = {
   "onboarding.next": "Suivant",
   "onboarding.finish": "Terminer la configuration",
   "onboarding.kicker": "CONFIGURATION · {{step}}/{{total}}",
+  "session.export_button": "Exporter",
+  "session.export_hint": "Enregistrer la transcription de la session dans un fichier Markdown",
+  "session.export_empty": "Aucun message de session à exporter",
+  "session.export_dialog_title": "Enregistrer la transcription de session Skyfall",
+  "session.export_started": "Préparation de la transcription…",
+  "session.export_heading": "Transcription de session Skyfall",
+  "session.export_started_label": "Début",
+  "session.export_messages_label": "Messages",
+  "session.export_user": "Utilisateur",
+  "session.export_saved": "Transcription enregistrée : {{file}}",
+  "session.export_saved_button": "Enregistré",
+  "session.export_none": "Aucun message de session à exporter.",
+  "session.export_canceled": "Export annulé.",
+  "session.export_failed": "Impossible d’exporter la transcription de la session.",
+  "session.export_failed_button": "Échec",
+  "agent.snippets.title": "Bibliothèque de commandes",
+  "agent.snippets.help":
+    "Enregistrez les instructions que vous utilisez souvent ; elles se chargent dans la zone de tâche depuis la palette de commandes (Ctrl+K) en un clic et ne s’exécutent jamais seules. Les règles de sécurité, d’approbation et de confidentialité restent inchangées.",
+  "agent.snippets.new": "Nouvelle commande",
+  "agent.snippets.empty":
+    "Aucune commande enregistrée. Créez une commande pour retrouver vos instructions fréquentes dans la palette de commandes.",
+  "agent.snippets.edit": "Modifier",
+  "agent.snippets.delete": "Supprimer",
+  "agent.snippets.editor_new": "Nouvelle commande",
+  "agent.snippets.editor_edit": "Modifier la commande",
+  "agent.snippets.title_label": "Titre",
+  "agent.snippets.title_placeholder": "ex. Résumer l’écran",
+  "agent.snippets.prompt_label": "Instruction",
+  "agent.snippets.prompt_placeholder":
+    "ex. Résume brièvement ce qui est affiché à l’écran et donne les points clés.",
+  "agent.snippets.prompt_help":
+    "Se charge dans la zone de tâche depuis la palette de commandes ; ne s’exécute pas automatiquement.",
+  "agent.snippets.save": "Enregistrer",
+  "agent.snippets.error_title_empty": "Le titre de la commande ne peut pas être vide.",
+  "agent.snippets.error_prompt_empty": "L’instruction de la commande ne peut pas être vide.",
+  "agent.snippets.error_too_long":
+    "Le titre comporte au plus 60 caractères et l’instruction au plus 4000.",
+  "agent.snippets.error_limit": "Vous pouvez enregistrer au plus 40 commandes.",
+  "palette.section.quick": "COMMANDES RAPIDES",
+  "palette.section.snippets": "BIBLIOTHÈQUE DE COMMANDES",
+  "palette.section.recent_tasks": "TÂCHES RÉCENTES",
+  "palette.quick.summarize.title": "Résumer l’écran",
+  "palette.quick.summarize.prompt":
+    "Résume brièvement ce qui est affiché à l’écran et donne les points clés.",
+  "palette.quick.explain.title": "Expliquer l’écran",
+  "palette.quick.explain.prompt":
+    "Explique étape par étape ce qui est actuellement affiché à l’écran.",
+  "palette.quick.fix.title": "Résoudre un message d’erreur",
+  "palette.quick.fix.prompt":
+    "Lis le message d’erreur à l’écran, explique la cause et dis-moi étape par étape comment le corriger.",
+  "palette.quick.translate.title": "Traduire le presse-papiers",
+  "palette.quick.translate.prompt":
+    "Lis le texte de mon presse-papiers et traduis-le en anglais.",
+  "palette.quick.plan.title": "Créer un plan d’étapes",
+  "palette.quick.plan.prompt": "Décompose cette tâche en petites étapes vérifiables : ",
+  "palette.recent_hint": "Charger dans la zone de tâche pour modifier et exécuter",
   "tray.quit": "Quitter",
 };
 
@@ -1998,6 +2284,63 @@ const RU: Dict = {
   "onboarding.next": "Далее",
   "onboarding.finish": "Завершить настройку",
   "onboarding.kicker": "НАСТРОЙКА · {{step}}/{{total}}",
+  "session.export_button": "Экспорт",
+  "session.export_hint": "Сохранить стенограмму сессии в файл Markdown",
+  "session.export_empty": "Нет сообщений сессии для экспорта",
+  "session.export_dialog_title": "Сохранить стенограмму сессии Skyfall",
+  "session.export_started": "Подготовка стенограммы сессии…",
+  "session.export_heading": "Стенограмма сессии Skyfall",
+  "session.export_started_label": "Начало",
+  "session.export_messages_label": "Сообщений",
+  "session.export_user": "Пользователь",
+  "session.export_saved": "Стенограмма сохранена: {{file}}",
+  "session.export_saved_button": "Сохранено",
+  "session.export_none": "Нет сообщений сессии для экспорта.",
+  "session.export_canceled": "Экспорт отменён.",
+  "session.export_failed": "Не удалось экспортировать стенограмму сессии.",
+  "session.export_failed_button": "Ошибка",
+  "agent.snippets.title": "Библиотека команд",
+  "agent.snippets.help":
+    "Сохраняйте часто используемые запросы; они загружаются в поле задачи из палитры команд (Ctrl+K) одним щелчком и никогда не запускаются сами. Правила безопасности, подтверждения и приватности остаются прежними.",
+  "agent.snippets.new": "Новая команда",
+  "agent.snippets.empty":
+    "Сохранённых команд пока нет. Создайте новую команду, чтобы часто используемые запросы появились в палитре команд.",
+  "agent.snippets.edit": "Изменить",
+  "agent.snippets.delete": "Удалить",
+  "agent.snippets.editor_new": "Новая команда",
+  "agent.snippets.editor_edit": "Изменить команду",
+  "agent.snippets.title_label": "Название",
+  "agent.snippets.title_placeholder": "например, Кратко опиши экран",
+  "agent.snippets.prompt_label": "Запрос",
+  "agent.snippets.prompt_placeholder":
+    "например, Кратко опиши, что на экране, и выдели главное.",
+  "agent.snippets.prompt_help":
+    "Загружается в поле задачи при выборе в палитре команд; автоматически не запускается.",
+  "agent.snippets.save": "Сохранить",
+  "agent.snippets.error_title_empty": "Название команды не может быть пустым.",
+  "agent.snippets.error_prompt_empty": "Запрос команды не может быть пустым.",
+  "agent.snippets.error_too_long":
+    "Название — не более 60 символов, запрос — не более 4000.",
+  "agent.snippets.error_limit": "Можно сохранить не более 40 команд.",
+  "palette.section.quick": "БЫСТРЫЕ КОМАНДЫ",
+  "palette.section.snippets": "БИБЛИОТЕКА КОМАНД",
+  "palette.section.recent_tasks": "ПОСЛЕДНИЕ ЗАДАЧИ",
+  "palette.quick.summarize.title": "Кратко опиши экран",
+  "palette.quick.summarize.prompt":
+    "Кратко опиши, что на моём экране, и выдели главное.",
+  "palette.quick.explain.title": "Объясни экран",
+  "palette.quick.explain.prompt":
+    "Пошагово объясни, что сейчас показано на моём экране.",
+  "palette.quick.fix.title": "Разбери сообщение об ошибке",
+  "palette.quick.fix.prompt":
+    "Прочитай сообщение об ошибке на экране, объясни причину и пошагово расскажи, как её исправить.",
+  "palette.quick.translate.title": "Переведи буфер обмена",
+  "palette.quick.translate.prompt":
+    "Прочитай текст в моём буфере обмена и переведи его на английский.",
+  "palette.quick.plan.title": "Составь план шагов",
+  "palette.quick.plan.prompt":
+    "Разбей эту задачу на небольшие проверяемые шаги: ",
+  "palette.recent_hint": "Загрузить в поле задачи для правки и запуска",
   "tray.quit": "Выход",
 };
 

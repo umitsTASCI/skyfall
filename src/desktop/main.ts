@@ -52,6 +52,7 @@ import type {
   ConfigUpdateResult,
   HostChannel,
   HostState,
+  SessionExportResult,
   UpdateActionResult,
   UpdateState,
 } from "./bridge.ts";
@@ -141,7 +142,16 @@ const MIME: Record<string, string> = {
 // folder. Expose only exact URLs so the renderer root never widens.
 const SHARED_RENDERER_MODULES = new Map<string, string>([
   ["/native/calibration.js", resolve(HERE, "..", "native", "calibration.js")],
+  ["/agents/snippets.js", resolve(HERE, "..", "agents", "snippets.js")],
 ]);
+
+const MAX_SESSION_EXPORT_BYTES = 2_000_000;
+
+function sessionExportFileName(now = new Date()): string {
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `skyfall-session-${stamp}.md`;
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -1437,6 +1447,36 @@ function registerIpc(): void {
       return {
         ok: false,
         errors: [error instanceof Error ? error.message : "Config could not be exported."],
+      };
+    }
+  });
+  ipcMain.handle("skyfall:export-session-file", async (event, text: unknown): Promise<SessionExportResult> => {
+    assertSender(event);
+    if (!host || !mainWindow) return { ok: false, errors: ["Host not ready."] };
+    if (typeof text !== "string" || !text.trim()) {
+      return { ok: false, errors: ["No session messages to export."] };
+    }
+    if (Buffer.byteLength(text, "utf8") > MAX_SESSION_EXPORT_BYTES) {
+      return { ok: false, errors: ["Session transcript is too large to export."] };
+    }
+    try {
+      const lang = normalizeLanguage(host.getState().config.general.language);
+      const picked = await dialog.showSaveDialog(mainWindow, {
+        title: t(lang, "session.export_dialog_title"),
+        defaultPath: sessionExportFileName(),
+        filters: [
+          { name: "Markdown", extensions: ["md"] },
+          { name: "Text", extensions: ["txt"] },
+        ],
+        properties: ["createDirectory", "showOverwriteConfirmation"],
+      });
+      if (picked.canceled || !picked.filePath) return { ok: false, canceled: true };
+      await writeFile(picked.filePath, text.endsWith("\n") ? text : `${text}\n`, "utf8");
+      return { ok: true, fileName: basename(picked.filePath) };
+    } catch (error) {
+      return {
+        ok: false,
+        errors: [error instanceof Error ? error.message : "Session transcript could not be exported."],
       };
     }
   });

@@ -38,6 +38,12 @@ import {
   type CustomThemeLike,
   type ThemeGalleryEntry,
 } from "./theme.ts";
+import {
+  nextSnippetId,
+  sanitizeSnippetPrompt,
+  sanitizeSnippetTitle,
+  type AgentSnippet,
+} from "../../agents/snippets.ts";
 
 type HostState = import("../bridge.ts").HostState;
 type AgentEventView = import("../bridge.ts").AgentEventView;
@@ -120,6 +126,7 @@ const sessionTimeline = byId<HTMLDivElement>("session-timeline");
 const memoryStrip = byId<HTMLDivElement>("memory-strip");
 const memoryButton = byId<HTMLButtonElement>("memory-button");
 const newSessionButton = byId<HTMLButtonElement>("new-session-button");
+const sessionExportButton = byId<HTMLButtonElement>("session-export-button");
 const voiceReplyToggle = byId<HTMLButtonElement>("voice-reply-toggle");
 const detailsToggle = byId<HTMLButtonElement>("details-toggle");
 const railProviderBadge = byId<HTMLSpanElement>("rail-provider-badge");
@@ -331,9 +338,13 @@ let settingsSearch = "";
 let settingsBuildAllLevels = false;
 let configTransferNotice: { text: string; tone: "ok" | "error" } | null = null;
 let lastCommand = "";
+let recentTasks: string[] = [];
 let paletteActions: PaletteAction[] = [];
 let paletteItems: PaletteItem[] = [];
 let paletteSelectedIndex = 0;
+let sessionExportBusy = false;
+let sessionExportFlash: string | null = null;
+let sessionExportFlashTimer: number | null = null;
 let liveCaption = "";
 let voiceNotice: { text: string; tone: "ok" | "error" } | null = null;
 let whisperInstallBusy = false;
@@ -502,6 +513,102 @@ function sessionTimeLabel(ts: number): string {
   return new Date(ts).toLocaleTimeString(uiLocale(activeLang()), { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
+function transcriptTimeLabel(ts: number): string {
+  const date = new Date(ts);
+  const locale = uiLocale(activeLang());
+  const day = date.toLocaleDateString(locale, { year: "numeric", month: "2-digit", day: "2-digit" });
+  const time = date.toLocaleTimeString(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  return `${day} ${time}`;
+}
+
+function buildSessionTranscript(): string | null {
+  const entries = state?.memory.session.entries ?? [];
+  if (!state || entries.length === 0) return null;
+  const lang = activeLang();
+  const session = state.memory.session;
+  const first = entries[0];
+  if (!first) return null;
+  const started = transcriptTimeLabel(session.startedAt || first.at);
+  const lines = [
+    `# ${t(lang, "session.export_heading")}`,
+    "",
+    `- ${t(lang, "session.export_started_label")}: ${started}`,
+    `- ${t(lang, "session.export_messages_label")}: ${entries.length}`,
+    "",
+  ];
+  for (const entry of entries) {
+    const role = entry.role === "user" ? t(lang, "session.export_user") : "Skyfall";
+    lines.push(`## ${role} — ${transcriptTimeLabel(entry.at)}`, "", entry.text, "");
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function flashSessionExportButton(text: string): void {
+  sessionExportFlash = text;
+  if (sessionExportFlashTimer !== null) window.clearTimeout(sessionExportFlashTimer);
+  renderSession();
+  sessionExportFlashTimer = window.setTimeout(() => {
+    sessionExportFlashTimer = null;
+    sessionExportFlash = null;
+    renderSession();
+  }, 2600);
+}
+
+async function exportSessionThroughDialog(): Promise<void> {
+  if (!state || sessionExportBusy) return;
+  const lang = activeLang();
+  const entries = state.memory.session.entries;
+  if (entries.length === 0) {
+    appendActivity("warn", t(lang, "session.export_none"));
+    return;
+  }
+  const payload = buildSessionTranscript();
+  if (!payload) return;
+  sessionExportBusy = true;
+  sessionExportFlash = null;
+  if (sessionExportFlashTimer !== null) {
+    window.clearTimeout(sessionExportFlashTimer);
+    sessionExportFlashTimer = null;
+  }
+  renderSession();
+  appendActivity(
+    "info",
+    t(lang, "session.export_started"),
+    `${t(lang, "session.export_messages_label")}: ${entries.length}`,
+  );
+  let flash: string | null = null;
+  try {
+    const result = await skyfall.exportSessionFile(payload);
+    if (result.ok) {
+      const message = t(lang, "session.export_saved", { file: result.fileName });
+      flash = t(lang, "session.export_saved_button");
+      appendActivity("success", message);
+      setSaveStatus(message, "ok");
+    } else if (result.canceled) {
+      appendActivity("info", t(lang, "session.export_canceled"));
+    } else {
+      const message = result.errors?.[0] ?? t(lang, "session.export_failed");
+      flash = t(lang, "session.export_failed_button");
+      appendActivity("warn", t(lang, "session.export_failed"), message);
+      setSaveStatus(message, "error");
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : t(lang, "session.export_failed");
+    flash = t(lang, "session.export_failed_button");
+    appendActivity("warn", t(lang, "session.export_failed"), message);
+    setSaveStatus(message, "error");
+  } finally {
+    sessionExportBusy = false;
+    if (flash) flashSessionExportButton(flash);
+    else renderSession();
+  }
+}
+
 function renderSession(): void {
   if (!state) return;
   const mem = state.memory;
@@ -524,6 +631,14 @@ function renderSession(): void {
     ? lx("Hafıza kapalı (Ayarlar → Ajan Davranışı)")
     : lx("Yeni oturum başlat; önceki sohbet bağlamdan çıkar");
   if (newSessionButton.title !== newSessionTitle) newSessionButton.title = newSessionTitle;
+
+  const lang = activeLang();
+  sessionExportButton.disabled = entries.length === 0 || sessionExportBusy;
+  const exportTitle = entries.length === 0 ? t(lang, "session.export_empty") : t(lang, "session.export_hint");
+  if (sessionExportButton.title !== exportTitle) sessionExportButton.title = exportTitle;
+  const exportLabel = sessionExportFlash ?? t(lang, "session.export_button");
+  if (sessionExportButton.textContent !== exportLabel) sessionExportButton.textContent = exportLabel;
+  sessionExportButton.classList.toggle("is-on", sessionExportFlash !== null);
 
   const signature = `${mem.enabled ? "1" : "0"}|${session.id}|${entries
     .map((entry) => `${entry.role}:${entry.at}:${entry.text}`)
@@ -1690,6 +1805,16 @@ function handleVoiceCaptureCommand(command: VoiceCaptureCommand): void {
   }
 }
 
+function rememberRecentTask(task: string): void {
+  const clean = task.trim();
+  if (!clean) return;
+  const lowered = clean.toLocaleLowerCase("tr");
+  recentTasks = [
+    clean,
+    ...recentTasks.filter((entry) => entry.toLocaleLowerCase("tr") !== lowered),
+  ].slice(0, 8);
+}
+
 async function runTask(): Promise<void> {
   if (!state) return;
   if (busy) {
@@ -1706,6 +1831,7 @@ async function runTask(): Promise<void> {
   lastCommand = task;
   const result = await skyfall.run(task);
   if (result.accepted) {
+    rememberRecentTask(task);
     taskInput.value = "";
     busy = true;
     renderComposer();
@@ -6762,6 +6888,160 @@ function appendAgentPresets(panel: HTMLElement): void {
   panel.append(group);
 }
 
+const AGENT_SNIPPET_UI_LIMIT = 40;
+const AGENT_SNIPPET_TITLE_LIMIT = 60;
+const AGENT_SNIPPET_PROMPT_LIMIT = 4000;
+
+function appendAgentSnippets(panel: HTMLElement): void {
+  if (!state) return;
+  const lang = activeLang();
+  const snippets = state.config.agent.snippets;
+  const group = h("section", "settings-group preset-group");
+  const title = t(lang, "agent.snippets.title");
+  group.dataset.groupTitle = title;
+  group.append(h("div", "settings-group-title", title));
+  group.append(h("p", "field-help", t(lang, "agent.snippets.help")));
+
+  const commitSnippets = (nextSnippets: AgentSnippet[]): void => {
+    void savePatch({ agent: { snippets: nextSnippets } });
+  };
+
+  const toolbar = h("div", "preset-toolbar");
+  toolbar.append(h("span", "preset-count", `${snippets.length} / ${AGENT_SNIPPET_UI_LIMIT}`));
+  const newButton = h("button", "btn btn-ghost btn-sm", t(lang, "agent.snippets.new"));
+  newButton.type = "button";
+  newButton.disabled = snippets.length >= AGENT_SNIPPET_UI_LIMIT;
+  toolbar.append(newButton);
+  group.append(toolbar);
+
+  const list = h("div", "preset-list");
+  if (snippets.length === 0) {
+    list.append(h("p", "preset-empty", t(lang, "agent.snippets.empty")));
+  }
+  for (const snippet of snippets) {
+    const card = h("article", "preset-card");
+    const head = h("div", "preset-card-head");
+    const titleRow = h("div", "preset-card-title-row");
+    titleRow.append(h("div", "preset-card-title", snippet.title));
+    const actions = h("div", "preset-card-actions");
+    const editButton = h("button", "btn btn-ghost btn-sm", t(lang, "agent.snippets.edit"));
+    editButton.type = "button";
+    const deleteButton = h("button", "btn btn-ghost btn-sm preset-danger", t(lang, "agent.snippets.delete"));
+    deleteButton.type = "button";
+    deleteButton.addEventListener("click", () => {
+      commitSnippets(
+        snippets
+          .filter((entry) => entry.id !== snippet.id)
+          .map((entry) => ({ id: entry.id, title: entry.title, prompt: entry.prompt })),
+      );
+    });
+    actions.append(editButton, deleteButton);
+    head.append(titleRow, actions);
+    card.append(head, h("p", "preset-card-text", snippet.prompt));
+    list.append(card);
+    editButton.addEventListener("click", () => openEditor(snippet));
+  }
+  group.append(list);
+
+  const closeEditor = (): void => {
+    const existing = group.querySelector(".preset-editor");
+    if (existing) existing.remove();
+  };
+
+  const openEditor = (snippet: AgentSnippet | null): void => {
+    closeEditor();
+    const editing = snippet !== null;
+    const editor = h("div", "preset-editor");
+    const editorHead = h("div", "preset-editor-head");
+    editorHead.append(
+      h("div", "preset-editor-title", editing ? t(lang, "agent.snippets.editor_edit") : t(lang, "agent.snippets.editor_new")),
+    );
+    editor.append(editorHead);
+
+    const titleLabel = h("label", "preset-field");
+    titleLabel.append(h("span", "preset-field-label", t(lang, "agent.snippets.title_label")));
+    const titleInput = h("input", "inp inp-text preset-input");
+    titleInput.type = "text";
+    titleInput.maxLength = AGENT_SNIPPET_TITLE_LIMIT;
+    titleInput.value = snippet ? snippet.title : "";
+    titleInput.autocomplete = "off";
+    titleInput.spellcheck = false;
+    titleInput.placeholder = t(lang, "agent.snippets.title_placeholder");
+    titleLabel.append(titleInput);
+    editor.append(titleLabel);
+
+    const promptLabel = h("label", "preset-field");
+    promptLabel.append(h("span", "preset-field-label", t(lang, "agent.snippets.prompt_label")));
+    const promptInput = h("textarea", "inp preset-textarea");
+    promptInput.rows = 6;
+    promptInput.maxLength = AGENT_SNIPPET_PROMPT_LIMIT;
+    promptInput.value = snippet ? snippet.prompt : "";
+    promptInput.spellcheck = false;
+    promptInput.placeholder = t(lang, "agent.snippets.prompt_placeholder");
+    promptLabel.append(promptInput);
+    editor.append(promptLabel);
+
+    const metaRow = h("div", "preset-editor-meta");
+    const counter = h("span", "preset-counter", `${promptInput.value.length} / ${AGENT_SNIPPET_PROMPT_LIMIT}`);
+    promptInput.addEventListener("input", () => {
+      counter.textContent = `${promptInput.value.length} / ${AGENT_SNIPPET_PROMPT_LIMIT}`;
+    });
+    metaRow.append(h("span", "field-help", t(lang, "agent.snippets.prompt_help")), counter);
+    editor.append(metaRow);
+
+    const editorActions = h("div", "preset-editor-actions");
+    const cancelButton = h("button", "btn btn-ghost btn-sm", t(lang, "confirm.cancel"));
+    cancelButton.type = "button";
+    cancelButton.addEventListener("click", closeEditor);
+    const saveButton = h("button", "btn btn-primary btn-sm", t(lang, "agent.snippets.save"));
+    saveButton.type = "button";
+    saveButton.addEventListener("click", () => {
+      const rawTitle = titleInput.value;
+      const rawPrompt = promptInput.value;
+      const nextTitle = sanitizeSnippetTitle(rawTitle);
+      const nextPrompt = sanitizeSnippetPrompt(rawPrompt);
+      if (!nextTitle) {
+        setSaveStatus(t(lang, "agent.snippets.error_title_empty"), "error");
+        titleInput.focus();
+        return;
+      }
+      if (!nextPrompt) {
+        setSaveStatus(t(lang, "agent.snippets.error_prompt_empty"), "error");
+        promptInput.focus();
+        return;
+      }
+      if (rawTitle.trim().length > AGENT_SNIPPET_TITLE_LIMIT || rawPrompt.trim().length > AGENT_SNIPPET_PROMPT_LIMIT) {
+        setSaveStatus(t(lang, "agent.snippets.error_too_long"), "error");
+        return;
+      }
+      const baseList = snippets.map((entry) => ({ id: entry.id, title: entry.title, prompt: entry.prompt }));
+      let nextSnippets: AgentSnippet[];
+      if (editing) {
+        nextSnippets = baseList.map((entry) =>
+          entry.id === snippet.id ? { id: entry.id, title: nextTitle, prompt: nextPrompt } : entry,
+        );
+      } else {
+        if (baseList.length >= AGENT_SNIPPET_UI_LIMIT) {
+          setSaveStatus(t(lang, "agent.snippets.error_limit"), "error");
+          return;
+        }
+        nextSnippets = [...baseList, { id: nextSnippetId(baseList), title: nextTitle, prompt: nextPrompt }];
+      }
+      // Leave the editor before the config round-trip so the panel re-renders
+      // with the saved command instead of being skipped as "still editing".
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      commitSnippets(nextSnippets);
+    });
+    editorActions.append(saveButton, cancelButton);
+    editor.append(editorActions);
+    group.append(editor);
+    titleInput.focus();
+  };
+
+  newButton.addEventListener("click", () => openEditor(null));
+  panel.append(group);
+}
+
 function buildAgentTab(panel: HTMLElement): void {
   if (!state) return;
   addIntro(panel, lx("Planlayıcı hızı, tur ve adım limitleri. Mod üstteki mod şeridinden onaylı olarak değiştirilir."));
@@ -6794,6 +7074,7 @@ function buildAgentTab(panel: HTMLElement): void {
   modeGroup.append(modeRow);
   panel.append(modeGroup);
   appendAgentPresets(panel);
+  appendAgentSnippets(panel);
   addGroup(panel, lx("OTURUM"), [
     fNumber(lx("Planlayıcı sıklığı"), "agent.plannerHz", {
       level: "advanced",
@@ -8217,6 +8498,8 @@ interface PaletteItem {
   section?: string;
   side?: string;
   sideTone?: "mint" | "amber" | "danger" | "info" | "muted";
+  /** Extra text used only by palette filtering (for example a full prompt). */
+  search?: string;
   run?: () => void;
 }
 
@@ -8329,6 +8612,21 @@ function runPaletteCommand(text: string): void {
   taskInput.value = text;
   closePalette();
   void runTask();
+}
+
+// Loads a prompt/command into the composer for review and editing; it never
+// starts a run on its own.
+function insertPalettePrompt(text: string): void {
+  if (busy) return;
+  taskInput.value = text;
+  lastCommand = text;
+  showComposerError(null);
+  closePalette();
+  if (!taskInput.disabled) {
+    taskInput.focus();
+    const end = text.length;
+    taskInput.setSelectionRange(end, end);
+  }
 }
 
 function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
@@ -8461,6 +8759,45 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
       })
     : [];
 
+  const lang = activeLang();
+  const quickSpecs: Array<{ key: string; icon: PaletteIconName }> = [
+    { key: "summarize", icon: "eye" },
+    { key: "explain", icon: "say" },
+    { key: "fix", icon: "terminal" },
+    { key: "translate", icon: "clipboard" },
+    { key: "plan", icon: "check" },
+  ];
+  const quickItems: PaletteItem[] = quickSpecs.map(({ key, icon }) => {
+    const title = t(lang, `palette.quick.${key}.title`);
+    const prompt = t(lang, `palette.quick.${key}.prompt`);
+    return {
+      icon,
+      title,
+      subtitle: truncate(prompt.replace(/\s+/g, " ").trim(), 110),
+      section: t(lang, "palette.section.quick"),
+      search: prompt,
+      ...(busy ? {} : { run: () => insertPalettePrompt(prompt) }),
+    };
+  });
+
+  const snippetItems: PaletteItem[] = (state?.config.agent.snippets ?? []).map((snippet) => ({
+    icon: "spark",
+    title: snippet.title,
+    subtitle: truncate(snippet.prompt.replace(/\s+/g, " ").trim(), 110),
+    section: t(lang, "palette.section.snippets"),
+    search: snippet.prompt,
+    ...(busy ? {} : { run: () => insertPalettePrompt(snippet.prompt) }),
+  }));
+
+  const recentTaskItems: PaletteItem[] = recentTasks.map((task) => ({
+    icon: "run",
+    title: truncate(task.replace(/\s+/g, " ").trim(), 72),
+    subtitle: t(lang, "palette.recent_hint"),
+    section: t(lang, "palette.section.recent_tasks"),
+    search: task,
+    ...(busy ? {} : { run: () => insertPalettePrompt(task) }),
+  }));
+
   const recent: PaletteItem[] = paletteActions.map((action) => ({
     icon: action.icon,
     title: action.title,
@@ -8472,8 +8809,16 @@ function paletteBuildItems(): { items: PaletteItem[]; filtering: boolean } {
   if (busy && runItem) items.push(runItem);
   else if (!filtering && runItem) items.push(runItem);
 
-  for (const item of [...actions, ...modeItems, ...reasoningItems, ...recent]) {
-    if (matches(item.title, item.subtitle)) items.push(item);
+  for (const item of [
+    ...quickItems,
+    ...snippetItems,
+    ...actions,
+    ...modeItems,
+    ...reasoningItems,
+    ...recentTaskItems,
+    ...recent,
+  ]) {
+    if (matches(item.title, `${item.subtitle} ${item.search ?? ""}`)) items.push(item);
   }
 
   if (!busy && filtering && runItem) items.push(runItem);
@@ -8828,6 +9173,9 @@ function wireEvents(): void {
         renderMemoryStrip(true);
       }
     });
+  });
+  sessionExportButton.addEventListener("click", () => {
+    void exportSessionThroughDialog();
   });
   voiceReplyToggle.addEventListener("click", () => {
     if (!state || state.config.voice.tts === "off") return;
