@@ -1,5 +1,6 @@
 import {
   AGENT_MODES,
+  CLIENT_IDENTITY_CHOICES,
   ConfigError,
   REASONING_EFFORTS,
   createDefaultConfig,
@@ -532,6 +533,8 @@ function defaultProviderFactory(
     if (useAnthropic) {
       return new AnthropicProvider({
         id,
+        preset: profile.preset,
+        ...(profile.clientIdentity === undefined ? {} : { clientIdentity: profile.clientIdentity }),
         baseUrl: profile.baseUrl,
         model: profile.model,
         ...(apiKey === undefined ? {} : { apiKey }),
@@ -545,6 +548,8 @@ function defaultProviderFactory(
     }
     return new OpenAICompatibleProvider({
       id,
+      preset: profile.preset,
+      ...(profile.clientIdentity === undefined ? {} : { clientIdentity: profile.clientIdentity }),
       baseUrl: profile.baseUrl,
       model: profile.model,
       ...(apiKey === undefined ? {} : { apiKey }),
@@ -1315,10 +1320,16 @@ export class AgentHost {
       REASONING_EFFORTS.includes(raw.reasoningEffort as ReasoningEffort)
         ? (raw.reasoningEffort as ReasoningEffort)
         : "auto";
+    const clientIdentity =
+      typeof raw.clientIdentity === "string" &&
+      (CLIENT_IDENTITY_CHOICES as readonly string[]).includes(raw.clientIdentity)
+        ? (raw.clientIdentity as ProviderProfile["clientIdentity"])
+        : undefined;
     const profile: ProviderProfile = {
       preset: "custom",
       transport,
       ...(apiFormat === undefined ? {} : { apiFormat }),
+      ...(clientIdentity === undefined ? {} : { clientIdentity }),
       baseUrl,
       model,
       local,

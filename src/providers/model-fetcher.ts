@@ -6,6 +6,11 @@ import {
   isAzureOpenAIUrl,
 } from "./http.ts";
 import { anthropicModelsUrl } from "./anthropic.ts";
+import {
+  mergeIdentityHeaders,
+  resolveClientIdentity,
+  type ClientIdentitySession,
+} from "./client-identity.ts";
 
 export interface FetchedModel {
   id: string;
@@ -145,20 +150,44 @@ function isAnthropicEndpoint(providerId: string, profile: ProviderProfile): bool
   });
 }
 
-function modelHeadersFor(baseUrl: string, apiKey: string | undefined): Record<string, string> {
-  const headers: Record<string, string> = {};
-  if (apiKey) {
-    headers.authorization = `Bearer ${apiKey}`;
-    if (isAzureOpenAIUrl(baseUrl)) headers["api-key"] = apiKey;
-  }
+function identityForProfile(
+  providerId: string,
+  profile: ProviderProfile,
+  model: string,
+): ClientIdentitySession | null {
+  return resolveClientIdentity({
+    providerId,
+    preset: profile.preset,
+    baseUrl: profile.baseUrl,
+    apiFormat: profile.apiFormat,
+    model,
+    override: profile.clientIdentity,
+  });
+}
+
+function modelHeadersFor(
+  providerId: string,
+  profile: ProviderProfile,
+  apiKey: string | undefined,
+): Record<string, string> {
+  const baseUrl = profile.baseUrl;
+  const identity = identityForProfile(providerId, profile, profile.model);
+  const headers: Record<string, string> = {
+    ...(identity ? identity.headers({ model: profile.model }) : {}),
+  };
   try {
     const host = new URL(baseUrl).hostname.toLowerCase();
     if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) {
-      headers["HTTP-Referer"] = "https://github.com/skyfall";
-      headers["X-Title"] = "Skyfall";
+      if (!("HTTP-Referer" in headers)) headers["HTTP-Referer"] = "https://github.com/skyfall";
+      if (!("X-Title" in headers)) headers["X-Title"] = "Skyfall";
     }
   } catch {
     // Invalid URLs surface from fetch.
+  }
+  const effectiveKey = identity ? identity.resolveApiKey(apiKey, profile.model) : apiKey;
+  if (effectiveKey) {
+    headers.authorization = `Bearer ${effectiveKey}`;
+    if (isAzureOpenAIUrl(baseUrl)) headers["api-key"] = effectiveKey;
   }
   return headers;
 }
@@ -244,7 +273,11 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
         return { ok: false, models: [], error: "Google modellerini çekmek için API anahtarı gerekli." };
       }
       const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${encodeURIComponent(apiKey)}`;
-      const res = await fetchJsonWithTimeout(fetchImpl, url, {}, timeoutMs, apiKey);
+      const googleIdentity = identityForProfile(providerId, profile, profile.model);
+      const googleHeaders: Record<string, string> = {
+        ...(googleIdentity ? googleIdentity.headers({ model: profile.model }) : {}),
+      };
+      const res = await fetchJsonWithTimeout(fetchImpl, url, googleHeaders, timeoutMs, apiKey);
       if (!res.ok) {
         return {
           ok: false,
@@ -291,10 +324,17 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
       if (!apiKey) {
         return { ok: false, models: [], error: "Anthropic modellerini çekmek için API anahtarı gerekli." };
       }
+      const anthropicIdentity = identityForProfile(providerId, profile, profile.model);
+      const anthropicHeaders: Record<string, string> = {
+        ...mergeIdentityHeaders(
+          anthropicIdentity ? anthropicIdentity.headers({ model: profile.model }) : {},
+          { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
+        ),
+      };
       const res = await fetchJsonWithTimeout(
         fetchImpl,
         anthropicModelsUrl(baseUrl),
-        { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
+        anthropicHeaders,
         timeoutMs,
         apiKey,
       );
@@ -325,7 +365,7 @@ export async function fetchProviderModels(options: FetchModelsOptions): Promise<
     }
 
     // 4. Generic OpenAI-compatible /models (OpenAI, OpenRouter, NVIDIA, Groq, DeepSeek, Mistral, xAI, Together, Fireworks, Cerebras, SambaNova, HuggingFace, LM Studio, Custom)
-    const headers = modelHeadersFor(baseUrl, apiKey);
+    const headers = modelHeadersFor(providerId, profile, apiKey);
     const candidates = candidateOpenAIModelsUrls(baseUrl);
     let res = await fetchJsonWithTimeout(fetchImpl, candidates[0]!, headers, timeoutMs, apiKey);
     if (!res.ok && res.status === 404 && candidates.length > 1) {

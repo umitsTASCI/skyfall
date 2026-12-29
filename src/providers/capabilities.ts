@@ -5,6 +5,11 @@ import {
   type RunBlocker,
 } from "../desktop/policy.ts";
 import { AnthropicProvider, anthropicMessagesUrl, anthropicModelsUrl } from "./anthropic.ts";
+import {
+  mergeIdentityHeaders,
+  resolveClientIdentity,
+  type ClientIdentitySession,
+} from "./client-identity.ts";
 import { GatewayPlannerProvider, gatewayProviderId } from "./gateway.ts";
 import {
   candidateOpenAIChatUrls,
@@ -81,19 +86,20 @@ function isAnthropicProfile(providerId: string, profile: ProviderProfile): boole
   });
 }
 
-function probeExtraHeaders(baseUrl: string): Record<string, string> {
-  try {
-    const host = new URL(baseUrl).hostname.toLowerCase();
-    if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) {
-      return {
-        "HTTP-Referer": "https://github.com/skyfall",
-        "X-Title": "Skyfall",
-      };
-    }
-  } catch {
-    // Ignore invalid URLs.
-  }
-  return {};
+function probeIdentity(providerId: string, profile: ProviderProfile): ClientIdentitySession | null {
+  return resolveClientIdentity({
+    providerId,
+    preset: profile.preset,
+    baseUrl: profile.baseUrl,
+    apiFormat: profile.apiFormat,
+    model: profile.model,
+    override: profile.clientIdentity,
+  });
+}
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const lower = name.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === lower);
 }
 
 function redact(text: string, apiKey: string | undefined): string {
@@ -208,6 +214,9 @@ export async function probeProviderCapabilities(
   const fail = (message: string) => result.errors.push(redact(message, apiKey));
 
   const isAnthropic = isAnthropicProfile(options.providerId, profile);
+  const identity = probeIdentity(options.providerId, profile);
+  const identityKey = (key: string | undefined): string | undefined =>
+    identity ? identity.resolveApiKey(key, profile.model) : key;
 
   // 1. Model list: optional metadata, never fails the probe on its own unless
   // it proves the credentials are rejected.
@@ -218,14 +227,15 @@ export async function probeProviderCapabilities(
     try {
       const headers: Record<string, string> = {
         accept: "application/json",
-        ...probeExtraHeaders(profile.baseUrl),
+        ...(identity ? identity.headers({ model: profile.model }) : {}),
       };
+      const effectiveKey = identityKey(apiKey);
       if (isAnthropic) {
-        headers["anthropic-version"] = "2023-06-01";
-        if (apiKey) headers["x-api-key"] = apiKey;
-      } else if (apiKey) {
-        headers.authorization = `Bearer ${apiKey}`;
-        if (isAzureOpenAIUrl(profile.baseUrl)) headers["api-key"] = apiKey;
+        if (!hasHeader(headers, "anthropic-version")) headers["anthropic-version"] = "2023-06-01";
+        if (effectiveKey) headers["x-api-key"] = effectiveKey;
+      } else if (effectiveKey) {
+        headers.authorization = `Bearer ${effectiveKey}`;
+        if (isAzureOpenAIUrl(profile.baseUrl)) headers["api-key"] = effectiveKey;
       }
       const modelCandidates = isAnthropic
         ? [anthropicModelsUrl(profile.baseUrl)]
@@ -277,6 +287,8 @@ export async function probeProviderCapabilities(
     const provider = isAnthropic
       ? new AnthropicProvider({
           id: options.providerId,
+          preset: profile.preset,
+          ...(profile.clientIdentity === undefined ? {} : { clientIdentity: profile.clientIdentity }),
           baseUrl: profile.baseUrl,
           model: profile.model,
           ...(apiKey === undefined ? {} : { apiKey }),
@@ -289,6 +301,8 @@ export async function probeProviderCapabilities(
         })
       : new OpenAICompatibleProvider({
           id: options.providerId,
+          preset: profile.preset,
+          ...(profile.clientIdentity === undefined ? {} : { clientIdentity: profile.clientIdentity }),
           baseUrl: profile.baseUrl,
           model: profile.model,
           ...(apiKey === undefined ? {} : { apiKey }),
@@ -342,13 +356,15 @@ export async function probeProviderCapabilities(
     timer.unref?.();
     try {
       const sendVisionProbe = async (useCompletionTokens: boolean, omitTemp: boolean): Promise<Response> => {
+        const identityHeaders = identity ? identity.headers({ model: profile.model }) : {};
+        const effectiveKey = identityKey(apiKey);
         if (isAnthropic) {
           const headers: Record<string, string> = {
             "content-type": "application/json",
             accept: "application/json",
-            "anthropic-version": "2023-06-01",
+            ...mergeIdentityHeaders(identityHeaders, { "anthropic-version": "2023-06-01" }),
           };
-          if (apiKey) headers["x-api-key"] = apiKey;
+          if (effectiveKey) headers["x-api-key"] = effectiveKey;
           return await fetchImpl(anthropicMessagesUrl(profile.baseUrl), {
             method: "POST",
             headers,
@@ -378,11 +394,11 @@ export async function probeProviderCapabilities(
         const headers: Record<string, string> = {
           "content-type": "application/json",
           accept: "application/json",
-          ...probeExtraHeaders(profile.baseUrl),
+          ...identityHeaders,
         };
-        if (apiKey) {
-          headers.authorization = `Bearer ${apiKey}`;
-          if (isAzureOpenAIUrl(profile.baseUrl)) headers["api-key"] = apiKey;
+        if (effectiveKey) {
+          headers.authorization = `Bearer ${effectiveKey}`;
+          if (isAzureOpenAIUrl(profile.baseUrl)) headers["api-key"] = effectiveKey;
         }
         const body: Record<string, unknown> = {
           model: profile.model,

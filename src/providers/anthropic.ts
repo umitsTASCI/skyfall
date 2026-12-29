@@ -1,5 +1,10 @@
 import type { ReasoningEffort } from "../config/schema.ts";
 import {
+  mergeIdentityHeaders,
+  resolveClientIdentity,
+  type ClientIdentitySession,
+} from "./client-identity.ts";
+import {
   describeNetworkError,
   resolveAnthropicMessagesUrl,
   resolveAnthropicModelsUrl,
@@ -19,6 +24,8 @@ import {
 
 export interface AnthropicProviderOptions {
   id?: string;
+  preset?: string;
+  clientIdentity?: string;
   baseUrl?: string;
   model: string;
   apiKey?: string;
@@ -198,6 +205,7 @@ export class AnthropicProvider implements PlannerProvider {
   readonly model: string;
   readonly supportsVision: boolean;
   private readonly options: AnthropicProviderOptions;
+  private readonly clientIdentity: ClientIdentitySession | null;
   private thinkingUnsupported = false;
   private stripVision = false;
 
@@ -206,6 +214,14 @@ export class AnthropicProvider implements PlannerProvider {
     this.options = options;
     this.id = options.id ?? "anthropic";
     this.model = options.model;
+    this.clientIdentity = resolveClientIdentity({
+      providerId: options.id,
+      preset: options.preset,
+      baseUrl: options.baseUrl ?? DEFAULT_ANTHROPIC_BASE_URL,
+      apiFormat: "anthropic",
+      model: options.model,
+      override: options.clientIdentity,
+    });
     this.supportsVision = options.supportsVision !== false;
   }
 
@@ -334,13 +350,19 @@ export class AnthropicProvider implements PlannerProvider {
       : undefined;
 
     try {
+      const identityHeaders = this.clientIdentity ? this.clientIdentity.headers({ model }) : {};
       const requestHeaders: Record<string, string> = {
         "content-type": "application/json",
         accept: "text/event-stream",
-        "anthropic-version": ANTHROPIC_VERSION,
-        ...headers,
+        ...mergeIdentityHeaders(
+          mergeIdentityHeaders(identityHeaders, { "anthropic-version": ANTHROPIC_VERSION }),
+          headers,
+        ),
       };
-      if (apiKey) requestHeaders["x-api-key"] = apiKey;
+      const effectiveKey = this.clientIdentity
+        ? this.clientIdentity.resolveApiKey(apiKey, model)
+        : apiKey;
+      if (effectiveKey) requestHeaders["x-api-key"] = effectiveKey;
 
       let response: Response;
       try {

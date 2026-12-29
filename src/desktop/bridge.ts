@@ -302,6 +302,7 @@ export interface AddProviderInput {
   transport?: ProviderTransport;
   apiFormat?: ProviderApiFormat;
   reasoningEffort?: ReasoningEffort;
+  clientIdentity?: string;
 }
 
 export type ConfigUpdateResult =

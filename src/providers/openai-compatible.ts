@@ -6,6 +6,11 @@ import {
   openAIModelsUrl,
 } from "./http.ts";
 import { type ReasoningEffort } from "../config/schema.ts";
+import {
+  mergeIdentityHeaders,
+  resolveClientIdentity,
+  type ClientIdentitySession,
+} from "./client-identity.ts";
 import { TEXT_ACTION_FALLBACK_INSTRUCTIONS } from "./prompt.ts";
 import {
   ProviderError,
@@ -21,6 +26,8 @@ import {
 
 export interface OpenAICompatibleOptions {
   id?: string;
+  preset?: string;
+  clientIdentity?: string;
   baseUrl: string;
   model: string;
   apiKey?: string;
@@ -685,6 +692,7 @@ export class OpenAICompatibleProvider implements PlannerProvider {
   private forceThinkingOff = false;
   private forceThinkingOffSent = false;
   private thinkingRecoveryDisabled = false;
+  private readonly clientIdentity: ClientIdentitySession | null;
 
   constructor(options: OpenAICompatibleOptions) {
     if (!options.baseUrl.trim()) throw new ProviderError("Provider baseUrl is required.");
@@ -692,6 +700,13 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     this.options = options;
     this.id = options.id ?? "openai-compatible";
     this.model = options.model;
+    this.clientIdentity = resolveClientIdentity({
+      providerId: options.id,
+      preset: options.preset,
+      baseUrl: options.baseUrl,
+      model: options.model,
+      override: options.clientIdentity,
+    });
     this.supportsVision = options.supportsVision === true;
     const isReasoningSeries = OPENAI_COMPLETION_TOKENS_MODEL_RE.test(options.model);
     this.useMaxCompletionTokens = isReasoningSeries;
@@ -711,6 +726,33 @@ export class OpenAICompatibleProvider implements PlannerProvider {
 
   private activeChatUrl(): string {
     return this.resolvedChatUrl ?? chatCompletionsUrl(this.options.baseUrl);
+  }
+
+  private buildRequestHeaders(
+    baseUrl: string,
+    model: string,
+    apiKey: string | undefined,
+    streaming: boolean,
+    headers: Record<string, string> | undefined,
+  ): Record<string, string> {
+    const identityHeaders = this.clientIdentity ? this.clientIdentity.headers({ model }) : {};
+    const effectiveKey = this.clientIdentity
+      ? this.clientIdentity.resolveApiKey(apiKey, model)
+      : apiKey;
+    const merged = mergeIdentityHeaders(
+      { ...defaultHeadersFor(baseUrl, undefined), ...identityHeaders },
+      headers,
+    );
+    const requestHeaders: Record<string, string> = {
+      "content-type": "application/json",
+      accept: streaming ? "text/event-stream" : "application/json",
+      ...merged,
+    };
+    if (effectiveKey) {
+      requestHeaders.authorization = `Bearer ${effectiveKey}`;
+      if (isAzureOpenAIUrl(baseUrl)) requestHeaders["api-key"] = effectiveKey;
+    }
+    return requestHeaders;
   }
 
   private tryFallbackChatUrl(status: number | undefined): boolean {
@@ -1038,6 +1080,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         this.effectiveMaxTokens;
     }
     this.applyReasoningParams(body, baseUrl);
+    this.clientIdentity?.transformBody(body, {
+      model,
+      streaming: !this.disableStream,
+      hasTools: tools !== undefined,
+    });
 
     const requestController = new AbortController();
     const onAbort = () => requestController.abort(request.signal?.reason);
@@ -1071,15 +1118,13 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     };
 
     try {
-      const requestHeaders: Record<string, string> = {
-        "content-type": "application/json",
-        accept: this.disableStream ? "application/json" : "text/event-stream",
-        ...defaultHeadersFor(baseUrl, headers),
-      };
-      if (apiKey) {
-        requestHeaders.authorization = `Bearer ${apiKey}`;
-        if (isAzureOpenAIUrl(baseUrl)) requestHeaders["api-key"] = apiKey;
-      }
+      const requestHeaders = this.buildRequestHeaders(
+        baseUrl,
+        model,
+        apiKey,
+        !this.disableStream,
+        headers,
+      );
 
       let response: Response;
       watchdog.armIdle();
@@ -1466,6 +1511,11 @@ export class OpenAICompatibleProvider implements PlannerProvider {
         this.effectiveMaxTokens;
     }
     this.applyReasoningParams(body, baseUrl);
+    this.clientIdentity?.transformBody(body, {
+      model,
+      streaming: !this.disableStream,
+      hasTools: false,
+    });
 
     const requestController = new AbortController();
     const onAbort = () => requestController.abort(prompt.signal?.reason);
@@ -1499,15 +1549,13 @@ export class OpenAICompatibleProvider implements PlannerProvider {
     };
 
     try {
-      const requestHeaders: Record<string, string> = {
-        "content-type": "application/json",
-        accept: this.disableStream ? "application/json" : "text/event-stream",
-        ...defaultHeadersFor(baseUrl, headers),
-      };
-      if (apiKey) {
-        requestHeaders.authorization = `Bearer ${apiKey}`;
-        if (isAzureOpenAIUrl(baseUrl)) requestHeaders["api-key"] = apiKey;
-      }
+      const requestHeaders = this.buildRequestHeaders(
+        baseUrl,
+        model,
+        apiKey,
+        !this.disableStream,
+        headers,
+      );
 
       let response: Response;
       watchdog.armIdle();

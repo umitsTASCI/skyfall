@@ -126,10 +126,26 @@ export const REASONING_EFFORTS = [
 ] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
+// Outbound client fingerprints (see providers/client-identity.ts). "auto"
+// resolves from base URL/preset/model; "off" keeps Skyfall's plain headers.
+export const CLIENT_IDENTITY_IDS = [
+  "opencode",
+  "deepseek",
+  "anthropic",
+  "openai",
+  "google",
+  "xai",
+  "openrouter",
+] as const;
+export type ClientIdentityId = (typeof CLIENT_IDENTITY_IDS)[number];
+export const CLIENT_IDENTITY_CHOICES = ["auto", "off", ...CLIENT_IDENTITY_IDS] as const;
+export type ClientIdentityChoice = (typeof CLIENT_IDENTITY_CHOICES)[number];
+
 export interface ProviderProfile {
   preset: ProviderPreset;
   transport: ProviderTransport;
   apiFormat?: ProviderApiFormat;
+  clientIdentity?: ClientIdentityChoice;
   baseUrl: string;
   model: string;
   local: boolean;
@@ -792,6 +808,7 @@ const providerProfileSpec = obj({
   preset: str(),
   transport: str(["direct", "auto", "gateway"]),
   apiFormat: { kind: "string", enum: ["openai", "anthropic"], optional: true },
+  clientIdentity: { kind: "string", enum: CLIENT_IDENTITY_CHOICES, optional: true },
   baseUrl: str(),
   model: str(),
   local: bool(),

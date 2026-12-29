@@ -2900,6 +2900,10 @@ function isEditingSettings(): boolean {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement)) return false;
   if (!active.closest("#settings-panel")) return false;
+  // The theme image picker is a hidden file input that keeps focus after the
+  // native dialog closes; it is not text editing and must not block the
+  // re-render that shows the new thumbnail and enables "Remove image".
+  if (active instanceof HTMLInputElement && active.type === "file") return false;
   const tag = active.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }

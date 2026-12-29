@@ -14,6 +14,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  CLIENT_IDENTITY_CHOICES,
   ConfigError,
   GEMINI_ALLOWED_HOST,
   PROVIDER_PRESETS,
@@ -130,6 +131,16 @@ function normalizeRawConfig(raw: unknown): unknown {
       !REASONING_EFFORTS.includes(value.reasoningEffort as ReasoningEffort)
     ) {
       value.reasoningEffort = "auto";
+    }
+    // clientIdentity is optional; drop unknown/empty values so old or hand-edited
+    // configs never fail validation over this preference.
+    if ("clientIdentity" in value) {
+      const identityChoice = typeof value.clientIdentity === "string" ? value.clientIdentity.trim() : "";
+      if (identityChoice && (CLIENT_IDENTITY_CHOICES as readonly string[]).includes(identityChoice)) {
+        value.clientIdentity = identityChoice;
+      } else {
+        delete value.clientIdentity;
+      }
     }
     if (!("transport" in value) || value.transport === undefined) {
       value.transport = defaultTransportFor(preset);
