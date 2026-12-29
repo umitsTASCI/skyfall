@@ -640,7 +640,10 @@ test("gateway probe: text and synthetic vision probes pass without a Skyfall key
   // The text probe body contains only the fixed instruction.
   assert.match(String((calls[0]?.body as { prompt?: unknown }).prompt), /connection probe/);
   const sessionBody = calls[1]?.body as { permissions?: unknown; model?: unknown };
-  assert.deepEqual(sessionBody.permissions, [{ action: "*", resource: "*", effect: "deny" }]);
+  assert.deepEqual(sessionBody.permissions, [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "read", resource: "Z:\\__skyfall_no_files__\\*", effect: "allow" },
+  ]);
   assert.deepEqual(sessionBody.model, { providerID: "anthropic", id: "claude-vision-test" });
   const promptBody = calls[2]?.body as { files?: Array<{ name?: string; uri?: string }> };
   assert.equal(promptBody.files?.length, 1);

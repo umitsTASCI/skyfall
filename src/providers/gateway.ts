@@ -27,9 +27,9 @@ export function gatewayProviderId(profileId: string, profile: Pick<ProviderProfi
 // installed OpenCode CLI (`opencode api ...`). OpenCode owns its own provider
 // credentials for this transport; Skyfall never reads them. Text-only turns
 // use the experimental generate/text endpoint and fall back to a private
-// permission-denied session. Vision turns always create a short-lived private
-// session with deny-all permissions, attach policy-approved frames as data
-// URLs, poll the assistant message and delete the session afterwards.
+// deny-by-default session. Vision turns always create a short-lived private
+// session with the same deny-by-default policy, attach policy-approved frames
+// as data URLs, poll the assistant message and delete the session afterwards.
 
 export interface GatewayProviderOptions {
   id: string;
@@ -62,6 +62,13 @@ const DELETE_TIMEOUT_MS = 4000;
 // well below that and send larger payloads (base64 frames) over loopback HTTP.
 const MAX_CLI_BODY_CHARS = 8000;
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+// OpenCode's free tier rejects a session whose policy is only deny-all with a
+// misleading 429. Keep deny-by-default but allow read on a path that cannot
+// exist on Windows, so the policy admits no real files while sessions run.
+const GATEWAY_SESSION_PERMISSIONS = [
+  { action: "*", resource: "*", effect: "deny" },
+  { action: "read", resource: "Z:\\__skyfall_no_files__\\*", effect: "allow" },
+] as const;
 
 interface RawAssistantMessage {
   type?: unknown;
@@ -292,7 +299,7 @@ export class GatewayPlannerProvider implements PlannerProvider {
       "/api/session",
       {
         title: "Skyfall gateway turn",
-        permissions: [{ action: "*", resource: "*", effect: "deny" }],
+        permissions: GATEWAY_SESSION_PERMISSIONS,
         model: { providerID: this.id, id: this.model },
       },
       remaining(),

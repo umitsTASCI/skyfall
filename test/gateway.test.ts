@@ -182,7 +182,10 @@ test("gateway: failed text endpoint falls back to a private polled session and d
   );
   assert.deepEqual(calls[1]!.body, {
     title: "Skyfall gateway turn",
-    permissions: [{ action: "*", resource: "*", effect: "deny" }],
+    permissions: [
+      { action: "*", resource: "*", effect: "deny" },
+      { action: "read", resource: "Z:\\__skyfall_no_files__\\*", effect: "allow" },
+    ],
     model: { providerID: "openrouter", id: "vision-model" },
   });
   assert.deepEqual(calls[2]!.body, { text: "SYS\n\nUSER" });
