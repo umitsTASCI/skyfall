@@ -123,7 +123,7 @@ const devElectron =
       ? path.join(root, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')
       : path.join(root, 'node_modules', 'electron', 'dist', 'electron');
 // Headless CI and unprivileged sandboxes cannot use the Chromium SUID sandbox on Linux,
-// and CI has no desktop keyring, so safeStorage uses Electron's in-memory basic backend there.
+// and CI has no desktop keyring for Electron safeStorage.
 const linuxArgs = process.platform === 'linux' ? ['--no-sandbox', '--password-store=basic'] : [];
 const app = await electron.launch(
   packagedExe
@@ -224,7 +224,9 @@ async function main() {
   await win.locator('[data-action="onb-pick"][data-preset="custom"]').click();
   await win.locator('[data-field="name"]').fill('Mock Lab');
   await win.locator('[data-field="baseUrl"]').fill(baseUrl);
-  await win.locator('[data-field="apiKey"]').fill('sk-mock-key');
+  // Headless Linux CI has no OS keyring; Skyfall deliberately refuses to persist API keys
+  // without real OS encryption, so the keyless loopback mock connection is saved there.
+  if (process.platform !== 'linux') await win.locator('[data-field="apiKey"]').fill('sk-mock-key');
   await win.locator('[data-field="model"]').fill('skyfall-mock-1');
   await win.locator('[data-action="conn-fetch"]').click();
   await win.locator('[data-field="model-select"]').waitFor({ timeout: 8000 });
@@ -454,6 +456,10 @@ try {
   console.error('E2E error:', e);
   results.push({ name: 'unexpected error', ok: false, extra: String(e?.message || e).slice(0, 300) });
   await shot(win, '99-error-state').catch(() => {});
+  try {
+    const pageText = (await win.evaluate(() => document.body.innerText)).replace(/\s+/g, ' ').trim();
+    console.log('Visible page text at failure:', pageText.slice(0, 1200));
+  } catch {}
 } finally {
   const failed = results.filter((r) => !r.ok).length;
   console.log(`\n${results.length - failed}/${results.length} checks passed. Screenshots: ${shotsDir}`);
