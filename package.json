@@ -1,0 +1,169 @@
+{
+  "name": "skyfall",
+  "productName": "Skyfall",
+  "version": "2.0.0",
+  "description": "Skyfall — a calm, local-first voice and screen agent for Windows, macOS and Linux.",
+  "homepage": "https://github.com/umitsTASCI/skyfall",
+  "main": "dist/main/index.js",
+  "author": "umitsTASCI",
+  "license": "MIT",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/umitsTASCI/skyfall.git"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:helper": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-helper.ps1",
+    "build:helper:mac": "bash scripts/build-helper-mac.sh",
+    "typecheck": "tsc --noEmit",
+    "start": "npm run build && electron .",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test \"tests/*.test.ts\"",
+    "test:e2e": "node scripts/e2e.mjs",
+    "package": "npm run package:win",
+    "package:win": "npm run build && npm run build:helper && electron-builder --win --x64 --publish never",
+    "package:linux": "npm run build && electron-builder --linux --x64 --publish never",
+    "package:mac": "npm run build && npm run build:helper:mac && electron-builder --mac --x64 --arm64 --publish never"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "esbuild": "^0.25.0",
+    "playwright-core": "1.66.1",
+    "typescript": "^5.9.0"
+  },
+  "build": {
+    "appId": "com.skyfall.desktop",
+    "productName": "Skyfall",
+    "copyright": "Copyright © 2026 umitsTASCI",
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "assets",
+        "to": "assets",
+        "filter": [
+          "logo.svg",
+          "tray.png",
+          "tray@2x.png",
+          "skyfall.ico",
+          "icon.png"
+        ]
+      }
+    ],
+    "asar": true,
+    "win": {
+      "icon": "assets/skyfall.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "helper/publish",
+          "to": "helper",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ],
+      "artifactName": "Skyfall-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "artifactName": "Skyfall-Setup-${version}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Skyfall",
+      "uninstallDisplayName": "Skyfall",
+      "deleteAppDataOnUninstall": false
+    },
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "assets/icon.png",
+      "identity": null,
+      "hardenedRuntime": false,
+      "minimumSystemVersion": "11.0",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "helper/macos/bin",
+          "to": "helper",
+          "filter": [
+            "Skyfall.Helper"
+          ]
+        }
+      ],
+      "artifactName": "Skyfall-${version}-mac-${arch}.${ext}"
+    },
+    "dmg": {
+      "title": "Skyfall ${version}"
+    },
+    "linux": {
+      "icon": "assets/icon.png",
+      "category": "Utility",
+      "executableName": "skyfall",
+      "maintainer": "umitsTASCI <umitsTASCI@users.noreply.github.com>",
+      "synopsis": "Calm, local-first voice and screen agent",
+      "description": "Skyfall looks at your screen, guides you step by step, and runs desktop tasks through the apps you choose while keeping you in control.",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "helper/posix",
+          "to": "helper",
+          "filter": [
+            "skyfall-helper.mjs"
+          ]
+        }
+      ],
+      "artifactName": "Skyfall-${version}-linux-${arch}.${ext}"
+    }
+  }
+}

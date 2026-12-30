@@ -1,0 +1,531 @@
+/* App shell: splash, sidebar, topbar, content column, toasts. */
+
+.splash {
+  position: relative;
+  z-index: 1;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 22px;
+  -webkit-app-region: drag;
+}
+.splash-logo {
+  width: 268px;
+  height: auto;
+  filter: drop-shadow(0 14px 30px rgba(40, 80, 220, 0.22));
+}
+.splash-bar {
+  width: 140px;
+  height: 3px;
+  border-radius: 99px;
+  background: var(--line-2);
+  overflow: hidden;
+}
+.splash-bar span {
+  display: block;
+  width: 42%;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  animation: splashSlide 1.15s ease-in-out infinite;
+}
+
+.app {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  height: 100vh;
+  width: 100%;
+}
+
+/* ---- Sidebar -------------------------------------------------------------------------- */
+
+.sidebar {
+  width: 256px;
+  flex: none;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 0 14px 14px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+  backdrop-filter: blur(20px);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 76px;
+  padding: 6px 8px 0;
+  flex: none;
+  -webkit-app-region: drag;
+}
+.brand-mark {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 9px;
+  overflow: hidden;
+  box-shadow: 0 6px 14px -6px rgba(43, 79, 216, 0.55);
+}
+.brand-mark img {
+  display: block;
+  height: 32px;
+  width: auto;
+  max-width: none;
+}
+.brand-text {
+  min-width: 0;
+}
+.brand-name {
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+.brand-tag {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  line-height: 1.3;
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 12px;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  min-height: 0;
+  padding-bottom: 8px;
+}
+.nav-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  padding: 8px 12px 5px;
+}
+.nav-label-second {
+  margin-top: 12px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 13px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  width: 100%;
+  transition:
+    background var(--t-fast),
+    color var(--t-fast),
+    box-shadow var(--t-fast);
+}
+.nav-item .ico {
+  color: var(--ink-3);
+  transition: color var(--t-fast);
+}
+.nav-item:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.nav-item:hover .ico {
+  color: var(--ink-2);
+}
+.nav-item.active {
+  background: var(--surface-solid);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.nav-item.active .ico {
+  color: var(--accent);
+}
+
+.sidebar-foot {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  flex: none;
+}
+.privacy-card {
+  display: flex;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.privacy-ico {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--success-soft);
+  color: var(--success);
+}
+.privacy-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.privacy-sub {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  line-height: 1.4;
+  margin-top: 2px;
+}
+.arm-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  text-align: left;
+  transition:
+    background var(--t-fast),
+    border-color var(--t-fast),
+    transform var(--t-fast);
+}
+.arm-card .arm-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.arm-card.armed .arm-dot {
+  background: var(--success);
+  box-shadow: 0 0 0 4px var(--success-soft);
+}
+.arm-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.arm-sub {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  line-height: 1.35;
+  margin-top: 1px;
+}
+.arm-card.disarmed {
+  background: var(--error-soft);
+  border-color: transparent;
+  cursor: pointer;
+}
+.arm-card.disarmed:hover {
+  filter: brightness(0.98);
+}
+.arm-card.disarmed .arm-dot {
+  background: var(--error);
+}
+.arm-card.disarmed .arm-title {
+  color: var(--error);
+}
+.arm-card.disarmed .arm-sub {
+  color: var(--error);
+  opacity: 0.8;
+}
+.arm-card.disarmed > .ico {
+  margin-left: auto;
+  color: var(--error);
+}
+.side-version {
+  font-size: 11px;
+  color: var(--ink-3);
+  padding: 0 6px 2px;
+}
+
+/* ---- Main column + topbar ----------------------------------------------------------------- */
+
+.main {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.topbar {
+  height: 44px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 26px;
+  -webkit-app-region: drag;
+}
+/* Windows draws its caption buttons over the top-right corner; macOS uses hiddenInset traffic lights. */
+html[data-platform="win32"] .topbar {
+  padding-right: 150px;
+}
+html[data-platform="darwin"] .sidebar {
+  padding-top: 34px;
+}
+.topbar-chips {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+}
+.top-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  min-width: 0;
+  max-width: 300px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  backdrop-filter: blur(10px);
+  flex: 0 1 auto;
+}
+.top-chip .truncate {
+  max-width: 210px;
+}
+button.top-chip {
+  transition:
+    border-color var(--t-fast),
+    color var(--t-fast),
+    background var(--t-fast);
+}
+.top-chip.clickable:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.top-chip.warn {
+  background: var(--warning-soft);
+  border-color: transparent;
+  color: var(--warning);
+}
+.top-chip.voice {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-strong);
+}
+.top-chip.helper {
+  flex: none;
+}
+.helper-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  flex: none;
+}
+.top-chip.helper.ok .helper-dot {
+  background: var(--success);
+  box-shadow: 0 0 0 3px var(--success-soft);
+}
+.top-chip.helper.off .helper-dot {
+  background: var(--error);
+}
+
+.content {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 28px 44px;
+  outline: none;
+}
+.page {
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding-bottom: 20px;
+}
+.page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 2px 2px;
+}
+.page-head h1 {
+  font-size: 27px;
+  line-height: 1.15;
+}
+.page-head p {
+  color: var(--ink-2);
+  margin-top: 6px;
+  font-size: 13.5px;
+  max-width: 62ch;
+}
+.page-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding-bottom: 3px;
+}
+.count-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* ---- Empty state -------------------------------------------------------------------------- */
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  padding: 48px 24px;
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--line-2);
+}
+.empty-ico {
+  width: 56px;
+  height: 56px;
+  border-radius: 18px;
+  display: grid;
+  place-items: center;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--accent);
+  margin-bottom: 8px;
+  box-shadow: var(--shadow-sm);
+}
+.empty h3 {
+  font-size: 16px;
+}
+.empty p {
+  color: var(--ink-2);
+  font-size: 13.5px;
+  max-width: 48ch;
+}
+.empty-action {
+  margin-top: 12px;
+  display: flex;
+  gap: 8px;
+}
+.empty.small-empty {
+  padding: 26px;
+}
+.empty.small-empty p {
+  color: var(--ink-3);
+}
+
+/* ---- Toasts ---------------------------------------------------------------------------------- */
+
+.toasts {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  max-width: 400px;
+  padding: 11px 14px;
+  border-radius: 14px;
+  background: var(--surface-solid);
+  color: var(--ink);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--shadow-lg);
+  font-size: 13px;
+  line-height: 1.45;
+  pointer-events: auto;
+  animation: toastIn 0.26s var(--ease);
+  transition:
+    opacity 0.26s var(--ease),
+    transform 0.26s var(--ease);
+}
+.toast .ico {
+  margin-top: 2px;
+  flex: none;
+}
+.toast span {
+  min-width: 0;
+  word-break: break-word;
+  user-select: text;
+}
+.toast.info .ico {
+  color: var(--info);
+}
+.toast.success .ico {
+  color: var(--success);
+}
+.toast.error .ico {
+  color: var(--error);
+}
+.toast.error {
+  border-color: var(--error);
+}
+.toast.leaving {
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes splashSlide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(340%);
+  }
+}

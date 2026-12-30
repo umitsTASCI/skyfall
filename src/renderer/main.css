@@ -1,0 +1,33 @@
+@import './styles/base.css';
+@import './styles/shell.css';
+@import './styles/home.css';
+@import './styles/pages.css';
+@import './styles/settings.css';
+@import './styles/onboarding.css';
+@import './styles/modals.css';
+
+.splash-name {
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--ink-2);
+  margin-top: -8px;
+}
+
+/* Keep the native window drag strip usable above every page. */
+.topbar,
+.brand,
+.onb-top {
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

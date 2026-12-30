@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: win
+            os: windows-latest
+          - platform: linux
+            os: ubuntu-latest
+          - platform: mac
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Bundle app
+        run: npm run build
+
+      # ---- Windows ------------------------------------------------------------------------------
+      - name: Set up .NET
+        if: matrix.platform == 'win'
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build Windows helper
+        if: matrix.platform == 'win'
+        run: npm run build:helper
+
+      - name: Package Windows
+        if: matrix.platform == 'win'
+        run: npx electron-builder --win --x64 --publish never
+
+      - name: Upload Windows artifacts
+        if: matrix.platform == 'win'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            release/Skyfall-Setup-*.exe
+            release/Skyfall-*-win-*.zip
+            release/latest.yml
+            release/*.blockmap
+          if-no-files-found: error
+
+      # ---- macOS --------------------------------------------------------------------------------
+      - name: Build macOS helper (universal)
+        if: matrix.platform == 'mac'
+        run: bash scripts/build-helper-mac.sh
+
+      - name: Package macOS
+        if: matrix.platform == 'mac'
+        run: npx electron-builder --mac --x64 --arm64 --publish never
+
+      - name: Upload macOS artifacts
+        if: matrix.platform == 'mac'
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: |
+            release/Skyfall-*-mac-*.dmg
+            release/Skyfall-*-mac-*.zip
+            release/latest-mac.yml
+            release/*.blockmap
+          if-no-files-found: error
+
+      # ---- Linux --------------------------------------------------------------------------------
+      - name: Install Linux runtime tools
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xdotool wmctrl at-spi2-core python3-pyatspi imagemagick scrot \
+            speech-dispatcher espeak-ng dbus-x11 xvfb
+
+      - name: Package Linux
+        if: matrix.platform == 'linux'
+        run: npx electron-builder --linux --x64 --publish never
+
+      - name: Smoke test Linux build (headless)
+        if: matrix.platform == 'linux'
+        continue-on-error: true
+        run: |
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+            node scripts/e2e.mjs --exe release/linux-unpacked/skyfall --shots "$RUNNER_TEMP/skyfall-linux-shots"
+
+      - name: Upload Linux artifacts
+        if: matrix.platform == 'linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: |
+            release/Skyfall-*-linux-*.AppImage
+            release/Skyfall-*-linux-*.deb
+            release/latest-linux.yml
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -lh artifacts
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v$(node -p "require('./package.json').version")"
+          fi
+          echo "Releasing $TAG from $GITHUB_SHA"
+          NOTES=".github/release-notes.md"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets."
+          else
+            EXTRA=()
+            if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+              EXTRA+=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${EXTRA[@]}" \
+              --title "Skyfall $TAG — Windows, macOS and Linux" \
+              --notes-file "$NOTES" --latest
+          fi
+          mapfile -t FILES < <(find artifacts -type f | sort)
+          printf 'Uploading %s files\n' "${#FILES[@]}"
+          gh release upload "$TAG" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest

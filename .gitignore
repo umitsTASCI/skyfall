@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+helper/Skyfall.Helper/bin/
+helper/Skyfall.Helper/obj/
+helper/publish/
+helper/macos/bin/
+qa/
+*.log
+.DS_Store
+Thumbs.db
