@@ -140,7 +140,11 @@ export class Store {
       ok = false;
     }
     if (!ok) {
-      throw new Error('System encryption is not available, so Skyfall will not save an API key to disk. Try again after signing in to your desktop session.');
+      throw new Error(
+        process.platform === 'linux'
+          ? 'System encryption is not available, so Skyfall will not save an API key to disk. On Linux this needs an unlocked system keyring (GNOME Keyring / Secret Service or KWallet); install or unlock one, then try again.'
+          : 'System encryption is not available, so Skyfall will not save an API key to disk. Try again after signing in to your desktop session.',
+      );
     }
   }
 

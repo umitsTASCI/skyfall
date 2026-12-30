@@ -27,7 +27,19 @@ import { VoiceService } from './voice.ts';
 import { TaskEngine } from './engine.ts';
 import { chat, listModels } from './providers.ts';
 import { checkForUpdate } from './updater.ts';
+import { configureLinuxPasswordStore } from './linuxKeyring.ts';
 import type { UpdateInfo } from '../shared/types.ts';
+
+// Chromium only auto-detects the OS keyring on GNOME/KDE-style desktops. On Hyprland, sway,
+// i3 and other compositors it silently falls back to basic_text, leaving safeStorage
+// unusable. Pick the available Secret Service / KWallet before Electron starts up.
+if (process.platform === 'linux') {
+  try {
+    configureLinuxPasswordStore(app.commandLine);
+  } catch {
+    /* ignore — safeStorage still works on desktops Chromium recognises */
+  }
+}
 
 // Always keep Chromium's profile inside our own data directory (tests can redirect it).
 // A dedicated folder means an older Skyfall 1.x install cannot block Skyfall 2 through
