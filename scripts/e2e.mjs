@@ -122,8 +122,9 @@ const devElectron =
     : process.platform === 'darwin'
       ? path.join(root, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')
       : path.join(root, 'node_modules', 'electron', 'dist', 'electron');
-// Headless CI and unprivileged sandboxes cannot use the Chromium SUID sandbox on Linux.
-const linuxArgs = process.platform === 'linux' ? ['--no-sandbox'] : [];
+// Headless CI and unprivileged sandboxes cannot use the Chromium SUID sandbox on Linux,
+// and CI has no desktop keyring, so safeStorage uses Electron's in-memory basic backend there.
+const linuxArgs = process.platform === 'linux' ? ['--no-sandbox', '--password-store=basic'] : [];
 const app = await electron.launch(
   packagedExe
     ? { executablePath: packagedExe, args: [...linuxArgs], cwd: path.dirname(packagedExe), env }

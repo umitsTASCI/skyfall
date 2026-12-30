@@ -48,8 +48,8 @@ Release files are attached to the GitHub Releases page. The Windows and macOS bu
 
 ### Linux (x64)
 
-- **AppImage:** `chmod +x Skyfall-2.0.0-linux-x64.AppImage && ./Skyfall-2.0.0-linux-x64.AppImage`
-- **Debian/Ubuntu:** `sudo apt install ./Skyfall-2.0.0-linux-x64.deb`, then launch **Skyfall** from your app menu.
+- **AppImage:** `chmod +x Skyfall-2.0.0-linux-x86_64.AppImage && ./Skyfall-2.0.0-linux-x86_64.AppImage`
+- **Debian/Ubuntu:** `sudo apt install ./Skyfall-2.0.0-linux-amd64.deb`, then launch **Skyfall** from your app menu.
 - Optional tools used when present:
   - `xdotool` and `wmctrl` — window focus, click/type/key control and window listing (X11);
   - `xinput` and `xmodmap` — hold-to-talk and double-Esc detection (X11 only, not Wayland);

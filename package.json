@@ -1,6 +1,7 @@
 {
   "name": "skyfall",
   "productName": "Skyfall",
+  "desktopName": "skyfall.desktop",
   "version": "2.0.0",
   "description": "Skyfall — a calm, local-first voice and screen agent for Windows, macOS and Linux.",
   "homepage": "https://github.com/umitsTASCI/skyfall",
@@ -137,6 +138,7 @@
       "icon": "assets/icon.png",
       "category": "Utility",
       "executableName": "skyfall",
+      "syncDesktopName": true,
       "maintainer": "umitsTASCI <umitsTASCI@users.noreply.github.com>",
       "synopsis": "Calm, local-first voice and screen agent",
       "description": "Skyfall looks at your screen, guides you step by step, and runs desktop tasks through the apps you choose while keeping you in control.",

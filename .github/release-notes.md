@@ -8,13 +8,13 @@ Skyfall 2.0 introduces the calm *Quiet Horizon* interface, a rebuilt local-first
 | --- | --- |
 | Windows 10/11 (x64) | `Skyfall-Setup-2.0.0.exe` (installer) · `Skyfall-2.0.0-win-x64.zip` (portable) |
 | macOS 11+ (Apple Silicon & Intel) | `Skyfall-2.0.0-mac-arm64.dmg` / `.zip` · `Skyfall-2.0.0-mac-x64.dmg` / `.zip` |
-| Linux (x64) | `Skyfall-2.0.0-linux-x64.AppImage` · `Skyfall-2.0.0-linux-x64.deb` |
+| Linux (x64) | `Skyfall-2.0.0-linux-x86_64.AppImage` · `Skyfall-2.0.0-linux-amd64.deb` |
 
 The Windows and macOS builds are unsigned.
 
 - **Windows:** if SmartScreen appears, choose *More info → Run anyway*.
 - **macOS:** open the app once with right-click → *Open*, or run `xattr -dr com.apple.quarantine /Applications/Skyfall.app`. Grant Accessibility access when asked (needed for screen reading, guidance and background control).
-- **Linux:** `chmod +x Skyfall-2.0.0-linux-x64.AppImage && ./Skyfall-2.0.0-linux-x64.AppImage`, or `sudo apt install ./Skyfall-2.0.0-linux-x64.deb`. For background control install `xdotool`, `wmctrl`, `at-spi2-core` and `python3-pyatspi`; for screenshots install ImageMagick or `scrot`; for spoken replies install `speech-dispatcher` or `espeak-ng`.
+- **Linux:** `chmod +x Skyfall-2.0.0-linux-x86_64.AppImage && ./Skyfall-2.0.0-linux-x86_64.AppImage`, or `sudo apt install ./Skyfall-2.0.0-linux-amd64.deb`. For background control install `xdotool`, `wmctrl`, `at-spi2-core` and `python3-pyatspi`; for screenshots install ImageMagick or `scrot`; for spoken replies install `speech-dispatcher` or `espeak-ng`.
 
 ## Highlights
 

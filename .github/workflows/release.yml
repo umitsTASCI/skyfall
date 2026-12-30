@@ -168,4 +168,6 @@ jobs:
           mapfile -t FILES < <(find artifacts -type f | sort)
           printf 'Uploading %s files\n' "${#FILES[@]}"
           gh release upload "$TAG" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "Skyfall $TAG — Windows, macOS and Linux" \
+            --notes-file "$NOTES" --latest
