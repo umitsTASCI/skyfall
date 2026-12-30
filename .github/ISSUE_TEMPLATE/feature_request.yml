@@ -1,0 +1,43 @@
+name: Feature Request
+description: Suggest an improvement, new AI provider preset, platform feature, or workflow idea.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Got an idea to make Skyfall calmer, safer, or more capable? Share it here!
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the workflow or frustration this feature addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Explain how you'd expect this to work in Skyfall.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - UI / Quiet Horizon
+        - Run modes & Safety gates
+        - AI providers & models
+        - Voice / Local Whisper
+        - Local commands
+        - Windows helper
+        - macOS helper
+        - Linux helper
+        - Documentation / i18n
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you've thought about.

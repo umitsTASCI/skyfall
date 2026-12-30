@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report a crash, helper issue, safety gate problem, or unexpected behavior in Skyfall.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Skyfall! Please fill in the details below so we can reproduce and fix the issue quickly.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Linux (X11)
+        - Linux (Wayland)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Skyfall Version
+      description: Found in Settings → About
+      placeholder: "2.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Run Mode
+      options:
+        - Dry-run
+        - Guide
+        - Background
+        - Drive
+        - Live
+        - Local commands (no AI)
+    validations:
+      required: false
+  - type: input
+    id: provider
+    attributes:
+      label: AI Provider & Model (if applicable)
+      placeholder: "e.g. Ollama (qwen2.5-vl:7b), OpenAI (gpt-4o), Anthropic (Claude)"
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Skyfall and select ...
+        2. Run command ...
+        3. See error ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context / Screenshots / Logs
+      description: Remove any sensitive information or API keys before pasting.

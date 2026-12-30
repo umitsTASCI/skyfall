@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-label="Skyfall v2.0 — The Local-First AI Computer-Use Agent">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080d18"/>
+      <stop offset="55%" stop-color="#0d1528"/>
+      <stop offset="100%" stop-color="#13223f"/>
+    </linearGradient>
+    <radialGradient id="glowBlue" cx="22%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#3a66dc" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#3a66dc" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowAqua" cx="82%" cy="28%" r="46%">
+      <stop offset="0%" stop-color="#2f9fbf" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#2f9fbf" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowHorizon" cx="50%" cy="108%" r="58%">
+      <stop offset="0%" stop-color="#7e9dff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0b101b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="markGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7aaeff"/>
+      <stop offset="100%" stop-color="#2b4fd8"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="65%" stop-color="#dbe7ff"/>
+      <stop offset="100%" stop-color="#7de0ee"/>
+    </linearGradient>
+    <linearGradient id="horizonLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3a66dc" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#7e9dff" stop-opacity="0.45"/>
+      <stop offset="72%" stop-color="#4fd0e3" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#2f9fbf" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse">
+      <path d="M 44 0 L 0 0 0 44" fill="none" stroke="#eef2fb" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Rounded outer frame -->
+  <rect x="0" y="0" width="1280" height="340" rx="22" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1280" height="340" rx="22" fill="url(#grid)"/>
+  <rect x="0" y="0" width="1280" height="340" rx="22" fill="url(#glowBlue)"/>
+  <rect x="0" y="0" width="1280" height="340" rx="22" fill="url(#glowAqua)"/>
+  <rect x="0" y="0" width="1280" height="340" rx="22" fill="url(#glowHorizon)"/>
+  <rect x="1" y="1" width="1278" height="338" rx="21" fill="none" stroke="#eef2fb" stroke-opacity="0.10" stroke-width="1.5"/>
+
+  <!-- Subtle Quiet Horizon curves -->
+  <path d="M -20 260 Q 420 205 640 245 T 1300 225" fill="none" stroke="url(#horizonLine)" stroke-width="1.4"/>
+  <path d="M -20 278 Q 480 230 760 262 T 1300 246" fill="none" stroke="url(#horizonLine)" stroke-width="0.9" opacity="0.55"/>
+
+  <!-- Centered Logo + Wordmark -->
+  <g transform="translate(88, 66)">
+    <!-- Soft icon halo -->
+    <rect x="-8" y="-8" width="136" height="136" rx="36" fill="#3a66dc" opacity="0.22"/>
+    <!-- Skyfall emblem (exact geometry from assets/logo.svg) -->
+    <rect x="0" y="0" width="120" height="120" rx="30" fill="url(#markGrad)"/>
+    <rect x="1" y="1" width="118" height="118" rx="29" fill="none" stroke="#ffffff" stroke-opacity="0.24" stroke-width="1.5"/>
+    <path d="M32 38 L60 62 L88 38" fill="none" stroke="#ffffff" stroke-width="12.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M32 62 L60 86 L88 62" fill="none" stroke="#ffffff" stroke-opacity="0.62" stroke-width="12.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="60" cy="101" r="6" fill="#ffffff"/>
+
+    <!-- Wordmark + v2.0 badge -->
+    <text x="154" y="64" font-family="'Segoe UI Variable Display', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="-2" fill="url(#titleGrad)">Skyfall</text>
+
+    <!-- v2.0 pill -->
+    <g transform="translate(390, 22)">
+      <rect x="0" y="0" width="166" height="34" rx="17" fill="#3a66dc" fill-opacity="0.24" stroke="#7e9dff" stroke-opacity="0.55" stroke-width="1.2"/>
+      <circle cx="18" cy="17" r="4.5" fill="#56c996"/>
+      <text x="31" y="22.5" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" letter-spacing="0.4" fill="#dbe7ff">v2.0 · Quiet Horizon</text>
+    </g>
+
+    <!-- Tagline -->
+    <text x="156" y="102" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="25" font-weight="500" letter-spacing="-0.2" fill="#c7d2e8">The Local-First AI Computer-Use Agent — On Your Terms.</text>
+    <text x="156" y="132" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="15.5" font-weight="400" fill="#8b9ab8">Sees your screen · Guides every click · Runs offline with Ollama &amp; Whisper · Never acts without approval</text>
+  </g>
+
+  <!-- Bottom 4 feature pills -->
+  <g transform="translate(88, 250)" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="600" fill="#e6ecf8">
+    <g transform="translate(0, 0)">
+      <rect x="0" y="0" width="236" height="40" rx="20" fill="#131e36" fill-opacity="0.88" stroke="#eef2fb" stroke-opacity="0.14"/>
+      <circle cx="22" cy="20" r="4.5" fill="#7e9dff"/>
+      <text x="36" y="25">Windows · macOS · Linux</text>
+    </g>
+    <g transform="translate(254, 0)">
+      <rect x="0" y="0" width="256" height="40" rx="20" fill="#131e36" fill-opacity="0.88" stroke="#eef2fb" stroke-opacity="0.14"/>
+      <circle cx="22" cy="20" r="4.5" fill="#4fd0e3"/>
+      <text x="36" y="25">17 AI Providers + Ollama</text>
+    </g>
+    <g transform="translate(528, 0)">
+      <rect x="0" y="0" width="248" height="40" rx="20" fill="#131e36" fill-opacity="0.88" stroke="#eef2fb" stroke-opacity="0.14"/>
+      <circle cx="22" cy="20" r="4.5" fill="#a690ff"/>
+      <text x="36" y="25">Offline Whisper Voice</text>
+    </g>
+    <g transform="translate(794, 0)">
+      <rect x="0" y="0" width="212" height="40" rx="20" fill="#131e36" fill-opacity="0.88" stroke="#eef2fb" stroke-opacity="0.14"/>
+      <circle cx="22" cy="20" r="4.5" fill="#56c996"/>
+      <text x="36" y="25">Zero Telemetry · MIT</text>
+    </g>
+  </g>
+</svg>
